@@ -1,0 +1,21 @@
+{
+  "referenceFiles": ["src/ui/tokens.css"],
+  "rules": {
+    "no-unknown-custom-properties": true,
+    "declaration-no-important": true,
+    "custom-property-pattern": "^[a-z][a-z0-9-]*$"
+  },
+  "overrides": [
+    {
+      "files": ["src/ui/explorer.css"],
+      "rules": {
+        "property-disallowed-list": ["/^--/"],
+        "declaration-property-value-allowed-list": {
+          "/^(color|background(-color)?|font(-family|-size|-weight)?|line-height|text-underline-offset|border(-block-(start|end))?(-color|-width|-radius)?|outline(-color|-width|-offset)?|box-shadow|(margin|padding)(-(block|inline)(-(start|end))?)?|((row|column)-)?gap)$/": [
+            "/^(?:(?:var\\(--[a-z][a-z0-9-]*\\)|0|none|auto|solid|transparent|currentColor|inherit|initial|unset|revert|revert-layer)(?:\\s+|$))+$/"
+          ]
+        }
+      }
+    }
+  ]
+}

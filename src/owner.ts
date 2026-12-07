@@ -1,0 +1,252 @@
+import { zipSync, strToU8 } from 'fflate'
+import { VaultError } from './contracts'
+import { hashToken, requireSpace, type Vault } from './vault'
+import { linkedPaths } from './markdown'
+
+export type Listing = {
+  id: string
+  path: string
+  title: string
+  type: string
+  status: string
+  revision: number
+  updated_at: string
+  writer: string
+}
+
+type OwnerEntry = Listing & { markdown: string; sources: string }
+type Revision = { revision: number; title: string; status: string; committed_at: string; writer: string }
+
+export class OwnerVault {
+  constructor(readonly vault: Vault) {
+    if (vault.principal.role !== 'owner') throw new VaultError('owner_required', 'The vault owner must sign in.')
+  }
+
+  async listing(spaceId: string, folder: string, query: string, status: string, page: number) {
+    requireSpace(this.vault.principal, spaceId)
+    const prefix = folder ? `${folder}/` : ''
+    const terms = (query.match(/[\p{L}\p{N}]+/gu) ?? []).slice(0, 12)
+    const match = terms.length
+      ? `space_id:"${spaceId}" AND {title path markdown}:(${terms.map((term) => `"${term}"`).join(' AND ')})`
+      : ''
+    const from = match ? 'records r JOIN memory_fts ON memory_fts.rowid = r.rowid' : 'records r'
+    const [list, folders] = await this.vault.db.batch<Listing & { folder?: string }>([
+      this.vault.db.prepare(`
+        SELECT r.id, r.path, r.title, r.type, r.status, r.revision, r.updated_at, c.label AS writer
+        FROM ${from} JOIN connections c ON c.id = r.writer_id
+        WHERE r.space_id = ? AND substr(r.path, 1, length(?)) = ? AND (? = 'all' OR r.status = ?)
+        ${match ? 'AND memory_fts MATCH ?' : ''}
+        ORDER BY r.path COLLATE NOCASE, r.id LIMIT 26 OFFSET ?
+      `).bind(spaceId, prefix, prefix, status, status, ...(match ? [match] : []), page * 25),
+      this.vault.db.prepare(`
+        SELECT DISTINCT substr(substr(path, length(?1) + 1), 1, instr(substr(path, length(?1) + 1), '/') - 1) AS folder
+        FROM records WHERE space_id = ?2 AND substr(path, 1, length(?1)) = ?1
+          AND instr(substr(path, length(?1) + 1), '/') > 0
+        ORDER BY folder COLLATE NOCASE LIMIT 100
+      `).bind(prefix, spaceId),
+    ])
+    return {
+      records: list?.results.slice(0, 25) ?? [],
+      folders: folders?.results.flatMap((row) => row.folder ? [`${prefix}${row.folder}`] : []) ?? [],
+      next: (list?.results.length ?? 0) > 25,
+    }
+  }
+
+  async history(id: string, after = 0) {
+    await this.vault.read(id)
+    return (await this.vault.db.prepare(`
+      SELECT v.revision, v.title, v.status, v.committed_at, c.label AS writer
+      FROM revisions v JOIN connections c ON c.id = v.writer_id
+      WHERE v.record_id = ? AND (? = 0 OR v.revision < ?)
+      ORDER BY v.revision DESC LIMIT 30
+    `).bind(id, after, after).all<Revision>()).results
+  }
+
+  async restore(id: string, expected: number, previous: number) {
+    const record = await this.vault.read(id, previous)
+    requireSpace(this.vault.principal, record.space_id, true)
+    await this.applyRevision(record, expected)
+  }
+
+  async archive(id: string, expected: number) {
+    const record = await this.vault.read(id)
+    requireSpace(this.vault.principal, record.space_id, true)
+    await this.applyRevision({ ...record, status: 'archived' }, expected)
+  }
+
+  private async applyRevision(record: Awaited<ReturnType<Vault['read']>>, expected: number) {
+    const result = await this.vault.db.prepare(`
+      UPDATE records
+      SET path = ?, title = ?, markdown = ?, sources = ?, status = ?, revision = revision + 1,
+          updated_at = ?, writer_id = ?, linked_paths = ?
+      WHERE id = ? AND space_id = ? AND revision = ?
+        AND NOT EXISTS (SELECT 1 FROM records WHERE space_id = ? AND path = ? AND id <> ?)
+    `).bind(record.path, record.title, record.markdown, JSON.stringify(record.sources), record.status,
+      new Date().toISOString(), this.vault.principal.id, JSON.stringify(linkedPaths(record.markdown, record.path)),
+      record.id, record.space_id, expected, record.space_id, record.path, record.id).run()
+    if (!result.meta.changes) throw new VaultError('revision_conflict', 'Reload the file. Its revision or path changed.')
+  }
+
+  async delete(id: string, expected: number) {
+    const record = await this.vault.read(id)
+    requireSpace(this.vault.principal, record.space_id, true)
+    const { db, principal } = this.vault
+    const [entry, , , removed] = await db.batch([
+      db.prepare(`
+        INSERT INTO changes (space_id, record_id, revision, kind, committed_at, writer_id)
+        SELECT space_id, id, revision + 1, 'deleted', ?, ?
+        FROM records WHERE id = ? AND space_id = ? AND revision = ?
+      `).bind(new Date().toISOString(), principal.id, id, record.space_id, expected),
+      db.prepare(`
+        DELETE FROM issues WHERE space_id = ? AND EXISTS (
+          SELECT 1 FROM json_each(issues.record_ids) WHERE value = ?
+        ) AND EXISTS (SELECT 1 FROM records WHERE id = ? AND space_id = ? AND revision = ?)
+      `).bind(record.space_id, id, id, record.space_id, expected),
+      db.prepare(`
+        DELETE FROM checkup_outcomes
+        WHERE checkup_id IN (SELECT id FROM checkups WHERE space_id = ?)
+          AND EXISTS (SELECT 1 FROM records WHERE id = ? AND space_id = ? AND revision = ?)
+          AND EXISTS (
+            SELECT 1 FROM changes WHERE record_id = ? AND space_id = ?
+              AND sequence IN (SELECT value FROM json_each(checkup_outcomes.examined_sequences))
+          )
+      `).bind(record.space_id, id, record.space_id, expected, id, record.space_id),
+      db.prepare('DELETE FROM records WHERE id = ? AND space_id = ? AND revision = ?')
+        .bind(id, record.space_id, expected),
+    ])
+    if (!entry?.meta.changes || !removed?.meta.changes) {
+      throw new VaultError('revision_conflict', 'Reload the file before deleting this revision.')
+    }
+  }
+
+  async issues(spaceId: string) {
+    requireSpace(this.vault.principal, spaceId)
+    return (await this.vault.db.prepare(`
+      SELECT id, kind, reason, status, reported_at
+      FROM issues WHERE space_id = ? AND status IN ('open', 'deferred')
+      ORDER BY reported_at DESC, id LIMIT 50
+    `).bind(spaceId).all<{ id: string; kind: string; reason: string; status: string; reported_at: string }>()).results
+  }
+
+  async reviewOverview(spaceId: string) {
+    requireSpace(this.vault.principal, spaceId)
+    const { db } = this.vault
+    const [counts, settings, history] = await db.batch<Record<string, unknown>>([
+      db.prepare(`
+        SELECT
+          (SELECT COUNT(*) FROM changes j LEFT JOIN reviewed_changes r ON r.sequence = j.sequence
+           WHERE j.space_id = ?1 AND r.sequence IS NULL) AS pending,
+          (SELECT MAX(completed_at) FROM checkups WHERE space_id = ?1) AS last_review
+      `).bind(spaceId),
+      db.prepare('SELECT weekly, change_threshold, configured_at FROM review_preferences WHERE space_id = ?').bind(spaceId),
+      db.prepare(`
+        SELECT o.summary, o.completed_at, json_array_length(o.examined_sequences) AS examined
+        FROM checkup_outcomes o JOIN checkups c ON c.id = o.checkup_id
+        WHERE c.space_id = ? ORDER BY o.completed_at DESC LIMIT 10
+      `).bind(spaceId),
+    ])
+    const pending = Number(counts?.results[0]?.pending ?? 0)
+    const lastReview = counts?.results[0]?.last_review
+    const preference = settings?.results[0]
+    const weekly = preference?.weekly === 1
+    const threshold = Number(preference?.change_threshold ?? 0)
+    const since = String(lastReview ?? preference?.configured_at ?? '')
+    const due = (weekly && Date.now() - Date.parse(since) >= 7 * 86_400_000) ||
+      (threshold > 0 && pending >= threshold)
+    return { weekly, threshold, pending, due, history: history?.results ?? [] }
+  }
+
+  async setReviewPreferences(spaceId: string, weekly: boolean, threshold: number) {
+    requireSpace(this.vault.principal, spaceId, true)
+    await this.vault.db.prepare(`
+      INSERT INTO review_preferences (space_id, weekly, change_threshold, configured_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT (space_id) DO UPDATE SET weekly = excluded.weekly, change_threshold = excluded.change_threshold,
+        configured_at = CASE WHEN weekly <> excluded.weekly THEN excluded.configured_at ELSE configured_at END
+    `).bind(spaceId, weekly ? 1 : 0, threshold, new Date().toISOString()).run()
+  }
+
+  async resolveIssue(spaceId: string, id: string, status: 'resolved' | 'dismissed' | 'deferred') {
+    requireSpace(this.vault.principal, spaceId, true)
+    const result = await this.vault.db.prepare(`
+      UPDATE issues SET status = ?, closed_at = ?, closed_by = ?
+      WHERE id = ? AND space_id = ? AND status IN ('open', 'deferred')
+    `).bind(status, new Date().toISOString(), this.vault.principal.id, id, spaceId).run()
+    if (!result.meta.changes) throw new VaultError('not_found', 'This issue is unavailable.')
+  }
+
+  async connections(spaceId: string) {
+    requireSpace(this.vault.principal, spaceId)
+    return (await this.vault.db.prepare(`
+      SELECT c.id, c.label, c.expires_at, c.revoked_at, cs.access
+      FROM connections c JOIN connection_spaces cs ON cs.connection_id = c.id AND cs.vault_id = c.vault_id
+      WHERE cs.space_id = ? AND cs.vault_id = ? AND c.role = 'agent'
+      ORDER BY c.revoked_at IS NOT NULL, c.label, c.id LIMIT 50
+    `).bind(spaceId, this.vault.principal.vault_id).all<{
+      id: string; label: string; expires_at: string; revoked_at: string | null; access: 'read' | 'write'
+    }>()).results
+  }
+
+  async createConnection(spaceId: string, label: string, access: 'read' | 'write') {
+    requireSpace(this.vault.principal, spaceId, true)
+    const { db, principal } = this.vault
+    const id = crypto.randomUUID()
+    const bytes = crypto.getRandomValues(new Uint8Array(32))
+    const token = `uam_${btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')}`
+    const expires = new Date(Date.now() + 30 * 86_400_000).toISOString()
+    await db.batch([
+      db.prepare(`
+        INSERT INTO connections (id, vault_id, label, role, token_hash, expires_at)
+        VALUES (?, ?, ?, 'agent', ?, ?)
+      `).bind(id, principal.vault_id, label, await hashToken(token), expires),
+      db.prepare('INSERT INTO connection_spaces (vault_id, connection_id, space_id, access) VALUES (?, ?, ?, ?)')
+        .bind(principal.vault_id, id, spaceId, access),
+    ])
+    return token
+  }
+
+  async revokeConnection(spaceId: string, id: string) {
+    requireSpace(this.vault.principal, spaceId, true)
+    const result = await this.vault.db.prepare(`
+      UPDATE connections SET revoked_at = ?
+      WHERE id = ? AND vault_id = ? AND role = 'agent' AND revoked_at IS NULL
+        AND EXISTS (SELECT 1 FROM connection_spaces WHERE connection_id = ? AND space_id = ?)
+    `).bind(new Date().toISOString(), id, this.vault.principal.vault_id, id, spaceId).run()
+    if (!result.meta.changes) throw new VaultError('not_found', 'The connection has already been revoked or is unavailable.')
+  }
+
+  async export(spaceIds: string[]) {
+    for (const spaceId of spaceIds) requireSpace(this.vault.principal, spaceId)
+    const scopes = JSON.stringify(spaceIds)
+    const [records, noteLinks, typed] = await this.vault.db.batch<Record<string, unknown>>([
+      this.vault.db.prepare(`
+        SELECT r.id, r.space_id, r.path, r.title, r.type, r.status, r.markdown, r.sources, r.revision,
+               r.created_at, r.updated_at, s.title AS space, c.label AS writer
+        FROM records r JOIN spaces s ON s.id = r.space_id JOIN connections c ON c.id = r.writer_id
+        WHERE r.space_id IN (SELECT value FROM json_each(?))
+        ORDER BY r.space_id, r.path
+      `).bind(scopes),
+      this.vault.db.prepare(`
+        SELECT space_id, source_id, target_id, target_path, 'links_to' AS kind
+        FROM note_links WHERE space_id IN (SELECT value FROM json_each(?))
+      `).bind(scopes),
+      this.vault.db.prepare(`
+        SELECT id, space_id, source_id, target_id, kind, status, source_revision, target_revision, evidence
+        FROM relationships WHERE space_id IN (SELECT value FROM json_each(?))
+      `).bind(scopes),
+    ])
+    const entries: Record<string, Uint8Array> = {}
+    const catalog = ((records?.results ?? []) as (OwnerEntry & { space_id: string; space: string })[])
+      .map(({ markdown, sources, ...item }) => {
+        const filename = `spaces/${item.space_id}/${item.path}`
+        entries[filename] = strToU8(markdown)
+        return { ...item, filename, sources: JSON.parse(sources) as unknown }
+      })
+    entries['manifest.json'] = strToU8(JSON.stringify({
+      format_version: 1,
+      records: catalog,
+      relationships: [...(noteLinks?.results ?? []), ...(typed?.results ?? [])],
+    }, null, 2) + '\n')
+    return Uint8Array.from(zipSync(entries, { level: 0 })).buffer
+  }
+}

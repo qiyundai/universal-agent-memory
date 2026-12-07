@@ -1,0 +1,297 @@
+import assert from 'node:assert/strict'
+import { readdir, readFile } from 'node:fs/promises'
+import { after, before, test } from 'node:test'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
+import { memoryBundle } from '../scripts/bundle.mjs'
+import { fixtureSql, makeFixture } from '../scripts/fixture.mjs'
+
+const fixture = makeFixture()
+const workerOptions = {
+  modules: true,
+  compatibilityDate: '2026-12-01',
+  compatibilityFlags: ['nodejs_compat'],
+}
+const emulator = new Miniflare(convertV4MiniflareOptions({
+  host: '127.0.0.1',
+  cf: false,
+  telemetry: { enabled: false },
+  workers: [
+    {
+      ...workerOptions,
+      name: 'memory',
+      ...memoryBundle(),
+      d1Databases: ['DB'],
+      bindings: { TRIAL_MODE: 'enabled' },
+      ratelimits: { REQUEST_LIMIT: { namespace_id: '1001', simple: { limit: 120, period: 60 } } },
+    },
+    {
+      ...workerOptions,
+      name: 'site',
+      scriptPath: 'integrations/chatgpt-sites/dist/server/index.js',
+      bindings: {
+        VAULT_MCP_URL: 'https://memory.test/mcp',
+        VAULT_TOKEN: fixture.clients.chatgpt.token,
+        OWNER_EMAIL: 'owner@example.invalid',
+      },
+      outboundService: 'memory',
+    },
+  ],
+}))
+
+let memory
+let site
+let database
+let nextId = 1
+
+before(async () => {
+  memory = await emulator.getWorker('memory')
+  site = await emulator.getWorker('site')
+  database = await emulator.getD1Database('DB', 'memory')
+  const migrations = new URL('../migrations/', import.meta.url)
+  for (const entry of (await readdir(migrations)).sort()) {
+    const migration = await readFile(new URL(entry, migrations), 'utf8')
+    await database.batch(migration.trim().split(/\r?\n\s*\r?\n/).map((sql) => database.prepare(sql)))
+  }
+  await database.batch(fixtureSql(fixture).trim().split(/;\n/).map((sql) => database.prepare(sql)))
+})
+
+after(async () => {
+  await emulator.dispose()
+})
+
+const jsonHeaders = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }
+const auth = (client) => ({ Authorization: `Bearer ${fixture.clients[client].token}` })
+
+async function wire(reply, id) {
+  const data = reply.headers.get('Content-Type')?.includes('text/event-stream')
+    ? JSON.parse((await reply.text()).split('\n').find((line) => line.startsWith('data: ')).slice(6))
+    : await reply.json()
+  assert.equal(data.id, id, JSON.stringify(data))
+  return data
+}
+
+async function call(client, name, args = {}) {
+  const id = nextId++
+  const reply = await memory.fetch('https://memory.test/mcp', {
+    method: 'POST',
+    headers: { ...jsonHeaders, ...auth(client) },
+    body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+  })
+  assert.equal(reply.status, 200, await reply.clone().text())
+  const { result, error } = await wire(reply, id)
+  assert.equal(error, undefined, JSON.stringify(error))
+  return result.structuredContent
+}
+
+async function owner(path, body) {
+  const reply = await memory.fetch(`https://memory.test/trial/${path}`, {
+    method: 'POST',
+    headers: { ...jsonHeaders, ...auth('owner') },
+    body: JSON.stringify(body),
+  })
+  assert.ok(reply.ok, await reply.clone().text())
+  return reply.json()
+}
+
+async function checkup(delegate = 'codex') {
+  return owner('checkups', { space_id: fixture.space, delegate_id: fixture.clients[delegate].id })
+}
+
+function changeEntry({ sequence, record_id, revision }) {
+  return { sequence, record_id, revision }
+}
+
+test('authenticates both protocol envelopes and rejects expired credentials', async () => {
+  const request = { method: 'POST', headers: jsonHeaders, body: '{}' }
+  for (const headers of [jsonHeaders, { ...jsonHeaders, ...auth('expired') }]) {
+    const reply = await memory.fetch('https://memory.test/mcp', { ...request, headers })
+    assert.equal(reply.status, 401)
+  }
+  const origin = await memory.fetch('https://memory.test/mcp', {
+    ...request, headers: { ...jsonHeaders, ...auth('codex'), Origin: 'https://unrelated.example.invalid' },
+  })
+  assert.equal(origin.status, 403)
+  const response = await memory.fetch('https://memory.test/mcp', {
+    ...request,
+    headers: {
+      ...jsonHeaders, ...auth('codex'), 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/list',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 50, method: 'tools/list', params: { _meta: {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientInfo': { name: 'test', version: '0.1.0' },
+      'io.modelcontextprotocol/clientCapabilities': {},
+    } } }),
+  })
+  const { result } = await wire(response, 50)
+  assert.ok(result.tools.some((tool) => tool.name === 'read_memory' && tool.annotations.readOnlyHint))
+})
+
+test('isolates projects and accounts in discovery, search, and direct reads', async () => {
+  assert.deepEqual((await call('codex', 'list_spaces')).spaces.map(({ id }) => id), [fixture.space])
+  assert.equal((await call('codex', 'search_memory', { space_id: fixture.space, query: 'ultramarine' })).records.length, 0)
+  assert.equal((await call('codex', 'search_memory', { space_id: fixture.privateSpace, query: '' })).code, 'not_found')
+  assert.equal((await call('codex', 'read_memory', { record_id: fixture.otherId })).code, 'not_found')
+  assert.equal((await call('outsider', 'read_memory', { record_id: fixture.stateId })).code, 'not_found')
+  assert.equal((await call('secondOwner', 'read_memory', { record_id: fixture.stateId })).code, 'not_found')
+  const visible = await call('codex', 'search_memory', { space_id: fixture.space, query: 'lighthouse display' })
+  assert.equal(visible.records[0].id, fixture.stateId)
+})
+
+test('hands off a decision and preserves approvals, provenance, and prior revisions', async () => {
+  const decisionInput = {
+    space_id: fixture.space, path: 'decisions/timing.md', title: 'Lantern timing', type: 'decision',
+    markdown: 'One turn every 37 seconds.',
+    sources: [{ label: 'Trial decision', url: 'https://example.invalid/decision' }],
+  }
+  const decision = await call('codex', 'create_memory', decisionInput)
+  assert.equal(decision.status, 'proposed')
+  assert.equal((await call('claude', 'create_memory', { ...decisionInput, path: 'decisions/TIMING.md' })).code, 'path_taken')
+  const approval = await owner('approvals', { record_id: decision.id, expected_revision: decision.revision })
+  assert.equal(approval.status, 'approved')
+  const recall = await call('claude', 'read_memory', { record_id: decision.id })
+  assert.equal(recall.markdown, decision.markdown)
+  assert.deepEqual(recall.sources, decisionInput.sources)
+  assert.equal((await call('claude', 'update_memory', {
+    record_id: decision.id, expected_revision: approval.revision, patch: { markdown: 'Changed the decision.' },
+  })).code, 'protected_status')
+  const proposal = await call('codex', 'read_memory', { record_id: decision.id, revision: 1 })
+  assert.equal(proposal.status, 'proposed')
+  assert.equal(proposal.writer, 'Codex')
+})
+
+test('rejects concurrent stale edits and enforces read-only and revocation', async () => {
+  const payload = { record_id: fixture.stateId, expected_revision: 1, patch: { markdown: 'Glow test recorded.' } }
+  assert.equal((await call('reader', 'update_memory', payload)).code, 'read_only')
+  const results = await Promise.all([call('codex', 'update_memory', payload), call('claude', 'update_memory', payload)])
+  assert.equal(results.filter((item) => item.revision === 2).length, 1)
+  assert.deepEqual(results.filter((item) => item.code === 'revision_conflict').map((item) => item.current_revision), [2])
+  const history = await call('claude', 'read_memory', { record_id: fixture.stateId, revision: 1 })
+  assert.match(history.markdown, /lighthouse display/)
+  await database.prepare('UPDATE connections SET revoked_at = ? WHERE id = ?')
+    .bind(new Date().toISOString(), fixture.clients.reader.id).run()
+  const reply = await memory.fetch('https://memory.test/mcp', {
+    method: 'POST', headers: { ...jsonHeaders, ...auth('reader') }, body: '{}',
+  })
+  assert.equal(reply.status, 401)
+})
+
+test('acknowledges exact examined revisions and carries concurrent changes and deferred issues forward', async () => {
+  const report = { space_id: fixture.space, kind: 'ambiguous', record_ids: [fixture.stateId], reason: 'Which display was tested?' }
+  const open = await call('codex', 'flag_issue', report)
+  assert.equal((await call('codex', 'flag_issue', report)).issue_id, open.issue_id)
+  const session = await checkup()
+  assert.equal((await call('claude', 'get_checkup', { session_id: session.id })).code, 'not_found')
+  const page = await call('codex', 'get_checkup', { session_id: session.id, limit: 1 })
+  assert.equal(page.changes.length, 1)
+  assert.equal(page.next_after, page.changes[0].sequence)
+  const later = await call('claude', 'create_memory', {
+    space_id: fixture.space, path: 'notes/new-during-review.md', title: 'Later note', type: 'note',
+    markdown: 'This change arrived after the checkup opened.',
+  })
+  const examined = page.changes.map(changeEntry)
+  assert.equal((await call('codex', 'complete_checkup', {
+    session_id: session.id, examined: [{ ...examined[0], revision: examined[0].revision + 1 }], summary: 'Invalid test.',
+  })).code, 'invalid_review')
+  const partial = {
+    session_id: session.id, examined, issue_outcomes: [{ issue_id: open.issue_id, status: 'deferred' }],
+    summary: 'Examined the first state and deferred the question.',
+  }
+  assert.equal((await call('codex', 'complete_checkup', partial)).completed, false)
+  assert.equal((await call('codex', 'complete_checkup', partial)).replayed, true)
+  const resumed = await call('codex', 'get_checkup', { session_id: session.id })
+  assert.ok(resumed.changes.length > 0)
+  assert.equal(resumed.changes.some((entry) => entry.record_id === later.id || entry.sequence === examined[0].sequence), false)
+  assert.equal(resumed.issues.find((issue) => issue.id === open.issue_id).status, 'deferred')
+  assert.equal((await call('codex', 'complete_checkup', {
+    session_id: session.id, examined: resumed.changes.map(changeEntry), summary: 'Read the remaining revisions.',
+  })).completed, true)
+  const next = await checkup()
+  const pending = await call('codex', 'get_checkup', { session_id: next.id })
+  assert.deepEqual(pending.changes.map((entry) => entry.record_id), [later.id])
+  assert.equal(pending.issues[0].status, 'deferred')
+})
+
+test('proxies Site discovery and authorized calls to the same vault', async () => {
+  const send = (id, method, params, headers = {}) => site.fetch('https://site.test/mcp', {
+    method: 'POST', headers: { ...jsonHeaders, ...headers },
+    body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+  })
+  const discover = await wire(await send(1, 'server/discover'), 1)
+  assert.deepEqual(discover.result.supportedVersions, ['2026-07-28'])
+  const list = await wire(await send(2, 'tools/list'), 2)
+  assert.equal(list.error, undefined, JSON.stringify(list))
+  assert.ok(list.result.tools.some((tool) => tool.name === 'create_memory'))
+  const args = { name: 'read_memory', arguments: { record_id: fixture.stateId } }
+  assert.equal((await send(3, 'tools/call', args)).status, 403)
+  assert.equal((await send(4, 'tools/call', args, {
+    'oai-authenticated-user-id': 'other', 'oai-authenticated-user-email': 'other@example.invalid',
+  })).status, 403)
+  const identity = { 'oai-authenticated-user-id': 'owner', 'oai-authenticated-user-email': 'owner@example.invalid' }
+  const { result } = await wire(await send(5, 'tools/call', args, identity), 5)
+  assert.equal(result.structuredContent.id, fixture.stateId)
+  const created = await wire(await send(6, 'tools/call', { name: 'create_memory', arguments: {
+    space_id: fixture.space, path: 'notes/from-phone.md', title: 'Phone fixture', type: 'note', markdown: 'Shared state.',
+  } }, identity), 6)
+  const handoff = await call('codex', 'read_memory', { record_id: created.result.structuredContent.id })
+  assert.equal(handoff.writer, 'ChatGPT')
+  assert.equal(handoff.markdown, 'Shared state.')
+})
+
+test('retrieves linked evidence beyond text matches and retains backlinks across a rename', async () => {
+  const body = 'Night navigation depends on the [measured interval](evidence.md). `[[excluded]]`'
+  const source = await call('codex', 'create_memory', {
+    space_id: fixture.space, path: 'navigation/index.md', title: 'Night navigation', type: 'topic', markdown: body,
+  })
+  const pending = await call('codex', 'get_related_memory', { record_id: source.id })
+  assert.deepEqual(pending.broken, ['navigation/evidence.md'])
+  const unrelated = await call('outsider', 'create_memory', {
+    space_id: fixture.privateSpace, path: 'navigation/evidence.md', title: 'Other evidence', type: 'note',
+    markdown: 'An unrelated value.',
+  })
+  assert.deepEqual((await call('codex', 'get_related_memory', { record_id: source.id })).related, [])
+  const evidence = await call('claude', 'create_memory', {
+    space_id: fixture.space, path: 'navigation/evidence.md', title: 'Gearbox measurement', type: 'note',
+    markdown: 'The test shaft made one turn in thirty-seven seconds.',
+  })
+  const query = { space_id: fixture.space, query: 'night navigation' }
+  const text = await call('codex', 'search_memory', { ...query, include_related: false })
+  const augmented = await call('codex', 'search_memory', query)
+  assert.deepEqual(text.records.map((record) => record.id), [source.id])
+  assert.deepEqual(text.related, [])
+  assert.deepEqual(augmented.related.map((record) => record.id), [evidence.id])
+  assert.equal(augmented.related[0].kind, 'links_to')
+  assert.equal((await call('codex', 'get_related_memory', { record_id: unrelated.id })).code, 'not_found')
+  const moved = await call('claude', 'update_memory', {
+    record_id: evidence.id, expected_revision: 1, patch: { path: 'notes/gearbox.md' },
+  })
+  assert.equal(moved.id, evidence.id)
+  const incoming = await call('codex', 'get_related_memory', { record_id: evidence.id })
+  assert.equal(incoming.related[0].id, source.id)
+  assert.equal(incoming.related[0].direction, 'incoming')
+  assert.equal((await call('codex', 'get_related_memory', { record_id: source.id })).related[0].path, 'notes/gearbox.md')
+  await call('codex', 'update_memory', { record_id: source.id, expected_revision: 1, patch: { markdown: 'Link removed.' } })
+  assert.deepEqual((await call('codex', 'get_related_memory', { record_id: evidence.id })).related, [])
+})
+
+test('requires owner review to activate a typed relationship between scoped revisions', async () => {
+  const state = await call('codex', 'read_memory', { record_id: fixture.stateId })
+  const note = await call('claude', 'create_memory', {
+    space_id: fixture.space, path: 'notes/typed-evidence.md', title: 'Typed evidence', type: 'note', markdown: 'Measured.',
+  })
+  const proposal = {
+    space_id: fixture.space, source_id: state.id, target_id: note.id, source_revision: state.revision,
+    target_revision: note.revision, kind: 'cites', evidence: 'The note records the same measurement.',
+  }
+  const crossScope = await call('codex', 'propose_relationship', { ...proposal, target_id: fixture.otherId })
+  assert.equal(crossScope.code, 'invalid_relationship')
+  const relation = await call('codex', 'propose_relationship', proposal)
+  assert.equal(relation.status, 'proposed')
+  assert.equal((await call('codex', 'propose_relationship', proposal)).id, relation.id)
+  const before = await call('codex', 'get_related_memory', { record_id: state.id })
+  assert.ok(before.proposed.some((item) => item.id === relation.id))
+  assert.ok(before.related.every((item) => item.id !== note.id))
+  const reviewed = await owner('relationships', { relationship_id: relation.id, status: 'accepted' })
+  assert.equal(reviewed.status, 'accepted')
+  const after = await call('codex', 'get_related_memory', { record_id: state.id })
+  assert.equal(after.related.find((item) => item.id === note.id).kind, 'cites')
+})

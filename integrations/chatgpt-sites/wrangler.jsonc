@@ -1,0 +1,10 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "universal-agent-memory-chatgpt",
+  "main": "index.ts",
+  "compatibility_date": "2026-12-01",
+  "send_metrics": false,
+  "observability": {
+    "enabled": false
+  }
+}

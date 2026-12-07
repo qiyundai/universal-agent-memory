@@ -1,0 +1,37 @@
+{
+  "name": "universal-agent-memory",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Elastic-2.0",
+  "type": "module",
+  "engines": {
+    "node": "^24.15.0 || >=26"
+  },
+  "scripts": {
+    "dev": "wrangler dev --ip 127.0.0.1",
+    "db:migrate": "wrangler d1 migrations apply memory --local",
+    "trial": "node scripts/trial.mjs",
+    "types": "wrangler types .generated/worker.d.ts",
+    "typecheck": "npm run types && tsc --noEmit",
+    "lint:css": "stylelint src/ui/*.css",
+    "build": "wrangler deploy --dry-run --outdir .generated/build",
+    "build:site": "wrangler deploy --dry-run --config integrations/chatgpt-sites/wrangler.jsonc --outdir dist/server",
+    "test": "npm run build && npm run build:site && node --test test/*.test.mjs",
+    "test:ui": "playwright test",
+    "check": "npm run typecheck && npm run lint:css && npm test && npm run test:ui"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "fflate": "0.8.3",
+    "markdown-it": "15.0.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.65.2",
+    "miniflare": "5.20261201.0-beta",
+    "stylelint": "18.2.0",
+    "typescript": "7.0.2",
+    "wrangler": "4.171.0"
+  }
+}

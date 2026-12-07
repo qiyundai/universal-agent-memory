@@ -1,0 +1,14 @@
+node_modules/
+.wrangler/
+.generated/
+.toolchain/
+.trial/
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+wrangler.trial.jsonc
+integrations/chatgpt-sites/dist/
+playwright-report/
+test-results/
+/dist/
