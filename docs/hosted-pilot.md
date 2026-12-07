@@ -55,7 +55,7 @@ From **Connections**, the owner can create a read-only or writable key for the s
 
 ## Roll back a Worker release
 
-Record the current version before a rollout. Back up D1 before schema changes and check that the rollback version supports the current schema. D1 recovery is a separate operation. [Worker deployments and rollback](https://developers.cloudflare.com/workers/wrangler/commands/workers/) · [Hosted recovery work](https://github.com/qiyundai/universal-agent-memory/issues/15)
+Record the current version before a rollout. Back up D1 before schema changes and check that the rollback version supports the current schema. [Worker deployments and rollback](https://developers.cloudflare.com/workers/wrangler/commands/workers/) · [D1 backup and recovery](recovery.md)
 
 ```powershell
 npx wrangler deployments list --config wrangler.trial.jsonc
