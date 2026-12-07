@@ -14,7 +14,7 @@
     "codex:setup": "node scripts/codex-setup.mjs",
     "notes:sync": "node scripts/notes-sync.mjs",
     "recovery": "node scripts/recovery.mjs",
-    "types": "wrangler types .generated/worker.d.ts",
+    "types": "node -e \"require('node:fs').mkdirSync('.generated', { recursive: true })\" && wrangler types .generated/worker.d.ts",
     "typecheck": "npm run types && tsc --noEmit",
     "lint:css": "stylelint src/ui/*.css",
     "build": "wrangler deploy --dry-run --outdir .generated/build",
