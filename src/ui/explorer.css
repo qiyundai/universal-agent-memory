@@ -155,6 +155,16 @@
     font-size: var(--text-base);
     font-weight: var(--weight-medium);
   }
+  .input[type="file"] { inline-size: 100%; }
+  .input::file-selector-button {
+    font: inherit;
+    margin-inline-end: var(--space-3);
+    padding: var(--space-1) var(--space-2);
+    color: var(--text);
+    background-color: var(--surface-muted);
+    border: var(--border-thin) solid var(--line);
+    border-radius: var(--radius-small);
+  }
   .editor { inline-size: 100%; font-family: var(--font-code); resize: vertical; }
   .tag { display: inline-block; padding: var(--space-1) var(--space-2); font-size: var(--text-small); border-radius: var(--radius-small); background-color: var(--surface-muted); color: var(--text-secondary); }
   .tag-approved, .tag-active { color: var(--success-text); background-color: var(--success-surface); }

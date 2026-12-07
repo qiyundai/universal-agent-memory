@@ -1,13 +1,12 @@
 export class RequestTooLarge extends Error {}
 
-export async function readBody(request: Request, limit: number): Promise<string> {
+export async function readBytes(request: Request, limit: number): Promise<ArrayBuffer> {
   const length = request.headers.get('content-length')
   if (length !== null && Number(length) > limit) throw new RequestTooLarge()
-  if (!request.body) return ''
+  if (!request.body) return new ArrayBuffer(0)
   const reader = request.body.getReader()
-  const decoder = new TextDecoder()
+  const chunks: Uint8Array[] = []
   let bytes = 0
-  let text = ''
   try {
     for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
       bytes += chunk.value.byteLength
@@ -15,12 +14,22 @@ export async function readBody(request: Request, limit: number): Promise<string>
         await reader.cancel()
         throw new RequestTooLarge()
       }
-      text += decoder.decode(chunk.value, { stream: true })
+      chunks.push(chunk.value)
     }
-    return text + decoder.decode()
+    const body = new Uint8Array(bytes)
+    let offset = 0
+    for (const chunk of chunks) {
+      body.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return body.buffer
   } finally {
     reader.releaseLock()
   }
+}
+
+export async function readBody(request: Request, limit: number): Promise<string> {
+  return new TextDecoder().decode(await readBytes(request, limit))
 }
 
 export function json(data: unknown, status = 200, headers = new Headers()): Response {

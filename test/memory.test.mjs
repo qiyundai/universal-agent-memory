@@ -362,6 +362,92 @@ test('limits profile keys to verified fields and keeps project, personal note, a
   assert.equal((await rpc(profile, 'tools/list')).status, 401)
 })
 
+test('reviews uploaded notes, keeps provenance, and safely retries a scoped import', async () => {
+  const origin = 'https://hosted-owner.example.invalid'
+  const db = await emulator.getD1Database('DB', 'hosted-owner')
+  const post = async (path, body) => {
+    const request = new Request(origin + path, { method: 'POST', headers: { Origin: origin }, body })
+    return emulator.dispatchFetch(request.url, {
+      method: request.method, headers: request.headers, body: await request.arrayBuffer(), redirect: 'manual',
+    })
+  }
+  const rpc = async (token, name, args) => (await wire(await emulator.dispatchFetch('https://hosted-anonymous.example.invalid/mcp', {
+    method: 'POST', headers: { ...jsonHeaders, Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'tools/call', params: { name, arguments: args } }),
+  }), 77)).result.structuredContent
+  async function preview(space, files) {
+    const form = new FormData()
+    form.set('space', space)
+    for (const file of files) form.append('files', file)
+    const response = await post('/vault/import/preview', form)
+    const page = await response.text()
+    assert.equal(response.status, 200, page.match(/role="alert" class="notice">([^<]*)/)?.[1])
+    const manifest = page.match(/name="entries" value="([^"]+)"/)?.[1]
+    assert.ok(manifest)
+    return { page, manifest: manifest.replaceAll('&quot;', '"').replaceAll('&#39;', "'")
+      .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&') }
+  }
+  const project = hostedFixture.clients.codex.token
+  const existing = await rpc(project, 'read_memory', { record_id: hostedFixture.stateId })
+  const source = { label: 'Fictional maintenance log', url: 'https://example.invalid/maintenance' }
+  const privateFile = new File(['Personal planning note.'], 'personal.txt', { type: 'text/plain' })
+  const { page, manifest } = await preview(hostedFixture.space, [
+    new File(['# Dock wiring\r\n\r\nUnreviewed wiring draft.'], 'wiring.md', { type: 'text/markdown' }),
+    privateFile,
+    new File([JSON.stringify({ memories: [{ title: 'Service checklist', markdown: 'Check the spare controller.', sources: [source] }] })],
+      'memories.json', { type: 'application/json' }),
+    new File([existing.markdown + '\r\n'], 'already-here.md', { type: 'text/markdown' }),
+  ])
+  assert.match(page, /Review import/)
+  assert.match(page, /Duplicate/)
+  assert.equal(await db.prepare('SELECT id FROM records WHERE import_fingerprint IS NOT NULL').first(), null)
+
+  const save = (space, data, notes) => {
+    const body = new URLSearchParams({ space, entries: data })
+    for (const { index, title, markdown } of notes) {
+      body.append('include', index)
+      body.set(`title_${index}`, title)
+      body.set(`markdown_${index}`, markdown)
+    }
+    return post('/vault/import/save', body)
+  }
+  const approved = [
+    { index: '0', title: 'Verified dock wiring', markdown: 'The dock uses the lower wiring channel.' },
+    { index: '2', title: 'Service checklist', markdown: 'Check the spare controller.' },
+    { index: '3', title: 'Duplicate state', markdown: existing.markdown },
+  ]
+  assert.equal((await save(hostedFixture.otherSpace, manifest, approved)).status, 404)
+  const responses = await Promise.all([save(hostedFixture.space, manifest, approved), save(hostedFixture.space, manifest, approved)])
+  assert.deepEqual(responses.map(({ status }) => status), [200, 200])
+  const receipts = await Promise.all(responses.map((response) => response.text()))
+  assert.equal(receipts.filter((receipt) => /Saved 2 notes\. Skipped 1 entry/.test(receipt)).length, 1)
+  assert.equal(receipts.filter((receipt) => /Saved 0 notes\. Skipped 3 entries/.test(receipt)).length, 1)
+  const imported = await db.prepare('SELECT id, title FROM records WHERE space_id = ? AND import_fingerprint IS NOT NULL ORDER BY title')
+    .bind(hostedFixture.space).all()
+  assert.deepEqual(imported.results.map(({ title }) => title), ['Service checklist', 'Verified dock wiring'])
+  const { records: discovered } = await rpc(project, 'search_memory', { space_id: hostedFixture.space, query: 'dock wiring' })
+  assert.deepEqual(discovered.map(({ id }) => id), [imported.results[1].id])
+  const checklist = await rpc(project, 'read_memory', { record_id: imported.results[0].id })
+  assert.deepEqual(checklist.sources, [source])
+  assert.equal(checklist.imported_from.name, 'memories.json')
+  const doc = await rpc(project, 'read_memory', { record_id: imported.results[1].id })
+  assert.equal(doc.markdown, approved[0].markdown)
+  assert.equal(doc.imported_from.name, 'wiring.md')
+
+  const createPersonal = await post('/vault/action', new URLSearchParams({ intent: 'create_profile_space', space: hostedFixture.space }))
+  assert.equal(createPersonal.status, 303)
+  const personal = new URL(createPersonal.headers.get('Location'), origin).searchParams.get('space')
+  assert.ok(personal && personal !== hostedFixture.space)
+  const personalPreview = await preview(personal, [privateFile])
+  assert.equal((await save(personal, personalPreview.manifest, [{ index: '0', title: 'Personal planning', markdown: 'Personal planning note.' }])).status, 200)
+  const keyPage = await post('/vault/action', new URLSearchParams({ space: personal, intent: 'create_connection', label: 'Personal reader', access: 'read' }))
+  const personalKey = (await keyPage.text()).match(/value="(uam_[a-zA-Z0-9_-]{43})"/)?.[1]
+  assert.ok(personalKey)
+  const personalResult = await rpc(personalKey, 'search_memory', { space_id: personal, query: 'planning' })
+  assert.equal(personalResult.records[0].title, 'Personal planning')
+  assert.equal((await rpc(project, 'read_memory', { record_id: personalResult.records[0].id })).code, 'not_found')
+})
+
 test('authenticates both protocol envelopes and rejects expired credentials', async () => {
   const request = { method: 'POST', headers: jsonHeaders, body: '{}' }
   for (const headers of [jsonHeaders, { ...jsonHeaders, ...auth('expired') }]) {

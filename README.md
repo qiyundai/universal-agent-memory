@@ -26,6 +26,8 @@ Ask Codex to find Harbor Sketch and read its project state. In the explorer, ope
 
 The one-time project setup lets Codex recall and save memory during ordinary work. [Connect Codex once per project](docs/codex-setup.md)
 
+[Reuse verified personal details](docs/personal-profile.md) · [Import selected memories](docs/reviewed-import.md)
+
 ## Work in the vault
 
 - Create and edit Markdown, approve decisions, rename or move files, inspect history, restore an older revision, and export a portable ZIP. Source links, writer, and revision are visible on each file.

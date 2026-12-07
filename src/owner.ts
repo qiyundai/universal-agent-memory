@@ -2,6 +2,7 @@ import { zipSync, strToU8 } from 'fflate'
 import { VaultError } from './contracts'
 import { hashToken, requireSpace, type ConnectionScope, type Vault } from './vault'
 import { linkedPaths } from './markdown'
+import type { ImportOrigin } from './imports'
 import { PersonalProfile, profileField, type ProfileFieldRow } from './profile'
 
 export type Listing = {
@@ -255,7 +256,7 @@ export class OwnerVault {
     const [records, noteLinks, typed, fields] = await this.vault.db.batch<Record<string, unknown>>([
       this.vault.db.prepare(`
         SELECT r.id, r.space_id, r.path, r.title, r.type, r.status, r.markdown, r.sources, r.revision,
-               r.created_at, r.updated_at, s.title AS space, c.label AS writer
+               r.created_at, r.updated_at, s.title AS space, c.label AS writer, r.import_origin
         FROM records r JOIN spaces s ON s.id = r.space_id JOIN connections c ON c.id = r.writer_id
         WHERE r.space_id IN (SELECT value FROM json_each(?))
         ORDER BY r.space_id, r.path
@@ -274,11 +275,12 @@ export class OwnerVault {
       `).bind(scopes),
     ])
     const entries: Record<string, Uint8Array> = {}
-    const catalog = ((records?.results ?? []) as (OwnerEntry & { space_id: string; space: string })[])
-      .map(({ markdown, sources, ...item }) => {
+    const catalog = ((records?.results ?? []) as (OwnerEntry & { space_id: string; space: string; import_origin: string | null })[])
+      .map(({ markdown, sources, import_origin, ...item }) => {
         const filename = `spaces/${item.space_id}/${item.path}`
         entries[filename] = strToU8(markdown)
-        return { ...item, filename, sources: JSON.parse(sources) as unknown }
+        return { ...item, filename, sources: JSON.parse(sources) as unknown,
+          ...(import_origin ? { imported_from: JSON.parse(import_origin) as ImportOrigin } : {}) }
       })
     const profile = ((fields?.results ?? []) as ProfileFieldRow[]).map((row) => {
       const { value, ...field } = profileField(row)

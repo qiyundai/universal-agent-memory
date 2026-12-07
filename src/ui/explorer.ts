@@ -4,12 +4,14 @@ import {
   createRecord, issueStatus, recordId, recordPatch, revisionNumber, VaultError,
 } from '../contracts'
 import { recordRelationships, reviewRelationship } from '../graph'
-import { json, readBody, RequestTooLarge } from '../http'
+import { json, readBody, readBytes, RequestTooLarge } from '../http'
+import { maxImportReview, maxImportUpload, previewImports, reviewedImports } from '../imports'
 import { markdownParser } from '../markdown'
 import { createHostedVault, hasOwnerInvite } from '../onboarding'
 import { OwnerVault } from '../owner'
 import { PersonalProfile, profileDraft, profileFieldKey } from '../profile'
 import { authenticate, authenticateOwner, requireSpace, type ConnectionScope, Vault } from '../vault'
+import { importResult, importReview, importUpload } from './imports'
 import {
   connectionsPage, createProfilePage, detail, document, editor, html, loginPage, ownerSetupPage,
   profileEditor, profilePage, recordList, reviewPage, shell, vaultUrl,
@@ -143,6 +145,36 @@ async function profileView(owner: OwnerVault, workspace: string, params: URLSear
   return workspacePage(owner, space.id, { view: 'profile', title: 'Personal profile', content }, local)
 }
 
+async function uploadImport(request: Request, owner: OwnerVault, local: boolean) {
+  const type = request.headers.get('Content-Type') ?? ''
+  if (!/^multipart\/form-data(?:\s*;|$)/i.test(type)) throw new VaultError('invalid_import', 'Choose files with the import form.')
+  const body = await readBytes(request, maxImportUpload)
+  let form: FormData
+  try {
+    form = await new Response(body, { headers: { 'Content-Type': type } }).formData()
+  } catch {
+    throw new VaultError('invalid_import', 'The upload could not be read. Choose the files again.')
+  }
+  const space = recordId.parse(form.get('space'))
+  requireSpace(owner.vault.principal, space, true)
+  const files = form.getAll('files')
+  if (!files.every((file): file is File => file instanceof File && file.size > 0)) {
+    throw new VaultError('invalid_import', 'Choose text files with content.')
+  }
+  const entries = await previewImports(files)
+  const matches = await owner.vault.importMatches(space, entries)
+  const name = owner.vault.principal.spaces.find((item) => item.id === space)?.title ?? 'this space'
+  return workspacePage(owner, space, { view: 'import', title: 'Review import', content: importReview(space, name, entries, matches) }, local)
+}
+
+async function saveImport(request: Request, owner: OwnerVault, local: boolean) {
+  const fields = new URLSearchParams(await readBody(request, maxImportReview))
+  const space = recordId.parse(fields.get('space'))
+  requireSpace(owner.vault.principal, space, true)
+  const { records, skipped } = await owner.vault.importRecords(space, reviewedImports(space, fields))
+  return workspacePage(owner, space, { view: 'import', title: 'Import finished', content: importResult(space, records, skipped) }, local)
+}
+
 async function ownerAction(request: Request, owner: OwnerVault, local: boolean) {
   const { vault } = owner
   const fields = new URLSearchParams(await readBody(request, 200_000))
@@ -241,6 +273,8 @@ async function ownerView(url: URL, owner: OwnerVault, local: boolean) {
   if (!space) return notice('Choose a space available to this owner.', 404)
   const view = params.get('view') ?? 'files'
   if (view === 'profile') return profileView(owner, space.id, params, local)
+  if (view === 'import') return workspacePage(owner, space.id, { view: 'import', title: 'Import memories',
+    content: importUpload(space.id, vault.principal.spaces) }, local)
   if (view === 'review') {
     const sessionId = params.get('session')
     const [issues, connections, overview, session] = await Promise.all([
@@ -322,6 +356,8 @@ export async function explorer(request: Request, env: Env, ctx: ExecutionContext
     }
     const owner = new OwnerVault(new Vault(env.DB, principal))
     if (request.method === 'POST' && url.pathname === '/vault/action') return await ownerAction(request, owner, local)
+    if (request.method === 'POST' && url.pathname === '/vault/import/preview') return await uploadImport(request, owner, local)
+    if (request.method === 'POST' && url.pathname === '/vault/import/save') return await saveImport(request, owner, local)
     if (request.method === 'GET' && url.pathname === '/vault/export') {
       const requestedSpace = url.searchParams.get('space')
       const spaces = requestedSpace ? [recordId.parse(requestedSpace)] : principal.spaces.map((space) => space.id)
@@ -340,7 +376,8 @@ export async function explorer(request: Request, env: Env, ctx: ExecutionContext
       return notice(error.message, status)
     }
     if (error instanceof z.ZodError) return notice(error.issues[0]?.message ?? 'Check the submitted fields.', 400)
-    if (error instanceof RequestTooLarge) return notice('This form is too large. Shorten the note and try again.', 413)
+    if (error instanceof RequestTooLarge) return notice(url.pathname.startsWith('/vault/import/')
+      ? 'This import is too large. Try fewer or smaller files.' : 'This form is too large. Shorten the note and try again.', 413)
     console.error({ event: 'explorer_request_failed', error: error instanceof Error ? error.name : 'UnknownError' })
     return notice('The vault is temporarily unavailable.', 503)
   }

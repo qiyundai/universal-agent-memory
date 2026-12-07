@@ -163,7 +163,7 @@ function fileMenu(space: string, files: TreeFile[], selectedPath = '', selectedR
 }
 
 export type VaultPage = {
-  view: 'files' | 'review' | 'connections' | 'profile'
+  view: 'files' | 'review' | 'connections' | 'profile' | 'import'
   title: string
   content: string
   folder?: string
@@ -174,7 +174,7 @@ export function shell(principal: Principal, spaceId: string, files: TreeFile[], 
   const { view, title, content, folder, record } = current
   const spaceName = principal.spaces.find((space) => space.id === spaceId)?.title ?? 'Space'
   const spaces = principal.spaces.map((space) => `<li><a class="nav-link" href="${html(vaultUrl({ space: space.id }))}"${space.id === spaceId ? ' aria-current="page"' : ''}>${html(space.title)}</a></li>`).join('')
-  const tools = [['profile', 'Personal profile'], ['review', 'Memory Checkup'], ['connections', 'Connections']].map(([key, label]) =>
+  const tools = [['profile', 'Personal profile'], ['import', 'Import memories'], ['review', 'Memory Checkup'], ['connections', 'Connections']].map(([key, label]) =>
     `<a class="nav-link" href="${html(vaultUrl({ space: spaceId, view: key }))}"${view === key ? ' aria-current="page"' : ''}>${label}</a>`).join('')
   const leading = `<button class="button button-icon tree-toggle" type="button" id="tree-toggle" aria-controls="file-tree" aria-label="Hide file tree" aria-expanded="true" title="Hide file tree">${icon('tree')}</button>`
   const trailing = `<div class="row masthead-actions">
@@ -348,6 +348,8 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
         <div><dt>Last writer</dt><dd>${html(record.writer ?? 'Unknown')}</dd></div>
         <div><dt>Updated</dt><dd>${when(record.updated_at)}</dd></div>
         <div><dt>Record ID</dt><dd class="identifier">${html(record.id)}</dd></div>
+        ${record.imported_from ? `<div><dt>Imported from</dt><dd>${html(record.imported_from.name)}${record.imported_from.format === 'memory_export' ? ` · Entry ${record.imported_from.entry}` : ''}</dd></div>
+          <div><dt>Imported</dt><dd>${when(record.imported_from.imported_at)}</dd></div>` : ''}
       </dl></details>
       <details class="detail-section"><summary>Manage file</summary><div class="stack-tight manage-file">
         ${status !== 'archived' ? action('Archive', 'archive', fields) : ''}

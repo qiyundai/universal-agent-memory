@@ -105,6 +105,38 @@ test('reviews and corrects a private profile field on a phone viewport', async (
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([])
 })
 
+test('previews files and saves only the corrected notes selected by the owner', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await ownerLogin(page)
+  await openVaultTool(page, 'Personal profile')
+  const setup = page.getByRole('button', { name: 'Create Personal space' })
+  if (await setup.isVisible()) await setup.click()
+  await openVaultTool(page, 'Import memories')
+  await page.getByLabel('Destination').selectOption({ label: 'Personal' })
+  await page.getByLabel('Files').setInputFiles([
+    { name: 'bench.md', mimeType: 'text/markdown', buffer: Buffer.from('# Bench review\n\nFictional draft.') },
+    { name: 'retired.txt', mimeType: 'text/plain', buffer: Buffer.from('Retired display notes.') },
+  ])
+  await page.getByRole('button', { name: 'Preview notes' }).click()
+  await expect(page.getByRole('heading', { name: 'Review import' })).toBeVisible()
+  const bench = page.getByRole('region', { name: 'Bench review' })
+  await bench.getByLabel('Title').fill('Reviewed bench note')
+  await bench.getByLabel('Markdown').fill('Use the spare tabletop controller.')
+  await page.getByRole('checkbox', { name: 'Include retired' }).uncheck()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([])
+  await page.getByRole('button', { name: 'Save selected notes' }).click()
+  await expect(page.getByText('Saved 1 note.', { exact: true })).toBeVisible()
+  const saved = page.getByRole('list', { name: 'Imported notes' })
+  await expect(saved.getByRole('link')).toHaveCount(1)
+  await saved.getByRole('link', { name: 'Reviewed bench note' }).click()
+  await expect(page.getByText('Use the spare tabletop controller.', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Details', exact: true }).click()
+  const details = page.getByRole('dialog', { name: 'Details' })
+  await details.getByText('Properties', { exact: true }).click()
+  await expect(details.getByText('bench.md', { exact: true })).toBeVisible()
+})
+
 for (const [name, width, height] of [['desktop', 1440, 900], ['phone', 390, 844]]) {
   test(`renders accessible file details on ${name}`, async ({ page }) => {
     await page.setViewportSize({ width, height })
