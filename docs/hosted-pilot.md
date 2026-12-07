@@ -37,6 +37,20 @@ In Cloudflare Zero Trust, add a self-hosted Access application for the Worker ho
 
 The [ChatGPT Sites setup and handoff test](feasibility.md#live-test) use this HTTPS endpoint and the separate ChatGPT key.
 
+## Invite an owner
+
+Allow the approved sign-in email in the same Access application and create a seven-day vault invitation against the dedicated D1 database.
+
+```powershell
+$env:UAM_TRIAL_OWNER_EMAIL = Read-Host 'Invited owner’s Access email'
+npm run trial -- invite --remote
+Remove-Item Env:UAM_TRIAL_OWNER_EMAIL
+```
+
+Give the invitee the `/vault` URL. After signing in, they name their first project and create their vault. It includes a private Personal space. When testing with two owners, confirm each can export their own project and cannot open or export the other owner’s project.
+
+From **Connections**, the owner can create a read-only or writable key for the selected space, replace it, or revoke it. Replacement keeps the connection and its permissions and invalidates the old key immediately.
+
 ## Roll back a Worker release
 
 Record the current version before a rollout. Back up D1 before schema changes and check that the rollback version supports the current schema. D1 recovery is a separate operation. [Worker deployments and rollback](https://developers.cloudflare.com/workers/wrangler/commands/workers/) · [Hosted recovery work](https://github.com/qiyundai/universal-agent-memory/issues/15)

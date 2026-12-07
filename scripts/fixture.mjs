@@ -37,7 +37,7 @@ export function makeFixture() {
   }
 }
 
-function quote(value) {
+export function quote(value) {
   return `'${value.replaceAll("'", "''")}'`
 }
 

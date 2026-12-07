@@ -84,6 +84,9 @@
   .button-danger { color: var(--danger-text); }
   .button:disabled { cursor: default; color: var(--text-secondary); background-color: var(--surface-muted); }
   .field { display: grid; gap: var(--space-1); font-size: var(--text-small); font-weight: var(--weight-medium); }
+  .form-options { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+  .form-options legend { padding: 0; font-size: var(--text-small); font-weight: var(--weight-medium); }
+  .form-option { min-block-size: var(--control-height); padding-inline-end: var(--space-3); }
   .input {
     color: var(--text);
     background-color: var(--surface);
@@ -93,6 +96,7 @@
     min-inline-size: 0;
     padding: var(--space-2) var(--space-3);
     box-sizing: border-box;
+    font-size: var(--text-base);
     font-weight: var(--weight-medium);
   }
   .editor { inline-size: 100%; font-family: var(--font-code); resize: vertical; }

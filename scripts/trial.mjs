@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
-import { fixtureSql, makeFixture } from './fixture.mjs'
+import { fixtureSql, makeFixture, quote } from './fixture.mjs'
 import { createTrialConfig, trialConfigPath, trialName, trialTarget, verifyTrialDatabase } from './trial-config.mjs'
 
 const { positionals: [action], values } = parseArgs({
@@ -64,7 +64,7 @@ async function configure() {
   console.log(`Hosted pilot settings written locally to ${path}.`)
 }
 
-async function hostedSeedTarget() {
+async function hostedOwnerTarget() {
   const target = trialTarget(JSON.parse(await readFile(configPath, 'utf8')))
   const ownerEmail = process.env.UAM_TRIAL_OWNER_EMAIL?.trim().toLowerCase()
   if (!ownerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ownerEmail)) {
@@ -77,7 +77,7 @@ async function hostedSeedTarget() {
 
 async function seed() {
   await mkdir(directory, { recursive: true })
-  const hosted = values.remote ? await hostedSeedTarget() : undefined
+  const hosted = values.remote ? await hostedOwnerTarget() : undefined
   let fixture
   try {
     fixture = await readFixture()
@@ -96,6 +96,21 @@ async function seed() {
   runWrangler(['d1', 'migrations', 'apply', 'DB', target])
   runWrangler(['d1', 'execute', 'DB', '--file', sql, target])
   console.log(`Harbor Sketch is ready. Trial credentials are stored locally in ${fixturePath}.`)
+}
+
+async function invite() {
+  if (!values.remote) throw new Error('Use --remote to invite an owner to the hosted pilot.')
+  await mkdir(directory, { recursive: true })
+  const { ownerEmail } = await hostedOwnerTarget()
+  const email = quote(ownerEmail)
+  const expires = quote(new Date(Date.now() + 7 * 86_400_000).toISOString())
+  runWrangler(['d1', 'migrations', 'apply', 'DB', '--remote'])
+  runWrangler(['d1', 'execute', 'DB', '--remote', '--command', `
+    INSERT INTO owner_invites (email, expires_at)
+    SELECT ${email}, ${expires} WHERE NOT EXISTS (SELECT 1 FROM vaults WHERE lower(owner_email) = ${email})
+    ON CONFLICT (email) DO UPDATE SET expires_at = excluded.expires_at
+  `])
+  console.log('Owner access is ready in D1. Allow the sign-in email in the pilot Access policy.')
 }
 
 async function ownerRequest(path, body, token) {
@@ -117,8 +132,9 @@ async function ownerRequest(path, body, token) {
 async function main() {
   if (action === 'configure') return configure()
   if (action === 'seed') return seed()
+  if (action === 'invite') return invite()
   if (action !== 'checkup' && action !== 'approve') {
-    throw new Error('Use trial configure, trial seed, trial checkup, or trial approve.')
+    throw new Error('Use trial configure, trial seed, trial invite, trial checkup, or trial approve.')
   }
   if (values.remote) throw new Error('Open the hosted vault with Access to start checkups or approve decisions.')
   const fixture = await readFixture()

@@ -46,6 +46,7 @@ const emulator = new Miniflare(convertV4MiniflareOptions({
     },
     ...[
       ['hosted-owner', hostedFixture.hosted.ownerEmail],
+      ['hosted-invitee', 'Invited@Example.Invalid'],
       ['hosted-uninvited', 'uninvited@example.invalid'],
       ['hosted-anonymous', null],
     ].map(([name, email]) => ({
@@ -193,6 +194,82 @@ test('keeps the hosted health and scoped MCP paths available with trial routes d
   }, headers)), 1)
   assert.match(read.structuredContent.markdown, /lighthouse display/)
   assert.equal((await worker.fetch(origin + '/trial/checkups', request('list_spaces', {}, headers))).status, 404)
+})
+
+test('creates private spaces once for a signed-in invitee and denies another owner’s records', async () => {
+  const domain = 'https://hosted-invitee.example.invalid'
+  const invitee = 'invited@example.invalid'
+  const db = await emulator.getD1Database('DB', 'hosted-invitee')
+  await db.prepare('INSERT INTO owner_invites (email, expires_at) VALUES (?, ?), (?, ?)')
+    .bind(invitee, '2099-01-01T00:00:00.000Z', 'uninvited@example.invalid', '2000-01-01T00:00:00.000Z').run()
+  const apply = (origin, project, submittedFrom = origin) => emulator.dispatchFetch(origin + '/vault/setup', {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { Origin: submittedFrom },
+    body: new URLSearchParams({ project }),
+  })
+  assert.match(await (await emulator.dispatchFetch(domain + '/vault')).text(), /Create your vault/)
+  assert.equal((await apply(domain, 'Fable Studio', 'https://other.example.invalid')).status, 403)
+  assert.equal((await apply('https://hosted-uninvited.example.invalid', 'Fable Studio')).status, 401)
+  const invalid = await apply(domain, '   ')
+  assert.equal(invalid.status, 400)
+  assert.match(await invalid.text(), /Enter a project name/)
+
+  const responses = await Promise.all([apply(domain, 'Fable Studio'), apply(domain, 'Fable Studio')])
+  assert.deepEqual(responses.map((response) => response.status), [303, 303])
+  const created = await db.prepare(`
+    SELECT s.id, s.title, s.kind FROM spaces s JOIN vaults v ON v.id = s.vault_id
+    WHERE v.owner_email = ? ORDER BY s.kind
+  `).bind(invitee).all()
+  assert.deepEqual(created.results.map(({ title, kind }) => ({ title, kind })), [
+    { title: 'Personal', kind: 'personal' }, { title: 'Fable Studio', kind: 'project' },
+  ])
+  assert.equal(await db.prepare('SELECT email FROM owner_invites WHERE email = ?').bind(invitee).first(), null)
+  const projectId = created.results[1].id
+  const opened = await emulator.dispatchFetch(domain + '/vault?space=' + projectId)
+  assert.equal(opened.status, 200)
+  const page = await opened.text()
+  assert.match(page, /Fable Studio/)
+  assert.doesNotMatch(page, /Harbor Sketch/)
+  assert.equal((await emulator.dispatchFetch(domain + '/vault/export?space=' + projectId)).status, 200)
+  assert.equal((await emulator.dispatchFetch(domain + '/vault/export?space=' + hostedFixture.space)).status, 404)
+  assert.equal((await emulator.dispatchFetch('https://hosted-owner.example.invalid/vault?space=' + projectId)).status, 404)
+})
+
+test('replaces and revokes hosted credentials while preserving their selected space and access', async () => {
+  const domain = 'https://hosted-owner.example.invalid'
+  const post = (intent, fields) => emulator.dispatchFetch(domain + '/vault/action', {
+    method: 'POST', redirect: 'manual', headers: { Origin: domain },
+    body: new URLSearchParams({ space: hostedFixture.space, intent, ...fields }),
+  })
+  const issueKey = async (intent, fields) => {
+    const response = await post(intent, fields)
+    assert.equal(response.status, 200)
+    const body = await response.text()
+    assert.match(body, /shown once/)
+    return body.match(/value="(uam_[a-zA-Z0-9_-]{43})"/)?.[1]
+  }
+  const mcp = (token, name, args = {}) => emulator.dispatchFetch('https://hosted-anonymous.example.invalid/mcp', {
+    method: 'POST', headers: { ...jsonHeaders, Authorization: 'Bearer ' + token },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  })
+  const token = await issueKey('create_connection', { label: 'Inspection assistant', access: 'read' })
+  assert.ok(token)
+  const db = await emulator.getD1Database('DB', 'hosted-owner')
+  const { id } = await db.prepare('SELECT id FROM connections WHERE label = ?').bind('Inspection assistant').first()
+  const target = { connection: id }
+  assert.equal((await post('replace_connection', { ...target, space: hostedFixture.privateSpace })).status, 404)
+  const replacement = await issueKey('replace_connection', target)
+  assert.ok(replacement)
+  assert.notEqual(replacement, token)
+  assert.equal((await mcp(token, 'list_spaces')).status, 401)
+  const { result } = await wire(await mcp(replacement, 'list_spaces'), 1)
+  assert.deepEqual(result.structuredContent.spaces, [{ id: hostedFixture.space, title: 'Harbor Sketch', access: 'read' }])
+  const { result: denied } = await wire(await mcp(replacement, 'read_memory', { record_id: hostedFixture.otherId }), 1)
+  assert.equal(denied.structuredContent.code, 'not_found')
+  assert.equal((await post('revoke_connection', target)).status, 303)
+  assert.equal((await mcp(replacement, 'list_spaces')).status, 401)
+  assert.equal((await post('replace_connection', target)).status, 404)
 })
 
 test('authenticates both protocol envelopes and rejects expired credentials', async () => {

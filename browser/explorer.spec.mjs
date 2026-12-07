@@ -53,6 +53,23 @@ async function ownerLogin(page) {
   await expect(page.getByRole('heading', { name: 'Harbor Sketch' })).toBeVisible()
 }
 
+test('makes connection scope and key actions clear on a phone viewport', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await ownerLogin(page)
+  await page.getByRole('link', { name: 'Connections' }).click()
+  await expect(page.getByText(/assistant can read notes and links in Harbor Sketch/)).toBeVisible()
+  await expect(page.getByRole('radio', { name: 'Read only' })).toBeChecked()
+  await page.getByLabel('Assistant name').fill('Phone review')
+  await page.getByRole('button', { name: 'Create key' }).click()
+  await expect(page.getByLabel('Agent key')).toBeVisible()
+  await page.getByRole('button', { name: 'Replace key for Phone review' }).click()
+  await expect(page.getByRole('heading', { name: 'New agent key' })).toBeVisible()
+  await page.getByRole('button', { name: 'Revoke key for Phone review' }).click()
+  await expect(page.getByText('Revoked', { exact: false })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([])
+})
+
 for (const [name, width, height] of [['desktop', 1440, 900], ['phone', 390, 844]]) {
   test(`renders accessible file details on ${name}`, async ({ page }) => {
     await page.setViewportSize({ width, height })

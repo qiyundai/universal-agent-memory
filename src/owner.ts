@@ -17,6 +17,14 @@ export type Listing = {
 type OwnerEntry = Listing & { markdown: string; sources: string }
 type Revision = { revision: number; title: string; status: string; committed_at: string; writer: string }
 
+async function newConnectionKey() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32))
+  const token = `uam_${btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')}`
+  const tokenHash = await hashToken(token)
+  const expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString()
+  return { token, tokenHash, expiresAt }
+}
+
 export class OwnerVault {
   constructor(readonly vault: Vault) {
     if (vault.principal.role !== 'owner') throw new VaultError('owner_required', 'The vault owner must sign in.')
@@ -191,17 +199,28 @@ export class OwnerVault {
     requireSpace(this.vault.principal, spaceId, true)
     const { db, principal } = this.vault
     const id = crypto.randomUUID()
-    const bytes = crypto.getRandomValues(new Uint8Array(32))
-    const token = `uam_${btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')}`
-    const expires = new Date(Date.now() + 30 * 86_400_000).toISOString()
+    const { token, tokenHash, expiresAt } = await newConnectionKey()
     await db.batch([
       db.prepare(`
         INSERT INTO connections (id, vault_id, label, role, token_hash, expires_at)
         VALUES (?, ?, ?, 'agent', ?, ?)
-      `).bind(id, principal.vault_id, label, await hashToken(token), expires),
+      `).bind(id, principal.vault_id, label, tokenHash, expiresAt),
       db.prepare('INSERT INTO connection_spaces (vault_id, connection_id, space_id, access) VALUES (?, ?, ?, ?)')
         .bind(principal.vault_id, id, spaceId, access),
     ])
+    return token
+  }
+
+  async replaceConnection(spaceId: string, id: string) {
+    requireSpace(this.vault.principal, spaceId, true)
+    const { db, principal } = this.vault
+    const { token, tokenHash, expiresAt } = await newConnectionKey()
+    const result = await db.prepare(`
+      UPDATE connections SET token_hash = ?, expires_at = ?
+      WHERE id = ? AND vault_id = ? AND role = 'agent' AND revoked_at IS NULL
+        AND EXISTS (SELECT 1 FROM connection_spaces WHERE connection_id = ? AND space_id = ?)
+    `).bind(tokenHash, expiresAt, id, principal.vault_id, id, spaceId).run()
+    if (!result.meta.changes) throw new VaultError('not_found', 'The connection has already been revoked or is unavailable.')
     return token
   }
 

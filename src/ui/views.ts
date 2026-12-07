@@ -42,10 +42,10 @@ function when(value: string) {
   return `<time datetime="${html(value)}">${html(value.slice(0, 10))}</time>`
 }
 
-function action(label: string, intent: string, fields: Record<string, unknown>, classes = '') {
+function action(label: string, intent: string, fields: Record<string, unknown>, classes = '', accessibleName?: string) {
   return `<form method="post" action="/vault/action">${input('intent', intent)}
     ${Object.entries(fields).map(([name, value]) => input(name, value)).join('')}
-    <button class="button${classes ? ` ${classes}` : ''}" type="submit">${html(label)}</button>
+    <button class="button${classes ? ` ${classes}` : ''}" type="submit"${accessibleName ? ` aria-label="${html(accessibleName)}"` : ''}>${html(label)}</button>
   </form>`
 }
 
@@ -85,6 +85,21 @@ export function loginPage(local: boolean, error?: string) {
     <h1>Open your vault</h1>
     ${error ? `<p class="notice" role="alert">${html(error)}</p>` : ''}
     ${local ? form : '<p>Use your owner sign-in to open this private vault.</p>'}
+  </div></main>`)
+}
+
+export function ownerSetupPage(project = '', error?: string) {
+  return document('Create your vault', `<main class="login" id="main"><div class="panel panel-body stack">
+    <h1 id="setup-title">Create your vault</h1>
+    <p>You’ll start with a private Personal space and one project. You choose which assistants can access each space.</p>
+    <form class="stack" method="post" action="/vault/setup" aria-labelledby="setup-title">
+      <div class="field">
+        <label for="project-name">First project name</label>
+        ${error ? `<p class="notice" id="project-error">${html(error)}</p>` : ''}
+        <input class="input" id="project-name" name="project" required maxlength="80" value="${html(project)}"${error ? ' aria-invalid="true" aria-describedby="project-error" autofocus' : ''}>
+      </div>
+      <button class="button button-primary" type="submit">Create vault</button>
+    </form>
   </div></main>`)
 }
 
@@ -292,23 +307,35 @@ export function reviewPage(space: string, issues: Awaited<ReturnType<OwnerVault[
     </section>`
 }
 
-export function connectionsPage(space: string, connections: Awaited<ReturnType<OwnerVault['connections']>>, token?: string) {
+export function connectionsPage(space: string, spaceName: string,
+  connections: Awaited<ReturnType<OwnerVault['connections']>>, token?: string) {
   return `<h1>Connections</h1>
     ${token ? `<section class="panel panel-body stack"><h2>New agent key</h2><p>Copy this key into the agent’s credential settings. It is shown once.</p>
       <label class="field" for="issued-key">Agent key<input class="input editor" id="issued-key" readonly value="${html(token)}" autocomplete="off"></label></section>` : ''}
-    <section class="panel panel-body stack"><h2>Add an agent</h2>
-      <form method="post" action="/vault/action" class="row">
+    <section class="panel panel-body stack"><h2 id="connection-title">Add an agent</h2>
+      <form method="post" action="/vault/action" class="stack" aria-labelledby="connection-title">
         ${input('intent', 'create_connection')}${input('space', space)}
-        <label class="field" for="label">Name<input class="input" id="label" name="label" maxlength="80" required></label>
-        <label class="field" for="access">Access<select class="input" id="access" name="access"><option value="read">Read only</option><option value="write">Read and write</option></select></label>
-        <button class="button button-primary" type="submit">Create key</button>
+        <div class="field"><label for="label">Assistant name</label><input class="input" id="label" name="label" maxlength="80" required></div>
+        <fieldset class="form-options stack-tight" aria-describedby="connection-scope">
+          <legend>Access</legend>
+          <p class="quiet" id="connection-scope">The assistant can read notes and links in <strong>${html(spaceName)}</strong>. Write access also lets it save and edit notes there.</p>
+          <div class="row">
+            <label class="row form-option" for="key-read"><input type="radio" id="key-read" name="access" value="read" checked>Read only</label>
+            <label class="row form-option" for="key-write"><input type="radio" id="key-write" name="access" value="write">Read and write</label>
+          </div>
+        </fieldset>
+        <div><button class="button button-primary" type="submit">Create key</button></div>
       </form>
     </section>
     <section class="panel panel-body stack"><h2>Agent keys</h2>
+      ${connections.some((item) => !item.revoked_at) ? '<p class="quiet">Replacing a key disables the old one immediately.</p>' : ''}
       ${connections.length ? `<ul class="review-list">${connections.map((item) => `<li class="row row-spread"><div>
         <strong>${html(item.label)}</strong><p class="quiet">${item.access === 'read' ? 'Read only' : 'Read and write'}
         ${item.revoked_at ? ' · Revoked' : ` · Expires ${when(item.expires_at)}`}</p></div>
-        ${item.revoked_at ? '' : action('Revoke', 'revoke_connection', { space, connection: item.id })}</li>`).join('')}</ul>` :
+        ${item.revoked_at ? '' : `<div class="row">
+          ${action('Replace key', 'replace_connection', { space, connection: item.id }, '', `Replace key for ${item.label}`)}
+          ${action('Revoke', 'revoke_connection', { space, connection: item.id }, '', `Revoke key for ${item.label}`)}
+        </div>`}</li>`).join('')}</ul>` :
         '<p class="quiet">No agent keys in this space</p>'}
     </section>`
 }

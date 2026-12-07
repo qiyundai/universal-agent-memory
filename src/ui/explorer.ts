@@ -6,10 +6,11 @@ import {
 import { recordRelationships, reviewRelationship } from '../graph'
 import { json, readBody, RequestTooLarge } from '../http'
 import { markdownParser } from '../markdown'
+import { createHostedVault, hasOwnerInvite } from '../onboarding'
 import { OwnerVault } from '../owner'
 import { authenticate, authenticateOwner, requireSpace, Vault } from '../vault'
 import {
-  connectionsPage, detail, document, editor, html, loginPage, recordList, reviewPage, shell, vaultUrl,
+  connectionsPage, detail, document, editor, html, loginPage, ownerSetupPage, recordList, reviewPage, shell, vaultUrl,
 } from './views'
 import tokensCss from './tokens.css'
 import explorerCss from './explorer.css'
@@ -17,6 +18,7 @@ import explorerCss from './explorer.css'
 const sessionCookie = 'uam_trial'
 const csp = "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 const allowedStatus = z.enum(['all', 'active', 'proposed', 'approved', 'superseded', 'archived'])
+const projectName = z.string().trim().min(1, 'Enter a project name.').max(80, 'Use 80 characters or fewer.')
 
 markdownParser.renderer.rules.image = (tokens, index) => html(tokens[index]?.content)
 
@@ -74,6 +76,21 @@ async function ownerSession(request: Request, url: URL, env: Env, local: boolean
   return redirect('/vault', sessionValue(token, 3600, url.protocol === 'https:'))
 }
 
+async function ownerSetup(request: Request, db: D1Database, email: string) {
+  const fields = new URLSearchParams(await readBody(request, 2048))
+  const project = fields.get('project') ?? ''
+  const name = projectName.safeParse(project)
+  if (!name.success) {
+    return await hasOwnerInvite(db, email)
+      ? page(ownerSetupPage(project, name.error.issues[0]?.message ?? 'Check the project name.'), 400)
+      : page(loginPage(false), 401)
+  }
+  const space = await createHostedVault(db, email, name.data)
+  if (space) return redirect(vaultUrl({ space }))
+  if (await authenticateOwner(db, email)) return redirect(vaultUrl())
+  return page(loginPage(false), 401)
+}
+
 async function ownerAction(request: Request, owner: OwnerVault, local: boolean) {
   const { vault } = owner
   const fields = new URLSearchParams(await readBody(request, 200_000))
@@ -93,7 +110,12 @@ async function ownerAction(request: Request, owner: OwnerVault, local: boolean) 
     const access = z.enum(['read', 'write']).parse(fields.get('access'))
     const token = await owner.createConnection(space, label, access)
     return page(shell(vault.principal, space, 'connections', 'Connections',
-      connectionsPage(space, await owner.connections(space), token), local))
+      connectionsPage(space, spaceName, await owner.connections(space), token), local))
+  }
+  if (intent === 'replace_connection') {
+    const token = await owner.replaceConnection(space, recordId.parse(fields.get('connection')))
+    return page(shell(vault.principal, space, 'connections', 'Connections',
+      connectionsPage(space, spaceName, await owner.connections(space), token), local))
   }
   if (intent === 'revoke_connection') {
     await owner.revokeConnection(space, recordId.parse(fields.get('connection')))
@@ -171,7 +193,7 @@ async function ownerView(url: URL, owner: OwnerVault, local: boolean) {
   }
   if (view === 'connections') {
     return page(shell(vault.principal, space.id, 'connections', 'Connections',
-      connectionsPage(space.id, await owner.connections(space.id)), local))
+      connectionsPage(space.id, space.title, await owner.connections(space.id)), local))
   }
   const folder = (params.get('folder') ?? '').slice(0, 240)
   if (view === 'new') return page(shell(vault.principal, space.id, 'files', 'New note', editor(space.id, space.title, folder), local))
@@ -214,10 +236,19 @@ export async function explorer(request: Request, env: Env, ctx: ExecutionContext
     }
     if (url.pathname === '/vault/session' && request.method === 'POST') return await ownerSession(request, url, env, local)
     const identity = await ctx.access?.getIdentity()
+    const email = identity?.email?.trim().toLowerCase()
     const token = local ? cookieToken(request) : null
-    const principal = identity?.email ? await authenticateOwner(env.DB, identity.email) :
+    const principal = email ? await authenticateOwner(env.DB, email) :
       token ? await authenticate(env.DB, `Bearer ${token}`) : null
-    if (principal?.role !== 'owner') return page(loginPage(local), 401)
+    if (email && request.method === 'POST' && url.pathname === '/vault/setup') {
+      return principal?.role === 'owner' ? redirect(vaultUrl()) : await ownerSetup(request, env.DB, email)
+    }
+    if (principal?.role !== 'owner') {
+      if (email && request.method === 'GET' && url.pathname === '/vault' && await hasOwnerInvite(env.DB, email)) {
+        return page(ownerSetupPage())
+      }
+      return page(loginPage(local), 401)
+    }
     const owner = new OwnerVault(new Vault(env.DB, principal))
     if (request.method === 'POST' && url.pathname === '/vault/action') return await ownerAction(request, owner, local)
     if (request.method === 'GET' && url.pathname === '/vault/export') {
