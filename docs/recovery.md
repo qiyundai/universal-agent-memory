@@ -24,7 +24,7 @@ For a local drill, use an isolated Wrangler checkout, a generated fixture databa
 ## Restore into an isolated database
 
 1. Pause writes and refresh jobs. Record the incident time and choose a backup taken before the problem. Capture the source again to record current account membership, revocations, and deletions. Use a trusted capture of the same database from after the backup. Keep the recovered system isolated if current controls are unavailable or their integrity is uncertain.
-2. Make the recovery plan with the same checkout and key used for the captures. Only the older archive supplies record content. The newer capture controls which accounts, records, and grants survive. The plan invalidates existing agent and note-source keys and discards pending invitations.
+2. Make the plan from the current checkout using the same recovery key for both captures. The tool can read an earlier backup from that checkout's migration history. It first applies the intervening migrations in memory, then reconciles the result against the newer capture from the current schema. The older archive supplies the recovered content. The newer capture controls which accounts, records, and grants survive. The plan invalidates existing agent and note-source keys and discards pending invitations.
 
    ```powershell
    $env:UAM_RECOVERY_KEY = Read-Host -MaskInput 'Recovery key'
@@ -34,7 +34,7 @@ For a local drill, use an isolated Wrangler checkout, a generated fixture databa
    Remove-Item Env:UAM_RECOVERY_KEY
    ```
 
-3. Create a fresh D1 database and copy the hosted Wrangler configuration into a separate file. Set its Worker name and D1 name and UUID to the isolated resources. Verify the target UUID and keep public access closed. Apply the matching migrations and import the prepared file into the empty database.
+3. Create a fresh D1 database and copy the hosted Wrangler configuration into a separate file. Set its Worker name and D1 name and UUID to the isolated resources. Verify the target UUID and keep public access closed. Apply the migrations through the `targetMigration` printed by the plan, then import the prepared file into the empty database.
 
    ```powershell
    $uamRecoveryConfig = Read-Host 'Path to the isolated Worker configuration'

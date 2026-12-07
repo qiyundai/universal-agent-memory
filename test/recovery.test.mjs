@@ -16,9 +16,9 @@ const recoveryOwner = 'recovery-owner@example.invalid'
 const secondOwner = 'recovery-second@example.invalid'
 const removedOwner = 'recovery-removed@example.invalid'
 
-function recoveryFixture() {
+function recoveryFixture(migration) {
   const fixture = { ...makeFixture(), hosted: { ownerEmail: recoveryOwner } }
-  const db = createRecoveryDatabase()
+  const db = createRecoveryDatabase(migration)
   db.exec(fixtureSql(fixture))
   db.prepare('UPDATE vaults SET owner_email = ? WHERE id = ?').run(secondOwner, fixture.otherVault)
   const owner = fixture.clients.owner.id
@@ -143,17 +143,26 @@ async function recoveredWorker(t) {
   return { db, emulator }
 }
 
-test('restores encrypted fictional data into an empty Worker and reconciles current access and removals', async (t) => {
+test('restores a pre-migration archive into an empty Worker with current access and removals', async (t) => {
   const start = performance.now()
-  const state = recoveryFixture()
+  const backupMigration = '0012_record_removals.sql'
+  const state = recoveryFixture(backupMigration)
   const { db: original, fixture } = state
   t.after(() => original.close())
   const key = randomBytes(32)
   const sourceId = randomUUID()
-  const backup = sealRecoveryDump(serializeRecoveryDatabase(original).join('\n'), key, sourceId, before)
+  const oldDump = serializeRecoveryDatabase(original).join('\n')
+  const backup = sealRecoveryDump(oldDump, key, sourceId, before, backupMigration)
+  const staleSchema = sealRecoveryDump(oldDump, key, sourceId, after, backupMigration)
+  const migrations = new URL('../migrations/', import.meta.url)
+  const newerMigrations = (await readdir(migrations)).sort().filter((name) => name > backupMigration)
+  assert.ok(newerMigrations.length)
+  for (const name of newerMigrations) original.exec(await readFile(new URL(name, migrations), 'utf8'))
   currentRecoveryControls(state)
   const current = sealRecoveryDump(serializeRecoveryDatabase(original).join('\n'), key, sourceId, after)
   const { statements, report } = prepareRecovery(backup.envelope, current.envelope, key, after)
+  assert.equal(report.backupMigration, backupMigration)
+  assert.equal(report.targetMigration, newerMigrations.at(-1))
   assert.equal(report.snapshotGapSeconds, 120)
   assert.equal(report.newerRecordedChanges, 2)
   assert.equal(report.omittedVaults, 1)
@@ -163,7 +172,8 @@ test('restores encrypted fictional data into an empty Worker and reconciles curr
   assert.ok(!sql.includes(hash(fixture.clients.codex.token)))
   assert.ok(!sql.includes(hash(state.sourceKey)))
 
-  assert.throws(() => prepareRecovery(backup.envelope, backup.envelope, key), /captured after/)
+  assert.throws(() => prepareRecovery(backup.envelope, staleSchema.envelope, key), /latest migration schema/)
+  assert.throws(() => prepareRecovery(current.envelope, current.envelope, key), /captured after/)
   const corrupted = Buffer.from(backup.envelope)
   corrupted[corrupted.length - 1] ^= 1
   assert.throws(() => openRecoveryDump(corrupted, key), /failed authentication/)

@@ -170,7 +170,7 @@ export function prepareRecovery(backupEnvelope, currentEnvelope, key, restoredAt
   const backup = openRecoveryDump(backupEnvelope, key)
   let current
   try {
-    current = openRecoveryDump(currentEnvelope, key)
+    current = openRecoveryDump(currentEnvelope, key, { currentOnly: true })
     const oldTime = Date.parse(backup.metadata.capturedAt)
     const currentTime = Date.parse(current.metadata.capturedAt)
     if (backup.metadata.databaseId !== current.metadata.databaseId || currentTime <= oldTime) {
@@ -193,6 +193,8 @@ export function prepareRecovery(backupEnvelope, currentEnvelope, key, restoredAt
       statements,
       report: {
         sourceDatabaseId: backup.metadata.databaseId,
+        backupMigration: backup.migration,
+        targetMigration: current.migration,
         backupCapturedAt: backup.metadata.capturedAt,
         controlsCapturedAt: current.metadata.capturedAt,
         snapshotGapSeconds: (currentTime - oldTime) / 1000,
