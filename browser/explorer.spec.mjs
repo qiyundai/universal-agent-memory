@@ -254,3 +254,39 @@ test('starts an owner-scoped checkup and configures a deterministic reminder', a
   await page.getByRole('button', { name: 'Start checkup' }).click()
   await expect(page.getByLabel('Copy into your agent')).toHaveValue(/Session [0-9a-f-]{36}/)
 })
+
+test('manages a read-only note source on a phone viewport', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await ownerLogin(page)
+  await openVaultTool(page, 'Note sources')
+  const form = page.getByRole('form', { name: 'Connect Obsidian' })
+  await form.getByLabel('Source name').fill('Field notes')
+  await form.getByRole('button', { name: 'Connect Obsidian' }).click()
+  await expect(page.getByText(/Waiting for first refresh/)).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([])
+  const key = await page.getByRole('textbox', { name: 'Refresh key', exact: true }).inputValue()
+  const path = (await page.getByText(/npm run notes:sync/).textContent()).match(/--source ([a-f0-9-]{36})/)[1]
+  const updated = await page.request.post(new URL('/sources/' + path, base).href, {
+    headers: { Authorization: 'Bearer ' + key },
+    data: { result: 'obsidian', revision: 0, folder_identity: 'a'.repeat(64), notes: [{
+      id: crypto.randomUUID(), path: 'Shoreline.md', title: 'Fictional shoreline', markdown: 'Measurements from rehearsal.',
+      upstream_updated_at: fixture.now, digest: 'b'.repeat(64), file_identity: null, tags: ['fixture'],
+    }] },
+  })
+  expect(updated.ok()).toBe(true)
+  await page.goto(new URL('/vault?view=sources', base).href)
+  await expect(page.getByText(/Up to date/)).toBeVisible()
+  await page.getByRole('link', { name: 'Browse notes' }).click()
+  await expect(page.getByRole('heading', { name: 'Field notes' })).toBeVisible()
+  await expect(page.getByRole('link', { name: 'New note' })).toHaveCount(0)
+  await page.getByRole('main').getByRole('link', { name: /Fictional shoreline/ }).click()
+  await expect(page.getByText('Read-only note from')).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Edit note' })).toHaveCount(0)
+  await page.getByText('Read-only note from').getByRole('link', { name: 'Field notes' }).click()
+  await page.getByText('Disconnect', { exact: true }).click()
+  await page.getByLabel('Remove this source’s copies from the vault').check()
+  await page.getByRole('button', { name: 'Confirm disconnect' }).click()
+  await expect(page.getByText(/Disconnected/)).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Browse notes' })).toHaveCount(0)
+})

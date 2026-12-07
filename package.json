@@ -12,6 +12,7 @@
     "db:migrate": "wrangler d1 migrations apply memory --local",
     "trial": "node scripts/trial.mjs",
     "codex:setup": "node scripts/codex-setup.mjs",
+    "notes:sync": "node scripts/notes-sync.mjs",
     "types": "wrangler types .generated/worker.d.ts",
     "typecheck": "npm run types && tsc --noEmit",
     "lint:css": "stylelint src/ui/*.css",
@@ -24,6 +25,7 @@
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
     "fflate": "0.8.3",
+    "js-yaml": "5.5.1",
     "markdown-it": "15.0.3",
     "zod": "4.6.7"
   },

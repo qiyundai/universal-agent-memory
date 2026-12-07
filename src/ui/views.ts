@@ -4,6 +4,7 @@ import type { ConnectionScope, Principal, Vault } from '../vault'
 import type { PersonalProfile, profileDraft } from '../profile'
 import type { z } from 'zod'
 import type { recordRelationships } from '../graph'
+import type { ListedSource } from '../note-sources'
 
 const statuses = {
   active: 'Active', proposed: 'Proposed', approved: 'Approved',
@@ -130,8 +131,15 @@ export function ownerSetupPage(project = '', error?: string) {
 
 type TreeFolder = { files: TreeFile[]; children: Map<string, TreeFolder> }
 
+function folderName(path: string, sourceNames?: ReadonlyMap<string, string>) {
+  if (path === 'connected') return 'Connected notes'
+  return sourceNames?.get(path) ?? path.split('/').at(-1) ?? ''
+}
+
 function fileMenu(space: string, files: TreeFile[], selectedPath = '', selectedRecord = '') {
   const root: TreeFolder = { files: [], children: new Map() }
+  const sourceNames = new Map(files.flatMap((file) => file.source_id && file.source_label
+    ? [['connected/' + file.source_id, file.source_label] as const] : []))
   for (const file of files) {
     let folder = root
     for (const name of file.path.split('/').slice(0, -1)) {
@@ -149,9 +157,10 @@ function fileMenu(space: string, files: TreeFile[], selectedPath = '', selectedR
       const path = parent ? `${parent}/${name}` : name
       const selected = !selectedRecord && selectedPath === path
       const open = !parent || selectedPath === path || selectedPath.startsWith(`${path}/`)
-      return `<li><details${open ? ' open' : ''}><summary class="tree-folder">${html(name)}${icon('chevron')}</summary>
+      const label = folderName(path, sourceNames)
+      return `<li><details${open ? ' open' : ''}><summary class="tree-folder">${html(label)}${icon('chevron')}</summary>
         <ul class="tree-list tree-children" role="list">
-          <li><a class="tree-file folder-browse" href="${html(vaultUrl({ space, folder: path }))}" aria-label="Browse ${html(name)} folder"${selected ? ' aria-current="page"' : ''}>Browse folder</a></li>
+          <li><a class="tree-file folder-browse" href="${html(vaultUrl({ space, folder: path }))}" aria-label="Browse ${html(label)} folder"${selected ? ' aria-current="page"' : ''}>Browse folder</a></li>
           ${entries(children, path)}
         </ul></details></li>`
     }).join('')
@@ -163,7 +172,7 @@ function fileMenu(space: string, files: TreeFile[], selectedPath = '', selectedR
 }
 
 export type VaultPage = {
-  view: 'files' | 'review' | 'connections' | 'profile' | 'import'
+  view: 'files' | 'review' | 'connections' | 'profile' | 'import' | 'sources'
   title: string
   content: string
   folder?: string
@@ -174,7 +183,8 @@ export function shell(principal: Principal, spaceId: string, files: TreeFile[], 
   const { view, title, content, folder, record } = current
   const spaceName = principal.spaces.find((space) => space.id === spaceId)?.title ?? 'Space'
   const spaces = principal.spaces.map((space) => `<li><a class="nav-link" href="${html(vaultUrl({ space: space.id }))}"${space.id === spaceId ? ' aria-current="page"' : ''}>${html(space.title)}</a></li>`).join('')
-  const tools = [['profile', 'Personal profile'], ['import', 'Import memories'], ['review', 'Memory Checkup'], ['connections', 'Connections']].map(([key, label]) =>
+  const tools = [['profile', 'Personal profile'], ['import', 'Import memories'], ['sources', 'Note sources'],
+    ['review', 'Memory Checkup'], ['connections', 'Connections']].map(([key, label]) =>
     `<a class="nav-link" href="${html(vaultUrl({ space: spaceId, view: key }))}"${view === key ? ' aria-current="page"' : ''}>${label}</a>`).join('')
   const leading = `<button class="button button-icon tree-toggle" type="button" id="tree-toggle" aria-controls="file-tree" aria-label="Hide file tree" aria-expanded="true" title="Hide file tree">${icon('tree')}</button>`
   const trailing = `<div class="row masthead-actions">
@@ -208,11 +218,14 @@ export function shell(principal: Principal, spaceId: string, files: TreeFile[], 
   </dialog>`, { home: vaultUrl({ space: spaceId }), leading, trailing })
 }
 
-function breadcrumbs(spaceId: string, name: string, folder: string) {
+function breadcrumbs(spaceId: string, name: string, folder: string, sourceNames?: ReadonlyMap<string, string>) {
   const parts = folder ? folder.split('/') : []
   return `<nav aria-label="Breadcrumb"><ol class="breadcrumbs">
     <li>${link(name, vaultUrl({ space: spaceId }))}</li>
-    ${parts.map((part, index) => `<li><span aria-hidden="true">/ </span>${link(part, vaultUrl({ space: spaceId, folder: parts.slice(0, index + 1).join('/') }))}</li>`).join('')}
+    ${parts.map((_, index) => {
+      const path = parts.slice(0, index + 1).join('/')
+      return `<li><span aria-hidden="true">/ </span>${link(folderName(path, sourceNames), vaultUrl({ space: spaceId, folder: path }))}</li>`
+    }).join('')}
   </ol></nav>`
 }
 
@@ -226,8 +239,9 @@ export function recordList(options: {
   records: Listing[]
   folders: string[]
   next: boolean
+  sourceNames?: ReadonlyMap<string, string>
 }) {
-  const { space, name, folder, query, status, page, records, folders, next } = options
+  const { space, name, folder, query, status, page, records, folders, next, sourceNames } = options
   const rows = records.map((record) => `<li class="library-file">
     <a class="file-link" href="${html(vaultUrl({ space, record: record.id }))}">
       <span class="file-icon">${icon(record.type === 'decision' ? 'decision' : 'file')}</span>
@@ -238,11 +252,12 @@ export function recordList(options: {
   const filters = [`<option value="all"${status === 'all' ? ' selected' : ''}>All statuses</option>`,
     ...Object.entries(statuses).filter(([key]) => key !== 'open' && key !== 'deferred').map(([key, label]) =>
       `<option value="${key}"${status === key ? ' selected' : ''}>${label}</option>`)].join('')
-  const folderLinks = folders.map((path) => `<li><a class="nav-link folder-link" href="${html(vaultUrl({ space, folder: path }))}">${icon('folder')}${html(path.split('/').at(-1))}</a></li>`).join('')
-  return `<div class="library stack">${breadcrumbs(space, name, folder)}
-    <div class="row row-spread"><h1 class="view-title">${html(folder.split('/').at(-1) || name)}</h1>
+  const folderLinks = folders.map((path) => `<li><a class="nav-link folder-link" href="${html(vaultUrl({ space, folder: path }))}">${icon('folder')}${html(folderName(path, sourceNames))}</a></li>`).join('')
+  const connectedFolder = folder === 'connected' || folder.startsWith('connected/')
+  return `<div class="library stack">${breadcrumbs(space, name, folder, sourceNames)}
+    <div class="row row-spread"><h1 class="view-title">${html(folderName(folder, sourceNames) || name)}</h1>
       <div class="row">${link('Export project', `/vault/export?space=${encodeURIComponent(space)}`, 'button')}
-      ${link('New note', vaultUrl({ space, folder, view: 'new' }), 'button button-primary')}</div>
+      ${connectedFolder ? '' : link('New note', vaultUrl({ space, folder, view: 'new' }), 'button button-primary')}</div>
     </div>
     <search><form class="row library-filter" action="/vault" method="get">
       ${input('space', space)}${input('folder', folder)}
@@ -297,6 +312,8 @@ function differences(current: string, old: string) {
 export function detail(name: string, record: ViewedRecord, graph: LinkView, revisions: History,
   showHistory: boolean, previous?: ViewedRecord) {
   const { id, space_id: space, title, status, revision } = record
+  const origin = record.connected_from
+  const sourceNames = origin ? new Map([['connected/' + origin.source_id, origin.label]]) : undefined
   const folder = record.path.split('/').slice(0, -1).join('/')
   const listing = { space, record: id }
   const fields = { space, record: id, revision }
@@ -314,10 +331,11 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
     <article class="note stack">
       <a class="mobile-back" href="${html(vaultUrl({ space, folder }))}">${icon('back')}<span>Back to files</span></a>
       <header class="note-heading stack">
-        <div class="row">${breadcrumbs(space, name, folder)}${badge(status)}</div>
+        <div class="row">${breadcrumbs(space, name, folder, sourceNames)}${badge(status)}</div>
         <h1 class="view-title">${html(title)}</h1>
+        ${origin ? `<p class="quiet">Read-only note from ${link(origin.label, vaultUrl({ space, view: 'sources' }))}</p>` : ''}
         <div class="row note-actions">
-          ${status !== 'archived' && status !== 'superseded' ? `<a class="button button-quiet" href="${html(vaultUrl({ ...listing, view: 'edit' }))}">${icon('edit')}Edit note</a>` : ''}
+          ${!origin && status !== 'archived' && status !== 'superseded' ? `<a class="button button-quiet" href="${html(vaultUrl({ ...listing, view: 'edit' }))}">${icon('edit')}Edit note</a>` : ''}
           <button class="button button-quiet" type="button" id="details-toggle" aria-controls="record-details" aria-expanded="false" hidden>${icon('info')}Details</button>
           <noscript>${link('History and details', vaultUrl({ ...listing, view: 'history' }), 'button')}</noscript>
           ${status === 'proposed' ? action('Approve decision', 'approve', fields) : ''}
@@ -325,7 +343,7 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
       </header>
       ${previous ? `<div class="stack"><h2>Changes since revision ${previous.revision}</h2>
         ${differences(record.markdown, previous.markdown)}
-        <div class="row">${action('Restore this revision', 'restore', { ...fields, previous: previous.revision })}
+        <div class="row">${origin ? '' : action('Restore this revision', 'restore', { ...fields, previous: previous.revision })}
           ${link('Back to file', vaultUrl(listing), 'button')}</div></div>` :
         `<div class="prose">${markdownParser.render(record.markdown) || '<p class="quiet">This note is empty.</p>'}</div>`}
       <code class="identifier note-path">${html(record.path)}</code>
@@ -348,10 +366,13 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
         <div><dt>Last writer</dt><dd>${html(record.writer ?? 'Unknown')}</dd></div>
         <div><dt>Updated</dt><dd>${when(record.updated_at)}</dd></div>
         <div><dt>Record ID</dt><dd class="identifier">${html(record.id)}</dd></div>
+        ${origin ? `<div><dt>Source note</dt><dd>${origin.url ? link('Open in Notion', origin.url) : html(origin.path)}</dd></div>
+          <div><dt>Source updated</dt><dd>${when(origin.upstream_updated_at)}</dd></div>
+          ${origin.tags?.length ? `<div><dt>Tags</dt><dd>${html(origin.tags.join(', '))}</dd></div>` : ''}` : ''}
         ${record.imported_from ? `<div><dt>Imported from</dt><dd>${html(record.imported_from.name)}${record.imported_from.format === 'memory_export' ? ` · Entry ${record.imported_from.entry}` : ''}</dd></div>
           <div><dt>Imported</dt><dd>${when(record.imported_from.imported_at)}</dd></div>` : ''}
       </dl></details>
-      <details class="detail-section"><summary>Manage file</summary><div class="stack-tight manage-file">
+      ${origin ? '' : `<details class="detail-section"><summary>Manage file</summary><div class="stack-tight manage-file">
         ${status !== 'archived' ? action('Archive', 'archive', fields) : ''}
         <details><summary class="button button-danger">Delete</summary>
           <form class="stack-tight" method="post" action="/vault/action">
@@ -360,7 +381,7 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
             <button class="button button-danger" type="submit">Confirm deletion</button>
           </form>
         </details>
-      </div></details>
+      </div></details>`}
     </dialog>
   </div>`
 }
@@ -525,4 +546,69 @@ export function connectionsPage(space: string, spaceName: string,
         </div>`}</li>`).join('')}</ul>` :
         '<p class="quiet">No agent keys in this space</p>'}
     </section>`
+}
+
+const sourceStatuses = {
+  pending: 'Waiting for first refresh', ready: 'Up to date', partial: 'Some pages unavailable',
+  error: 'Refresh failed', revoked: 'Notion access revoked', disconnected: 'Disconnected',
+}
+
+const sourceErrors: Record<string, string> = {
+  notion_unavailable: 'Notion could not be reached. Try refreshing again.',
+  folder_unavailable: 'The refresh tool could not read the selected folder.',
+  source_limits: 'The selection exceeds a pilot limit. Check the refresh tool for details.',
+}
+
+export function noteSourcesPage(space: string, project: boolean, sources: ListedSource[],
+  endpoint: string, issued?: { id: string; token: string }) {
+  const newSource = issued && sources.find(({ id }) => id === issued.id)
+  const connect = (kind: 'notion' | 'obsidian', name: string, more = '') => `
+    <section class="panel panel-body stack"><h2 id="connect-${kind}">Connect ${name}</h2>
+      <form method="post" action="/vault/action" class="stack" aria-labelledby="connect-${kind}">
+        ${input('intent', 'create_source')}${input('space', space)}${input('kind', kind)}
+        <div class="field"><label for="${kind}-label">Source name</label>
+          <input class="input" id="${kind}-label" name="label" maxlength="80" required></div>
+        ${more}<div><button class="button button-primary" type="submit">Connect ${name}</button></div>
+      </form>
+    </section>`
+  return `<h1 class="view-title">Note sources</h1>
+    ${!project ? '<p class="quiet">Choose a project to connect a note source.</p>' : `
+      ${issued && newSource ? `<section class="panel panel-body stack"><h2>Set up ${html(newSource.label)}</h2>
+        <p>Copy this refresh key now. Store it as <code>UAM_SOURCE_KEY</code> on the computer that will refresh the source.</p>
+        <div class="field"><label for="issued-source-key">Refresh key</label>
+          <input class="input editor" id="issued-source-key" readonly value="${html(issued.token)}" autocomplete="off"></div>
+        <p>${newSource.kind === 'obsidian' ? 'Run from your copy of the vault app and supply the path to your selected folder.' :
+          'Share the selected pages with a read-only Notion connection. Set its token as UAM_NOTION_TOKEN on this computer.'}</p>
+        <p><code class="identifier">${html('npm run notes:sync -- --vault ' + endpoint + ' --source ' + issued.id +
+          (newSource.kind === 'obsidian' ? ' --folder "YOUR NOTE FOLDER"' : ''))}</code></p>
+      </section>` : ''}
+      ${sources.length ? `<section class="panel panel-body stack"><h2>Connected sources</h2>
+        <ul class="review-list">${sources.map((item) => `<li class="stack-tight">
+          <div class="row row-spread">
+            <div><strong>${html(item.label)}</strong><p class="quiet">${item.kind === 'notion' ? 'Notion' : 'Obsidian'}
+              · ${sourceStatuses[item.status]} · ${item.note_count} ${item.note_count === 1 ? 'note' : 'notes'}
+              ${item.selected_count ? ` of ${item.selected_count} selected` : ''}
+              ${item.last_refreshed_at ? ` · Refreshed ${when(item.last_refreshed_at)}` : ''}
+              ${item.status === 'error' && item.last_attempt_at ? ` · Attempted ${when(item.last_attempt_at)}` : ''}</p></div>
+            ${item.note_count ? link('Browse notes', vaultUrl({ space, folder: 'connected/' + item.id }), 'button') : ''}
+          </div>
+          ${item.error_code ? `<p class="quiet">${html(sourceErrors[item.error_code])}</p>` : ''}
+          ${item.status === 'disconnected' ? '' : `<div class="row">
+            ${action('Replace refresh key', 'replace_source_key', { space, source: item.id }, '', 'Replace refresh key for ' + item.label)}
+            <details><summary class="button button-danger">Disconnect</summary>
+              <form class="stack-tight" method="post" action="/vault/action" aria-label="${html('Disconnect ' + item.label)}">
+                ${input('intent', 'disconnect_source')}${input('space', space)}${input('source', item.id)}
+                <label><input type="checkbox" name="confirmed" required value="yes"> Remove this source’s copies from the vault</label>
+                <button class="button button-danger" type="submit">Confirm disconnect</button>
+              </form>
+            </details><span class="quiet">Key ${item.expires_at > new Date().toISOString() ? 'expires' : 'expired'} ${when(item.expires_at)}</span>
+          </div>`}
+        </li>`).join('')}</ul>
+      </section>` : ''}
+      ${connect('notion', 'Notion', `<div class="field"><label for="notion-pages">Selected pages</label>
+        <textarea class="input" id="notion-pages" name="pages" rows="3" required maxlength="24000"
+          aria-describedby="notion-pages-hint" spellcheck="false"></textarea>
+        <p class="quiet" id="notion-pages-hint">Enter up to 80 page links or page IDs, one per line.</p></div>`)}
+      ${connect('obsidian', 'Obsidian')}
+    `}`
 }

@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
-import { readdir, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { strFromU8, unzipSync } from 'fflate'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { memoryBundle } from '../scripts/bundle.mjs'
 import { fixtureSql, makeFixture } from '../scripts/fixture.mjs'
+import { readObsidian } from '../scripts/note-readers.mjs'
+import { refreshNoteSource } from '../scripts/notes-sync.mjs'
 import { createTrialConfig, trialName, trialTarget, verifyTrialDatabase } from '../scripts/trial-config.mjs'
 
 const fixture = makeFixture()
@@ -641,4 +645,173 @@ test('requires owner review to activate a typed relationship between scoped revi
   assert.equal(reviewed.status, 'accepted')
   const after = await call('codex', 'get_related_memory', { record_id: state.id })
   assert.equal(after.related.find((item) => item.id === note.id).kind, 'cites')
+})
+
+function sourceOwner(vault, space, request, headers = {}) {
+  return (intent, fields) => request(vault + '/vault/action', {
+    method: 'POST', redirect: 'manual', headers: { ...headers, Origin: vault },
+    body: new URLSearchParams({ space, intent, ...fields }),
+  })
+}
+
+async function issueSource(post, fields, intent = 'create_source') {
+  const response = await post(intent, fields)
+  const page = await response.text()
+  assert.equal(response.status, 200, page)
+  const source = page.match(/--source ([a-f0-9-]{36})/)?.[1]
+  const key = page.match(/value="(uas_[A-Za-z0-9_-]{43})"/)?.[1]
+  assert.ok(source && key)
+  return { source, key }
+}
+
+test('refreshes only selected Notion pages, preserves provenance, and removes withdrawn evidence', async () => {
+  const vault = 'https://hosted-anonymous.example.invalid'
+  const ownerDomain = 'https://hosted-owner.example.invalid'
+  const [overview, evidence, denied, outside] = Array.from({ length: 4 }, () => crypto.randomUUID())
+  const url = (id, slug = 'Fictional') => 'https://www.notion.so/' + slug.replaceAll(' ', '-') + '-' + id.replaceAll('-', '')
+  const post = sourceOwner(ownerDomain, hostedFixture.space, (value, init) => emulator.dispatchFetch(value, init))
+  const issued = await issueSource(post, { kind: 'notion', label: 'Pilot Notion', pages: [url(overview), evidence, denied].join('\n') })
+  const sourceUrl = vault + '/sources/' + issued.source
+  const requests = []
+  let providerMode = 'initial'
+  const latest = '2026-12-07T16:00:00.000Z'
+  const request = async (address, init) => {
+    if (!address.startsWith('https://api.notion.com/')) return emulator.dispatchFetch(address, init)
+    const [, , , id, endpoint] = new URL(address).pathname.split('/')
+    requests.push([id, endpoint])
+    assert.equal(init.method, 'GET')
+    assert.equal(init.redirect, 'error')
+    assert.equal(init.headers.Authorization, 'Bearer fictional-notion-token')
+    assert.equal(init.headers['Notion-Version'], '2026-12-01')
+    assert.ok([overview, evidence, denied].includes(id))
+    if (providerMode === 'revoked') return Response.json({}, { status: 401 })
+    if (id === denied) return Response.json({}, { status: providerMode === 'mixed' ? 503 : 404 })
+    if (id === evidence && providerMode === 'mixed') return Response.json({}, { status: 404 })
+    const name = id === overview ? providerMode === 'moved' ? 'Renamed project outline' : 'Project outline' : 'Timing evidence'
+    if (endpoint) return Response.json({ id,
+      markdown: id === overview ? 'notioncentralkeyword <mention url="' + url(evidence) + '">Timing</mention> [Unselected](' + url(outside) + ')' : 'pausedflywheel',
+      truncated: false, unknown_block_ids: [] })
+    return Response.json({ id, url: url(id, providerMode === 'moved' ? 'New-location' : name),
+      last_edited_time: latest, in_trash: false, properties: { Name: { type: 'title', title: [{ plain_text: name }] } } })
+  }
+  const sync = (keys = issued) => refreshNoteSource({ vault, ...keys, notionToken: 'fictional-notion-token' }, request, async () => {})
+  const sourceHeaders = { Authorization: 'Bearer ' + issued.key, 'Content-Type': 'application/json' }
+  const mcp = async (name, args, token = hostedFixture.clients.codex.token) => {
+    const reply = await request(vault + '/mcp', {
+      method: 'POST', headers: { ...jsonHeaders, Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })
+    assert.equal(reply.status, 200, await reply.clone().text())
+    return (await wire(reply, 1)).result.structuredContent
+  }
+  assert.equal((await request(sourceUrl, { headers: { Authorization: 'Bearer ' + hostedFixture.clients.codex.token } })).status, 401)
+  assert.equal((await request(sourceUrl, { headers: { ...sourceHeaders, Origin: vault } })).status, 403)
+  const state = await (await request(sourceUrl, { headers: sourceHeaders })).json()
+  const accidental = { result: 'notion', revision: state.revision, notes: [
+    { id: outside, title: 'Outside grant', markdown: 'Unselected copy', url: url(outside), upstream_updated_at: latest },
+  ] }
+  assert.equal((await request(sourceUrl, { method: 'POST', headers: sourceHeaders, body: JSON.stringify(accidental) })).status, 400)
+  accidental.notes[0] = { ...accidental.notes[0], id: evidence, url: 'https://unrelated.example.invalid/' + evidence }
+  assert.equal((await request(sourceUrl, { method: 'POST', headers: sourceHeaders, body: JSON.stringify(accidental) })).status, 400)
+  assert.deepEqual(await sync(), { status: 'partial', notes: 2 })
+  assert.deepEqual(requests, [[overview, undefined], [overview, 'markdown'], [evidence, undefined], [evidence, 'markdown'], [denied, undefined]])
+  const search = await mcp('search_memory', { space_id: hostedFixture.space, query: 'notioncentralkeyword' })
+  assert.equal(search.records.length, 1)
+  const rootId = search.records[0].id
+  const relatedId = search.related[0].id
+  assert.equal(search.related[0].title, 'Timing evidence')
+  const read = await mcp('read_memory', { record_id: relatedId })
+  assert.equal(read.connected_from.upstream_id, evidence)
+  assert.equal(read.connected_from.upstream_updated_at, latest)
+  assert.equal(read.sources[0].url, url(evidence, 'Timing evidence'))
+  assert.equal((await mcp('read_memory', { record_id: relatedId }, hostedFixture.clients.outsider.token)).code, 'not_found')
+  assert.equal((await mcp('update_memory', { record_id: relatedId, expected_revision: read.revision, patch: { title: 'Modified copy' } })).code, 'read_only')
+  providerMode = 'moved'
+  await sync()
+  const moved = await mcp('read_memory', { record_id: rootId })
+  assert.equal(moved.title, 'Renamed project outline')
+  assert.equal(moved.path, search.records[0].path)
+  assert.equal(moved.connected_from.url, url(overview, 'New-location'))
+  assert.equal((await mcp('read_memory', { record_id: rootId, revision: 1 })).connected_from.url, url(overview, 'Project outline'))
+  providerMode = 'mixed'
+  assert.deepEqual(await sync(), { status: 'error' })
+  assert.equal((await mcp('read_memory', { record_id: relatedId, revision: 1 })).code, 'not_found')
+  assert.deepEqual((await mcp('search_memory', { space_id: hostedFixture.space, query: 'pausedflywheel' })).records, [])
+  assert.deepEqual((await mcp('get_related_memory', { record_id: rootId })).related, [])
+  assert.equal((await mcp('read_memory', { record_id: rootId })).revision, moved.revision)
+  assert.match(await (await request(ownerDomain + '/vault?view=sources')).text(), /Refresh failed/)
+  const replacement = await issueSource(post, { source: issued.source }, 'replace_source_key')
+  assert.equal((await request(sourceUrl, { headers: sourceHeaders })).status, 401)
+  providerMode = 'revoked'
+  assert.deepEqual(await sync(replacement), { status: 'revoked', notes: 0 })
+  assert.equal((await mcp('read_memory', { record_id: rootId, revision: 1 })).code, 'not_found')
+  assert.match(await (await request(ownerDomain + '/vault?view=sources')).text(), /Notion access revoked/)
+})
+
+test('reads one Obsidian folder, keeps linked identities through moves, and removes disconnected copies', async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), 'uam-notes-'))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+  const folder = join(temp, 'Pilot notes')
+  const privateFolder = join(temp, 'Outside vault')
+  await Promise.all([mkdir(join(folder, 'Drafts'), { recursive: true }), mkdir(join(folder, 'Archive'), { recursive: true }),
+    mkdir(join(folder, '.obsidian'), { recursive: true }), mkdir(privateFolder)])
+  const indexPath = join(folder, 'Drafts', 'Index.md')
+  const evidencePath = join(folder, 'Timing Sheet.md')
+  const index = 'draftscopekeyword [[Evidence Alias|timing]] and [measured timing](<../Timing Sheet.md>).'
+  const evidence = '---\ntitle: Fixture evidence\naliases:\n  - Evidence Alias\ntags: [timing, rehearsal]\n---\nsteadylamp'
+  await Promise.all([writeFile(indexPath, index), writeFile(evidencePath, evidence),
+    writeFile(join(privateFolder, 'Private.md'), 'unsharedsidepath'),
+    writeFile(join(folder, '.obsidian', 'Private.md'), 'obsidianmetadatum')])
+  await symlink(privateFolder, join(folder, 'Outside'), 'junction')
+  const vault = 'http://127.0.0.1:8787'
+  const request = (value, init) => memory.fetch(value, init)
+  const post = sourceOwner(vault, fixture.space, request, { Cookie: 'uam_trial=' + fixture.clients.owner.token })
+  const issued = await issueSource(post, { kind: 'obsidian', label: 'Draft notebook' })
+  const options = { vault, folder, ...issued }
+  assert.deepEqual(await refreshNoteSource(options, request), { status: 'ready', notes: 2 })
+  assert.equal(await readFile(indexPath, 'utf8'), index)
+  assert.equal(await readFile(evidencePath, 'utf8'), evidence)
+  assert.equal(await readFile(join(privateFolder, 'Private.md'), 'utf8'), 'unsharedsidepath')
+  const native = await call('codex', 'create_memory', { space_id: fixture.space, title: 'Fictional rehearsal',
+    type: 'note', path: 'notes/rehearsal.md', markdown: '[Draft index](../connected/' + issued.source + '/Drafts/Index.md)' })
+  const results = await call('codex', 'search_memory', { space_id: fixture.space, query: 'draftscopekeyword' })
+  const indexId = results.records[0].id
+  const evidenceId = results.related.find((item) => item.title === 'Fixture evidence').id
+  const read = await call('codex', 'read_memory', { record_id: evidenceId })
+  assert.equal(read.connected_from.path, 'Timing Sheet.md')
+  assert.deepEqual(read.connected_from.tags, ['timing', 'rehearsal'])
+  assert.deepEqual(read.connected_from.aliases, ['Evidence Alias'])
+  assert.match(read.markdown, /steadylamp/)
+  assert.equal((await call('codex', 'get_related_memory', { record_id: native.id })).related[0].id, indexId)
+  for (const query of ['unsharedsidepath', 'obsidianmetadatum']) {
+    assert.deepEqual((await call('codex', 'search_memory', { space_id: fixture.space, query })).records, [])
+  }
+  const movedPath = join(folder, 'Archive', 'Revised Timing.md')
+  await rename(evidencePath, movedPath)
+  await writeFile(movedPath, evidence + ' updated')
+  const sourcePath = vault + '/sources/' + issued.source
+  const headers = { Authorization: 'Bearer ' + issued.key, 'Content-Type': 'application/json' }
+  const state = await (await request(sourcePath, { headers })).json()
+  const snapshot = await readObsidian(folder, issued.source, state)
+  const refresh = () => request(sourcePath, { method: 'POST', headers, body: JSON.stringify({ ...snapshot, revision: state.revision }) })
+  const retries = await Promise.all([refresh(), refresh()])
+  assert.deepEqual(retries.map((reply) => reply.status).sort(), [200, 409])
+  const moved = await call('codex', 'read_memory', { record_id: evidenceId })
+  assert.equal(moved.connected_from.path, 'Archive/Revised Timing.md')
+  assert.match(moved.markdown, /steadylamp updated/)
+  assert.equal((await call('codex', 'get_related_memory', { record_id: indexId })).related.find((item) => item.id === evidenceId).path, moved.path)
+  assert.deepEqual(await refreshNoteSource(options, request), { status: 'ready', notes: 2 })
+  assert.equal((await call('codex', 'read_memory', { record_id: evidenceId })).revision, moved.revision)
+  assert.deepEqual(await refreshNoteSource({ ...options, folder: privateFolder }, request), { status: 'error' })
+  assert.equal((await call('codex', 'read_memory', { record_id: evidenceId })).revision, moved.revision)
+  await rm(movedPath)
+  assert.deepEqual(await refreshNoteSource(options, request), { status: 'ready', notes: 1 })
+  assert.equal((await call('codex', 'read_memory', { record_id: evidenceId, revision: 1 })).code, 'not_found')
+  assert.ok((await call('codex', 'get_related_memory', { record_id: indexId })).broken.length > 0)
+  assert.equal((await post('disconnect_source', { source: issued.source })).status, 400)
+  assert.equal((await post('disconnect_source', { source: issued.source, confirmed: 'yes' })).status, 303)
+  assert.equal((await request(sourcePath, { headers })).status, 401)
+  assert.equal((await call('codex', 'read_memory', { record_id: indexId })).code, 'not_found')
+  assert.deepEqual((await call('codex', 'get_related_memory', { record_id: native.id })).related, [])
+  assert.equal(await readFile(indexPath, 'utf8'), index)
 })

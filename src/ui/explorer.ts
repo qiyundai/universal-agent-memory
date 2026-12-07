@@ -8,12 +8,14 @@ import { json, readBody, readBytes, RequestTooLarge } from '../http'
 import { maxImportReview, maxImportUpload, previewImports, reviewedImports } from '../imports'
 import { markdownParser } from '../markdown'
 import { createHostedVault, hasOwnerInvite } from '../onboarding'
+import { NoteSources } from '../note-sources'
 import { OwnerVault } from '../owner'
 import { PersonalProfile, profileDraft, profileFieldKey } from '../profile'
+import { selectedNotionPages, sourceKinds, sourceLabel } from '../source-contracts'
 import { authenticate, authenticateOwner, requireSpace, type ConnectionScope, Vault } from '../vault'
 import { importResult, importReview, importUpload } from './imports'
 import {
-  connectionsPage, createProfilePage, detail, document, editor, html, loginPage, ownerSetupPage,
+  connectionsPage, createProfilePage, detail, document, editor, html, loginPage, noteSourcesPage, ownerSetupPage,
   profileEditor, profilePage, recordList, reviewPage, shell, vaultUrl,
   type VaultPage,
 } from './views'
@@ -111,6 +113,14 @@ async function connectionView(owner: OwnerVault, space: string, scope: Connectio
     view: profile ? 'profile' : 'connections', title: profile ? 'Profile keys' : 'Connections',
     content: connectionsPage(space, spaceName, await owner.connections(space, scope), token, scope),
   }, local)
+}
+
+async function sourcesView(owner: OwnerVault, space: string, endpoint: string, local: boolean,
+  issued?: { id: string; token: string }) {
+  const sources = new NoteSources(owner.vault)
+  const project = await sources.isProject(space)
+  const content = noteSourcesPage(space, project, project ? await sources.list(space) : [], endpoint, issued)
+  return workspacePage(owner, space, { view: 'sources', title: 'Note sources', content }, local)
 }
 
 async function saveProfileField(owner: OwnerVault, space: string, fields: URLSearchParams, local: boolean) {
@@ -217,6 +227,21 @@ async function ownerAction(request: Request, owner: OwnerVault, local: boolean) 
     await owner.revokeConnection(space, recordId.parse(fields.get('connection')), scope)
     return redirect(vaultUrl({ space, view: 'connections', scope: scope === 'profile' ? scope : undefined }))
   }
+  if (intent === 'create_source') {
+    const kind = sourceKinds.parse(fields.get('kind'))
+    const selected = kind === 'notion' ? selectedNotionPages(fields.get('pages') ?? '') : []
+    const issued = await new NoteSources(vault).create(space, kind, sourceLabel.parse(fields.get('label')), selected)
+    return sourcesView(owner, space, new URL(request.url).origin, local, issued)
+  }
+  if (intent === 'replace_source_key') {
+    const issued = await new NoteSources(vault).replaceKey(space, recordId.parse(fields.get('source')))
+    return sourcesView(owner, space, new URL(request.url).origin, local, issued)
+  }
+  if (intent === 'disconnect_source') {
+    if (fields.get('confirmed') !== 'yes') return notice('Confirm disconnect to remove this source’s copies.', 400)
+    await new NoteSources(vault).disconnect(space, recordId.parse(fields.get('source')))
+    return redirect(vaultUrl({ space, view: 'sources' }))
+  }
   if (intent === 'start_review') {
     const checkup = await new Checkups(vault).start(space, recordId.parse(fields.get('delegate')))
     return redirect(vaultUrl({ space, view: 'review', session: checkup.id }))
@@ -273,6 +298,7 @@ async function ownerView(url: URL, owner: OwnerVault, local: boolean) {
   if (!space) return notice('Choose a space available to this owner.', 404)
   const view = params.get('view') ?? 'files'
   if (view === 'profile') return profileView(owner, space.id, params, local)
+  if (view === 'sources') return sourcesView(owner, space.id, url.origin, local)
   if (view === 'import') return workspacePage(owner, space.id, { view: 'import', title: 'Import memories',
     content: importUpload(space.id, vault.principal.spaces) }, local)
   if (view === 'review') {
@@ -302,6 +328,7 @@ async function ownerView(url: URL, owner: OwnerVault, local: boolean) {
     if (record.space_id !== space.id) return notice('This file is unavailable in the space.', 404)
     const recordFolder = record.path.split('/').slice(0, -1).join('/')
     if (view === 'edit') {
+      if (record.connected_from) return notice('Edit this note in its connected source.', 403)
       return workspacePage(owner, space.id, { view: 'files', title: record.title, folder: recordFolder, record: record.id,
         content: editor(space.id, space.title, recordFolder, record) }, local)
     }
@@ -318,8 +345,11 @@ async function ownerView(url: URL, owner: OwnerVault, local: boolean) {
   const status = allowedStatus.catch('all').parse(params.get('status'))
   const pageNumber = z.int().min(0).max(10_000).catch(0).parse(Number(params.get('page')))
   const listing = await owner.listing(space.id, folder, query, status, pageNumber)
+  const sourceNames = folder === 'connected' || folder.startsWith('connected/')
+    ? new Map((await new NoteSources(vault).list(space.id)).map((source) => ['connected/' + source.id, source.label]))
+    : undefined
   return workspacePage(owner, space.id, { view: 'files', title: space.title, folder, content: recordList({
-    ...listing, space: space.id, name: space.title, folder, query, status, page: pageNumber,
+    ...listing, space: space.id, name: space.title, folder, query, status, page: pageNumber, sourceNames,
   }) }, local)
 }
 

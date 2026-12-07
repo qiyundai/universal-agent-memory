@@ -1,9 +1,10 @@
 import { zipSync, strToU8 } from 'fflate'
 import { VaultError } from './contracts'
-import { hashToken, requireSpace, type ConnectionScope, type Vault } from './vault'
+import { newConnectionKey, requireSpace, type ConnectionScope, type Vault } from './vault'
 import { linkedPaths } from './markdown'
 import type { ImportOrigin } from './imports'
 import { PersonalProfile, profileField, type ProfileFieldRow } from './profile'
+import { publicOrigin } from './source-contracts'
 
 export type Listing = {
   id: string
@@ -16,18 +17,13 @@ export type Listing = {
   writer: string
 }
 
-export type TreeFile = Pick<Listing, 'id' | 'path' | 'title' | 'type'>
+export type TreeFile = Pick<Listing, 'id' | 'path' | 'title' | 'type'> & {
+  source_id: string | null
+  source_label: string | null
+}
 
 type OwnerEntry = Listing & { markdown: string; sources: string }
 type Revision = { revision: number; title: string; status: string; committed_at: string; writer: string }
-
-async function newConnectionKey() {
-  const bytes = crypto.getRandomValues(new Uint8Array(32))
-  const token = `uam_${btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')}`
-  const tokenHash = await hashToken(token)
-  const expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString()
-  return { token, tokenHash, expiresAt }
-}
 
 export class OwnerVault {
   constructor(readonly vault: Vault) {
@@ -37,8 +33,10 @@ export class OwnerVault {
   async fileTree(spaceId: string) {
     requireSpace(this.vault.principal, spaceId)
     const { results } = await this.vault.db.prepare(`
-      SELECT id, path, title, type FROM records WHERE space_id = ?
-      ORDER BY path COLLATE NOCASE, id LIMIT 500
+      SELECT r.id, r.path, r.title, r.type, s.id AS source_id, s.label AS source_label
+      FROM records r LEFT JOIN note_sources s ON s.id = r.connected_source_id AND s.space_id = r.space_id
+      WHERE r.space_id = ?
+      ORDER BY r.path COLLATE NOCASE, r.id LIMIT 500
     `).bind(spaceId).all<TreeFile>()
     return results
   }
@@ -96,6 +94,7 @@ export class OwnerVault {
   }
 
   private async applyRevision(record: Awaited<ReturnType<Vault['read']>>, expected: number) {
+    if (record.connected_from) throw new VaultError('read_only', 'Edit this note in its connected source.')
     const result = await this.vault.db.prepare(`
       UPDATE records
       SET path = ?, title = ?, markdown = ?, sources = ?, status = ?, revision = revision + 1,
@@ -111,6 +110,7 @@ export class OwnerVault {
   async delete(id: string, expected: number) {
     const record = await this.vault.read(id)
     requireSpace(this.vault.principal, record.space_id, true)
+    if (record.connected_from) throw new VaultError('read_only', 'Remove the note at its source or disconnect the source.')
     const { db, principal } = this.vault
     const [entry, , , removed] = await db.batch([
       db.prepare(`
@@ -256,7 +256,7 @@ export class OwnerVault {
     const [records, noteLinks, typed, fields] = await this.vault.db.batch<Record<string, unknown>>([
       this.vault.db.prepare(`
         SELECT r.id, r.space_id, r.path, r.title, r.type, r.status, r.markdown, r.sources, r.revision,
-               r.created_at, r.updated_at, s.title AS space, c.label AS writer, r.import_origin
+               r.created_at, r.updated_at, s.title AS space, c.label AS writer, r.import_origin, r.connected_origin
         FROM records r JOIN spaces s ON s.id = r.space_id JOIN connections c ON c.id = r.writer_id
         WHERE r.space_id IN (SELECT value FROM json_each(?))
         ORDER BY r.space_id, r.path
@@ -275,11 +275,13 @@ export class OwnerVault {
       `).bind(scopes),
     ])
     const entries: Record<string, Uint8Array> = {}
-    const catalog = ((records?.results ?? []) as (OwnerEntry & { space_id: string; space: string; import_origin: string | null })[])
-      .map(({ markdown, sources, import_origin, ...item }) => {
+    const catalog = ((records?.results ?? []) as (OwnerEntry & { space_id: string; space: string;
+      import_origin: string | null; connected_origin: string | null })[])
+      .map(({ markdown, sources, import_origin, connected_origin, ...item }) => {
         const filename = `spaces/${item.space_id}/${item.path}`
         entries[filename] = strToU8(markdown)
         return { ...item, filename, sources: JSON.parse(sources) as unknown,
+          ...(connected_origin ? { connected_from: publicOrigin(connected_origin) } : {}),
           ...(import_origin ? { imported_from: JSON.parse(import_origin) as ImportOrigin } : {}) }
       })
     const profile = ((fields?.results ?? []) as ProfileFieldRow[]).map((row) => {

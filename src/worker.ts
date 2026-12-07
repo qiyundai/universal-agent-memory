@@ -4,6 +4,7 @@ import { recordId, revisionNumber, VaultError } from './contracts'
 import { reviewRelationship } from './graph'
 import { json, readBody, RequestTooLarge } from './http'
 import { memoryMcp } from './mcp'
+import { sourceRequest } from './note-sources'
 import { explorer } from './ui/explorer'
 import { authenticate, Vault } from './vault'
 
@@ -33,7 +34,8 @@ async function fetch(request: Request, env: Env, ctx: ExecutionContext): Promise
   if (path === '/vault' || path.startsWith('/vault/')) return explorer(request, env, ctx)
   const trial = env.TRIAL_MODE === 'enabled' &&
     ['/trial/checkups', '/trial/approvals', '/trial/relationships'].includes(path)
-  if (path !== '/mcp' && !trial) return json({ code: 'not_found' }, 404)
+  const source = path.startsWith('/sources/')
+  if (path !== '/mcp' && !trial && !source) return json({ code: 'not_found' }, 404)
   const clientAddress = request.headers.get('CF-Connecting-IP') ?? 'local'
 
   try {
@@ -43,6 +45,7 @@ async function fetch(request: Request, env: Env, ctx: ExecutionContext): Promise
     if (request.headers.has('Origin')) {
       return json({ code: 'origin_not_allowed' }, 403)
     }
+    if (source) return await sourceRequest(request, env.DB, path)
     const principal = await authenticate(env.DB, request.headers.get('Authorization'))
     if (!principal) {
       return json({ code: 'unauthenticated' }, 401, new Headers({ 'WWW-Authenticate': 'Bearer' }))
@@ -61,7 +64,8 @@ async function fetch(request: Request, env: Env, ctx: ExecutionContext): Promise
     if (error instanceof RequestTooLarge) return json({ code: 'request_too_large' }, 413)
     if (error instanceof z.ZodError || error instanceof SyntaxError) return json({ code: 'invalid_request' }, 400)
     if (error instanceof VaultError) {
-      const status = error.code === 'not_found' ? 404 : error.code === 'revision_conflict' ? 409 : 403
+      const status = error.code === 'not_found' ? 404 : error.code === 'revision_conflict' ? 409
+        : error.code === 'invalid_source' ? 400 : 403
       return json({ code: error.code, message: error.message, ...error.details }, status)
     }
     console.error({ event: 'memory_request_failed', error: error instanceof Error ? error.name : 'UnknownError' })

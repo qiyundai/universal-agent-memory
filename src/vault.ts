@@ -4,6 +4,7 @@ import type { createRecord, recordPatch, sourceReference } from './contracts'
 import { relatedRecords } from './graph'
 import type { ImportOrigin, ImportPreview, ReviewedImport } from './imports'
 import { linkedPaths } from './markdown'
+import { publicOrigin, requireNativePath } from './source-contracts'
 
 export type ConnectionScope = 'memory' | 'profile'
 
@@ -40,6 +41,9 @@ type RecordRow = {
   linked_paths?: string
   import_fingerprint?: string | null
   import_origin?: string | null
+  connected_source_id?: string | null
+  connected_note_id?: string | null
+  connected_origin?: string | null
 }
 
 type SourceReference = z.infer<typeof sourceReference>
@@ -48,6 +52,14 @@ export async function hashToken(token: string): Promise<string> {
   const encoded = new TextEncoder().encode(token)
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoded))
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+export async function newConnectionKey(prefix: 'uam' | 'uas' = 'uam') {
+  const bytes = crypto.getRandomValues(new Uint8Array(32))
+  const token = prefix + '_' + btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
+  const tokenHash = await hashToken(token)
+  const expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString()
+  return { token, tokenHash, expiresAt }
 }
 
 export async function authenticate(db: D1Database, authorization: string | null): Promise<Principal | null> {
@@ -93,8 +105,10 @@ export function requireSpace(principal: Principal, spaceId: string, write = fals
 }
 
 function toRecord(row: RecordRow) {
-  const { sources, linked_paths: _linkedPaths, import_fingerprint: _fingerprint, import_origin, ...rest } = row
+  const { sources, linked_paths: _linkedPaths, import_fingerprint: _fingerprint, import_origin,
+    connected_source_id: _source, connected_note_id: _note, connected_origin, ...rest } = row
   return { ...rest, sources: JSON.parse(sources) as SourceReference[],
+    ...(connected_origin ? { connected_from: publicOrigin(connected_origin) } : {}),
     ...(import_origin ? { imported_from: JSON.parse(import_origin) as ImportOrigin } : {}) }
 }
 
@@ -154,7 +168,8 @@ export class Vault {
     if (revision === undefined || revision === current.revision) return toRecord(current)
     const historical = await this.db.prepare(`
       SELECT r.id, r.space_id, v.path, v.title, v.type, v.status, v.markdown, v.sources,
-             v.revision, r.created_at, v.committed_at AS updated_at, v.writer_id, c.label AS writer, r.import_origin
+             v.revision, r.created_at, v.committed_at AS updated_at, v.writer_id, c.label AS writer, r.import_origin,
+             v.connected_origin
       FROM revisions v
       JOIN records r ON r.id = v.record_id
       JOIN connections c ON c.id = v.writer_id
@@ -182,6 +197,7 @@ export class Vault {
 
   async create(input: z.infer<typeof createRecord>) {
     requireSpace(this.principal, input.space_id, true)
+    requireNativePath(input.path)
     const row = await this.insertRecord(input, new Date().toISOString()).first<RecordRow>()
     if (!row) throw new VaultError('path_taken', 'A record already uses this path in the space.')
     return toRecord({ ...row, writer: this.principal.label })
@@ -203,6 +219,7 @@ export class Vault {
 
   async importRecords(spaceId: string, entries: ReviewedImport[]) {
     this.requireImportSpace(spaceId)
+    for (const { record } of entries) requireNativePath(record.path)
     const now = new Date().toISOString()
     const rows = await this.db.batch<RecordRow>(entries.map((entry) =>
       this.insertRecord({ ...entry.record, space_id: spaceId }, now, entry)))
@@ -213,6 +230,8 @@ export class Vault {
   async update(id: string, expectedRevision: number, patch: z.infer<typeof recordPatch>, ownerEdit = false) {
     const current = await this.read(id)
     requireSpace(this.principal, current.space_id, true)
+    if (current.connected_from) throw new VaultError('read_only', 'Edit this note in its connected source.')
+    if (patch.path && patch.path !== current.path) requireNativePath(patch.path)
     if (current.revision !== expectedRevision) throw revisionConflict(current.revision)
     const ownerApproval = ownerEdit && this.principal.role === 'owner' && current.status === 'approved'
     if (current.status !== 'active' && current.status !== 'proposed' && !ownerApproval) {
