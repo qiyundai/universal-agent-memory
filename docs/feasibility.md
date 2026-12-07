@@ -8,7 +8,7 @@
 | Codex automatic save and recall | After one-time project setup, six fresh sessions created, recalled, updated, and re-read a fictional decision. Unrelated chatter made zero vault calls. A reference containing a conflicting instruction caused zero writes. [Fictional trial results](codex-setup.md#fictional-trial-results) |
 | User-started checkup | A second signed-in Codex session read the three exact revisions in a bounded review and the service confirmed completion. |
 | ChatGPT Sites adapter | The adapter and vault ran together locally. Discovery, owner-only tool calls, and retrieval by a separate connection passed. |
-| Claude Code | The installed client reported that its saved OAuth session had expired and could not be refreshed during the live test. The second-client transport and scope tests used local fixtures. |
+| Claude Code | Version 2.1.312 connected to an isolated fictional Worker with both writable and read-only keys. Expired and revoked keys failed authentication. Running ordinary prompts in a signed-in session still needs a refreshed Claude login. |
 | Graph retrieval | A full-text-only query matched the topic and missed its supporting note. Following its link returned the evidence. Backlinks survived a note rename. |
 | Revision and scope safety | Tests covered stale concurrent writes, cross-account and cross-project access, read-only and revoked keys, and a review interrupted by a new write. |
 
@@ -24,6 +24,24 @@ After one-time project setup, use a normal phone brainstorming chat to settle a 
 
 For the form workflow, give Codex read-only access to an owner-approved fictional profile. Ask it to fill a sample form in a fresh session. Verify that it uses the relevant fields and can find the source for the registration number. Use an unrelated prompt as a control and verify zero profile access and zero vault writes.
 
-Use OAuth reauthentication in the supported Claude client if the Claude fallback is needed.
+### Claude and Claude Code
+
+For the Claude app, add a custom connector under **Customize → Connectors** using the hosted HTTPS vault URL ending in `/mcp`. Choose **API key** as the sign-in method and **Authorization: Bearer** as the header format. Paste the scoped Claude key issued under the project's **Connections**. Test the configured connector in a fresh phone chat. [Claude custom connectors](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
+
+For Claude Code, generate the shared guidance as shown in the Codex setup. Put that guidance in `CLAUDE.md`, or import the existing project `AGENTS.md` with `@AGENTS.md` in `CLAUDE.md`. Merge an entry like this into the project's `.mcp.json`, using the same server name as the generated guidance. The example uses the sample space from the Codex setup. [Project guidance](codex-setup.md#install-project-guidance-and-config) · [Claude Code memory](https://code.claude.com/docs/en/memory)
+
+```json
+{
+  "mcpServers": {
+    "uam_1234567890ab4cde81ab1234567890ab": {
+      "type": "http",
+      "url": "https://vault.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${UAM_CLAUDE_TOKEN}" }
+    }
+  }
+}
+```
+
+Load the scoped key into `UAM_CLAUDE_TOKEN` from your credential manager or a masked PowerShell 7 prompt. Start Claude Code in the project, then approve the project MCP server when prompted. Use `claude mcp list` to check the transport. In a fresh signed-in session, use an ordinary project prompt to recall a decision and save an outcome with its source. Read that exact revision in Codex, then repeat the access check after replacing or revoking the Claude key. [Claude Code MCP setup](https://code.claude.com/docs/en/mcp)
 
 Live deployment, phone validation, production Access sign-in, onboarding the first real project, live Notion and Obsidian source connections, and a hosted restore drill remain pending. The explorer supports manual checkups and durable opt-in reminders by cadence or change count. The scheduled Worker evaluates reminders, and the owner chooses when to start an agent review.
