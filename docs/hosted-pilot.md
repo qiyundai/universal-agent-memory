@@ -53,6 +53,8 @@ Give the invitee the `/vault` URL. After signing in, they name their first proje
 
 From **Connections**, the owner can create a read-only or writable key for the selected space, replace it, or revoke it. Replacement keeps the connection and its permissions and invalidates the old key immediately.
 
+Use a separate fictional owner for the exit test. Download a project and whole-vault ZIP with history, then open both offline. Delete that fictional vault from **Vault data**. Check that the owner, agent keys, and note source keys lose access, while the other owner keeps access to their vault. Include this application deletion in the next isolated recovery drill. [Export and deletion](vault-data.md)
+
 ## Roll back a Worker release
 
 Record the current version before a rollout. Back up D1 before schema changes and check that the rollback version supports the current schema. [Worker deployments and rollback](https://developers.cloudflare.com/workers/wrangler/commands/workers/) · [D1 backup and recovery](recovery.md)

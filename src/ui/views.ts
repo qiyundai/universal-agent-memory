@@ -131,6 +131,51 @@ export function ownerSetupPage(project = '', error?: string) {
   </div></main>`)
 }
 
+export function vaultDataPage(space: Principal['spaces'][number] | undefined, invalid = false) {
+  const href = '/vault/data' + (space ? '?space=' + encodeURIComponent(space.id) : '')
+  return document('Vault data', `<main id="main" class="login stack">
+    <div class="stack-tight">
+      ${link('Back to files', vaultUrl({ space: space?.id }))}
+      <h1>Vault data</h1>
+    </div>
+    <section class="panel panel-body stack">
+      <h2 id="export-title">Export Markdown</h2>
+      <p class="quiet">Download a ZIP with notes, sources, and links you can open offline.</p>
+      <form class="stack" action="/vault/export" method="get" aria-labelledby="export-title">
+        ${space ? `<fieldset class="form-options stack-tight">
+          <legend>Scope</legend>
+          <label class="row form-option"><input type="radio" name="space" value="" checked> Entire vault</label>
+          <label class="row form-option"><input type="radio" name="space" value="${html(space.id)}"> Only ${html(space.title)}</label>
+        </fieldset>` : ''}
+        <label class="row form-option"><input type="checkbox" name="history" value="1"> Include revision history</label>
+        <div><button class="button button-primary" type="submit">Download ZIP</button></div>
+      </form>
+    </section>
+    <section class="panel panel-body stack">
+      <h2 id="remove-title">Delete vault</h2>
+      <p class="quiet" id="remove-details">Permanently remove every space, profile field, and connection in this vault.
+        Recovery copies expire within 30 days.</p>
+      <form class="stack" action="${html(href)}" method="post" aria-labelledby="remove-title">
+        <div class="field">
+          <label for="remove-confirmation">Type DELETE to confirm</label>
+          ${invalid ? '<p class="notice" id="remove-error">Enter DELETE to remove this vault.</p>' : ''}
+          <input class="input" id="remove-confirmation" name="confirmation" type="text" required pattern="DELETE"
+            maxlength="6" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false"
+            aria-describedby="remove-details${invalid ? ' remove-error' : ''}"${invalid ? ' aria-invalid="true" autofocus' : ''}>
+        </div>
+        <div><button class="button button-danger" type="submit">Delete vault</button></div>
+      </form>
+    </section>
+  </main>`)
+}
+
+export function vaultRemovedPage() {
+  return document('Vault deleted', `<main id="main" class="login"><div class="panel panel-body stack">
+    <h1>Vault deleted</h1>
+    <p>The vault and its keys have been removed. Recovery copies expire within 30 days.</p>
+  </div></main>`)
+}
+
 type TreeFolder = { files: TreeFile[]; children: Map<string, TreeFolder> }
 
 function folderName(path: string, sourceNames?: ReadonlyMap<string, string>) {
@@ -195,7 +240,7 @@ export function shell(principal: Principal, spaceId: string, files: TreeFile[], 
     <details class="space-menu"><summary class="button" aria-label="${html(spaceName)} spaces and vault tools">${icon('folder')}<span class="toolbar-label">${html(spaceName)}</span>${icon('chevron')}</summary>
       <div class="space-menu-items stack-tight">
         <nav aria-label="Spaces"><ul class="nav-links" role="list">${spaces}</ul></nav>
-        <nav aria-label="Vault tools">${tools}</nav>
+        <nav aria-label="Vault tools">${tools}${link('Vault data', '/vault/data?space=' + encodeURIComponent(spaceId), 'nav-link')}</nav>
         ${local ? '<form method="post" action="/vault/session"><button class="button" type="submit" name="sign_out" value="yes">Sign out</button></form>' : ''}
       </div>
     </details>

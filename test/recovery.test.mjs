@@ -93,17 +93,12 @@ function recoveryFixture() {
 }
 
 function currentRecoveryControls(state) {
-  const { db, fixture, removedVault, removedSpace, deletedNote, lostNote, withdrawnMirror, profile } = state
+  const { db, fixture, removedVault, deletedNote, lostNote, withdrawnMirror, profile } = state
   const owner = fixture.clients.owner.id
   db.prepare(`
     INSERT INTO changes (space_id, record_id, revision, kind, committed_at, writer_id) VALUES (?, ?, 2, 'deleted', ?, ?)
   `).run(fixture.space, deletedNote, after, owner)
   for (const id of [deletedNote, lostNote, withdrawnMirror]) db.prepare('DELETE FROM records WHERE id = ?').run(id)
-  db.prepare('DELETE FROM changes WHERE space_id = ?').run(removedSpace)
-  db.prepare('DELETE FROM records WHERE space_id = ?').run(removedSpace)
-  db.prepare('DELETE FROM connection_spaces WHERE space_id = ?').run(removedSpace)
-  db.prepare('DELETE FROM connections WHERE vault_id = ?').run(removedVault)
-  db.prepare('DELETE FROM spaces WHERE id = ?').run(removedSpace)
   db.prepare('DELETE FROM vaults WHERE id = ?').run(removedVault)
   db.prepare('UPDATE connections SET revoked_at = ? WHERE id = ?').run(after, fixture.clients.reader.id)
   db.prepare("UPDATE connection_spaces SET access = 'read' WHERE connection_id = ? AND space_id = ?")

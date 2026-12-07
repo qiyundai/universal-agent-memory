@@ -292,11 +292,17 @@ export class OwnerVault {
     if (!result.meta.changes) throw new VaultError('not_found', 'The connection has already been revoked or is unavailable.')
   }
 
-  async export(spaceIds: string[]) {
+  async removeVault() {
+    const { db, principal } = this.vault
+    await db.prepare('DELETE FROM vaults WHERE id = ?').bind(principal.vault_id).run()
+  }
+
+  async export(spaceIds: string[], includeHistory = false) {
     for (const spaceId of spaceIds) requireSpace(this.vault.principal, spaceId)
     const scopes = JSON.stringify(spaceIds)
-    const [records, noteLinks, typed, fields] = await this.vault.db.batch<Record<string, unknown>>([
-      this.vault.db.prepare(`
+    const { db } = this.vault
+    const [records, noteLinks, typed, fields, oldRecords, oldFields] = await db.batch<Record<string, unknown>>([
+      db.prepare(`
         SELECT r.id, r.space_id, r.path, r.title, r.type, r.status, r.markdown, r.sources, r.revision, ${recordTagsSql} AS tags,
                r.review_metadata,
                r.created_at, r.updated_at, s.title AS space, c.label AS writer, r.import_origin, r.connected_origin
@@ -304,18 +310,39 @@ export class OwnerVault {
         WHERE r.space_id IN (SELECT value FROM json_each(?))
         ORDER BY r.space_id, r.path
       `).bind(scopes),
-      this.vault.db.prepare(`
+      db.prepare(`
         SELECT space_id, source_id, target_id, target_path, 'links_to' AS kind
         FROM note_links WHERE space_id IN (SELECT value FROM json_each(?))
       `).bind(scopes),
-      this.vault.db.prepare(`
+      db.prepare(`
         SELECT id, space_id, source_id, target_id, kind, status, source_revision, target_revision, evidence
         FROM relationships WHERE space_id IN (SELECT value FROM json_each(?))
       `).bind(scopes),
-      this.vault.db.prepare(`
-        SELECT f.* FROM current_profile_fields f JOIN spaces s ON s.id = f.space_id
+      db.prepare(`
+        SELECT f.space_id, f.field_key, f.revision, f.label, f.value_text, f.sources, f.verified_at, f.committed_at
+        FROM current_profile_fields f JOIN spaces s ON s.id = f.space_id
         WHERE s.kind = 'personal' AND f.space_id IN (SELECT value FROM json_each(?)) ORDER BY f.field_key
       `).bind(scopes),
+      ...(includeHistory ? [
+        db.prepare(`
+          SELECT v.record_id, r.space_id, v.revision, v.path, v.title, v.type, v.status,
+                 v.markdown, v.sources, COALESCE(json_extract(v.connected_origin, '$.tags'), v.tags) AS tags,
+                 v.review_metadata, v.committed_at, c.label AS writer, v.connected_origin, r.import_origin
+          FROM records r JOIN revisions v ON v.record_id = r.id AND v.revision < r.revision
+          JOIN connections c ON c.id = v.writer_id
+          WHERE r.space_id IN (SELECT value FROM json_each(?))
+          ORDER BY r.space_id, r.id, v.revision
+        `).bind(scopes),
+        db.prepare(`
+          SELECT old.space_id, old.field_key, old.revision, old.label, old.value_text, old.sources,
+                 old.verified_at, old.committed_at
+          FROM current_profile_fields f JOIN spaces s ON s.id = f.space_id
+          JOIN profile_revisions old ON (old.space_id, old.field_key) = (f.space_id, f.field_key)
+            AND old.revision < f.revision
+          WHERE s.kind = 'personal' AND f.space_id IN (SELECT value FROM json_each(?))
+          ORDER BY old.space_id, old.field_key, old.revision
+        `).bind(scopes),
+      ] : []),
     ])
     const entries: Record<string, Uint8Array> = {}
     const catalog = ((records?.results ?? []) as (OwnerEntry & { space_id: string; space: string;
@@ -328,17 +355,31 @@ export class OwnerVault {
           ...(connected_origin ? { connected_from: publicOrigin(connected_origin) } : {}),
           ...(import_origin ? { imported_from: JSON.parse(import_origin) as ImportOrigin } : {}) }
       })
-    const profile = ((fields?.results ?? []) as ProfileFieldRow[]).map((row) => {
+    const addField = (row: ProfileFieldRow, filename: string) => {
       const { value, ...field } = profileField(row)
-      const filename = `profile/${field.space_id}/field-${field.field_key}.md`
       entries[filename] = strToU8(`# ${field.label}\n\n${value}\n`)
       return { ...field, filename }
+    }
+    const profile = ((fields?.results ?? []) as ProfileFieldRow[]).map((row) =>
+      addField(row, `profile/${row.space_id}/field-${row.field_key}.md`))
+    const revisions = ((oldRecords?.results ?? []) as (Omit<OwnerEntry, 'id' | 'updated_at'> & {
+      record_id: string; space_id: string; committed_at: string; connected_origin: string | null; import_origin: string | null
+    })[]).map(({ markdown, sources, tags, review_metadata, connected_origin, import_origin, ...item }) => {
+      const filename = `history/spaces/${item.space_id}/${item.record_id}/revision-${item.revision}.md`
+      entries[filename] = strToU8(markdown)
+      return { ...item, filename, sources: JSON.parse(sources) as unknown, tags: JSON.parse(tags) as string[],
+        ...(review_metadata !== '{}' ? { review: JSON.parse(review_metadata) as unknown } : {}),
+        ...(connected_origin ? { connected_from: publicOrigin(connected_origin) } : {}),
+        ...(import_origin ? { imported_from: JSON.parse(import_origin) as ImportOrigin } : {}) }
     })
+    const profileRevisions = ((oldFields?.results ?? []) as ProfileFieldRow[]).map((row) =>
+      addField(row, `history/profile/${row.space_id}/${row.field_key}/revision-${row.revision}.md`))
     entries['manifest.json'] = strToU8(JSON.stringify({
       format_version: 1,
       records: catalog,
       relationships: [...(noteLinks?.results ?? []), ...(typed?.results ?? [])],
       ...(profile.length ? { profile } : {}),
+      ...(includeHistory ? { history: { records: revisions, profile: profileRevisions } } : {}),
     }, null, 2) + '\n')
     return Uint8Array.from(zipSync(entries, { level: 0 })).buffer
   }

@@ -59,6 +59,29 @@ async function openVaultTool(page, name) {
   await page.getByRole('link', { name }).click()
 }
 
+test('exports the selected scope from Vault data and requires deletion confirmation on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await ownerLogin(page)
+  await openVaultTool(page, 'Vault data')
+  await expect(page.getByRole('heading', { name: 'Vault data' })).toBeVisible()
+  await expect(page.getByRole('radio', { name: 'Entire vault' })).toBeChecked()
+  await page.getByRole('radio', { name: 'Only Harbor Sketch' }).check()
+  await page.getByLabel('Include revision history').check()
+  const downloaded = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Download ZIP' }).click()
+  const archive = unzipSync(await readFile(await (await downloaded).path()))
+  const manifest = JSON.parse(strFromU8(archive['manifest.json']))
+  expect(manifest.records.map(({ space_id }) => space_id)).toContain(fixture.space)
+  expect(manifest.records.every(({ space_id }) => space_id === fixture.space)).toBe(true)
+  expect(manifest.history.records).toBeDefined()
+  await page.getByRole('button', { name: 'Delete vault' }).click()
+  const confirmation = page.getByLabel('Type DELETE to confirm')
+  await expect(confirmation).toBeFocused()
+  expect(await confirmation.evaluate((input) => input.validity.valueMissing)).toBe(true)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([])
+})
+
 test('makes connection scope and key actions clear on a phone viewport', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await ownerLogin(page)

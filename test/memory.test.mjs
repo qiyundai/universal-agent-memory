@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -53,6 +54,7 @@ const emulator = new Miniflare(convertV4MiniflareOptions({
       ['hosted-owner', hostedFixture.hosted.ownerEmail],
       ['hosted-invitee', 'Invited@Example.Invalid'],
       ['hosted-uninvited', 'uninvited@example.invalid'],
+      ['hosted-vault-data', 'portable-vault@example.invalid'],
       ['hosted-anonymous', null],
     ].map(([name, email]) => ({
       ...workerOptions,
@@ -153,6 +155,146 @@ test('requires a dedicated D1 target and disables preview URLs and trial routes 
   }), /dedicated pilot D1 database ID/)
   assert.doesNotThrow(() => verifyTrialDatabase(target, { name: trialName, uuid: pilotDatabaseId }))
   assert.throws(() => verifyTrialDatabase(target, { name: 'customer-data', uuid: pilotDatabaseId }), /dedicated pilot database/)
+})
+
+test('exports a large scoped ZIP with usable history and removes only the signed-in vault', async (t) => {
+  const domain = 'https://hosted-vault-data.example.invalid'
+  const endpoint = domain + '/vault/data'
+  const email = 'portable-vault@example.invalid'
+  const data = { ...makeFixture(), hosted: { ...trialTarget(pilotConfig), ownerEmail: email } }
+  const db = await emulator.getD1Database('DB', 'hosted-vault-data')
+  await db.batch(fixtureSql(data).trim().split(/;\n/).map((sql) => db.prepare(sql)))
+  const personal = randomUUID()
+  const source = randomUUID()
+  const sourceToken = 'uas_' + randomBytes(32).toString('base64url')
+  const session = randomUUID()
+  const writer = data.clients.owner.id
+  const expires = '2099-01-01T00:00:00.000Z'
+  await db.batch([
+    db.prepare("INSERT INTO spaces (id, vault_id, title, kind) VALUES (?, ?, 'Personal', 'personal')")
+      .bind(personal, data.vault),
+    db.prepare("INSERT INTO connection_spaces VALUES (?, ?, ?, 'write')").bind(data.vault, writer, personal),
+    db.prepare("INSERT INTO connection_spaces VALUES (?, ?, ?, 'write')").bind(data.vault, writer, data.privateSpace),
+    db.prepare(`
+      INSERT INTO profile_revisions (space_id, field_key, revision, label, value_text, sources, committed_at, writer_id)
+      VALUES (?, 'company', 1, 'Company', 'Fictional Cricket Studio', '[]', ?, ?),
+             (?, 'company', 2, 'Company', 'Fictional Cricket Design', '[]', ?, ?)
+    `).bind(personal, data.now, writer, personal, data.now, writer),
+    db.prepare(`
+      INSERT INTO note_sources (id, space_id, kind, label, selected_pages, writer_id, token_hash, expires_at, status)
+      VALUES (?, ?, 'obsidian', 'Fictional source', '[]', ?, ?, ?, 'ready')
+    `).bind(source, data.space, writer, createHash('sha256').update(sourceToken).digest('hex'), expires),
+    db.prepare(`
+      INSERT INTO records (id, space_id, path, title, type, status, markdown, sources, revision, created_at, updated_at,
+                           writer_id, connected_source_id, connected_note_id, connected_origin)
+      VALUES (?, ?, ?, 'Offline source', 'note', 'active', 'offline-erasure-fixture', '[]', 1, ?, ?, ?, ?, ?, ?)
+    `).bind(randomUUID(), data.space, `connected/${source}/notes.md`, data.now, data.now, writer, source, 'note-1',
+      JSON.stringify({ source_id: source, kind: 'obsidian', label: 'Fictional source', path: 'notes.md', upstream_id: 'note-1' })),
+    db.prepare(`
+      UPDATE records SET revision = 2, path = 'project-state.md', markdown = ?,
+        linked_paths = ?, sources = ?, writer_id = ? WHERE id = ?
+    `).bind(`Read [the source](connected/${source}/notes.md).`, JSON.stringify([`connected/${source}/notes.md`]),
+      JSON.stringify([{ label: 'Fictional brief', url: 'https://example.invalid/fictional-brief' }]), writer, data.stateId),
+    db.prepare(`
+      INSERT INTO checkups (id, space_id, delegate_id, through_sequence, created_at)
+      SELECT ?, ?, ?, max(sequence), ? FROM changes
+    `).bind(session, data.space, data.clients.codex.id, data.now),
+    db.prepare(`
+      INSERT INTO reviewed_changes (sequence, checkup_id, reviewed_at)
+      SELECT sequence, ?, ? FROM changes WHERE record_id = ? AND revision = 1
+    `).bind(session, data.now, data.stateId),
+    db.prepare(`
+      INSERT INTO checkup_outcomes (id, checkup_id, completed_at, examined_sequences, summary)
+      VALUES (?, ?, ?, '[]', 'Fictional review')
+    `).bind(randomUUID(), session, data.now),
+    db.prepare('INSERT INTO owner_invites (email, expires_at) VALUES (?, ?)').bind(email, expires),
+  ])
+  const noteCount = 320
+  const noteBody = 'The fictional project keeps drawings, alternate plans, and timing notes together.\n'.repeat(180)
+  const insert = db.prepare(`
+    INSERT INTO records (id, space_id, path, title, type, status, markdown, sources, revision, created_at, updated_at, writer_id)
+    VALUES (?, ?, ?, ?, 'note', 'active', ?, '[]', 1, ?, ?, ?)
+  `)
+  for (let start = 0; start < noteCount; start += 20) {
+    await db.batch(Array.from({ length: 20 }, (_, index) => {
+      const number = start + index
+      return insert.bind(randomUUID(), data.space, `archive/folio-${number}.md`, `Folio ${number}`,
+        noteBody + number, data.now, data.now, writer)
+    }))
+  }
+  async function download(query) {
+    const response = await emulator.dispatchFetch(domain + '/vault/export' + query)
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('Content-Type'), 'application/zip')
+    assert.equal(response.headers.get('Cache-Control'), 'no-store')
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    const files = unzipSync(bytes)
+    const manifest = JSON.parse(strFromU8(files['manifest.json']))
+    return { files, manifest, bytes: bytes.length }
+  }
+  const project = await download(`?space=${data.space}&history=1`)
+  assert.ok(project.bytes > 4 * 1024 * 1024)
+  assert.equal(project.manifest.records.length, noteCount + 2)
+  assert.ok(project.manifest.records.every((record) => record.space_id === data.space))
+  assert.deepEqual(project.manifest.history.profile, [])
+  const state = project.manifest.records.find(({ id }) => id === data.stateId)
+  const prior = project.manifest.history.records.find(({ record_id }) => record_id === data.stateId)
+  assert.equal(state.path, 'project-state.md')
+  assert.equal(state.revision, 2)
+  assert.deepEqual(state.sources, [{ label: 'Fictional brief', url: 'https://example.invalid/fictional-brief' }])
+  assert.match(strFromU8(project.files[state.filename]), /Read \[the source\]/)
+  assert.equal(prior.path, 'state.md')
+  assert.match(strFromU8(project.files[prior.filename]), /lighthouse display/)
+  assert.ok(project.manifest.relationships.some((edge) => edge.kind === 'links_to' && edge.source_id === data.stateId))
+  const modernFolio = project.manifest.records.find(({ path }) => path === 'archive/folio-319.md')
+  assert.equal(strFromU8(project.files[modernFolio.filename]), noteBody + '319')
+  const whole = await download('?history=1')
+  assert.equal(whole.manifest.profile.length, 1)
+  assert.match(strFromU8(whole.files[whole.manifest.profile[0].filename]), /Fictional Cricket Design/)
+  assert.match(strFromU8(whole.files[whole.manifest.history.profile[0].filename]), /Fictional Cricket Studio/)
+  const { manifest: current } = await download(`?space=${data.privateSpace}`)
+  assert.equal(current.history, undefined)
+  assert.ok(whole.manifest.records.some(({ id }) => id === data.privateId))
+  const portableMetadata = JSON.stringify(whole.manifest)
+  for (const secret of [data.otherId, hostedFixture.stateId, email, sourceToken, ...Object.values(data.clients).map(({ token }) => token)]) {
+    assert.equal(portableMetadata.includes(secret), false)
+  }
+  assert.ok(!Object.keys(whole.files).some((path) => path.includes(data.otherSpace)))
+  assert.equal((await emulator.dispatchFetch(`${domain}/vault/export?space=${hostedFixture.space}&history=1`)).status, 404)
+  const erase = (url, confirmation, origin) => emulator.dispatchFetch(url, {
+    method: 'POST', headers: { Origin: origin }, body: new URLSearchParams({ confirmation, vault: hostedFixture.vault }),
+  })
+  assert.equal((await erase(endpoint, 'DELETE', 'https://different.example.invalid')).status, 403)
+  assert.equal((await erase('https://hosted-anonymous.example.invalid/vault/data', 'DELETE',
+    'https://hosted-anonymous.example.invalid')).status, 401)
+  assert.match(await (await erase(endpoint, 'keep', domain)).text(), /Enter DELETE to remove this vault/)
+  const agent = (token) => emulator.dispatchFetch(domain + '/mcp', {
+    method: 'POST', headers: { ...jsonHeaders, Authorization: 'Bearer ' + token },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_spaces', arguments: {} } }),
+  })
+  const reader = () => emulator.dispatchFetch(domain + '/sources/' + source, { headers: { Authorization: 'Bearer ' + sourceToken } })
+  assert.equal((await agent(data.clients.codex.token)).status, 200)
+  assert.equal((await reader()).status, 200)
+  const removed = await erase(endpoint, 'DELETE', domain)
+  assert.equal(removed.status, 200)
+  assert.match(await removed.text(), /Vault deleted/)
+  assert.equal((await reader()).status, 401)
+  assert.equal((await agent(data.clients.codex.token)).status, 401)
+  assert.equal((await emulator.dispatchFetch(domain + '/vault')).status, 401)
+  assert.equal((await emulator.dispatchFetch(domain + '/vault/export')).status, 401)
+  for (const [table, key, value] of [
+    ['vaults', 'id', data.vault], ['connections', 'vault_id', data.vault], ['connection_spaces', 'vault_id', data.vault],
+    ['spaces', 'vault_id', data.vault], ['records', 'space_id', data.space], ['revisions', 'record_id', data.stateId],
+    ['changes', 'space_id', data.space], ['memory_fts', 'space_id', data.space], ['profile_revisions', 'space_id', personal],
+    ['note_links', 'space_id', data.space], ['note_sources', 'id', source], ['checkups', 'id', session],
+    ['reviewed_changes', 'checkup_id', session], ['checkup_outcomes', 'checkup_id', session], ['owner_invites', 'email', email],
+  ]) {
+    assert.equal(await db.prepare(`SELECT count(*) AS remaining FROM ${table} WHERE ${key} = ?`).bind(value).first('remaining'), 0, table)
+  }
+  assert.equal((await agent(hostedFixture.clients.codex.token)).status, 200)
+  assert.equal((await emulator.dispatchFetch('https://hosted-owner.example.invalid/vault')).status, 200)
+  t.diagnostic(JSON.stringify({ projectRecords: project.manifest.records.length, projectZipBytes: project.bytes,
+    wholeZipBytes: whole.bytes, historyEntries: whole.manifest.history.records.length + whole.manifest.history.profile.length }))
 })
 
 test('maps an Access-authenticated hosted owner and gates the vault, export, and local login paths', async () => {

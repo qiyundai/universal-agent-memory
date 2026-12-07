@@ -17,7 +17,7 @@ import { authenticate, authenticateOwner, requireSpace, type ConnectionScope, Va
 import { importResult, importReview, importUpload } from './imports'
 import {
   connectionsPage, createProfilePage, detail, document, editor, html, loginPage, noteSourcesPage, ownerSetupPage,
-  profileEditor, profilePage, recordList, reviewPage, shell, vaultUrl,
+  profileEditor, profilePage, recordList, reviewPage, shell, vaultDataPage, vaultRemovedPage, vaultUrl,
   type VaultPage,
 } from './views'
 import tokensCss from './tokens.css'
@@ -439,10 +439,22 @@ export async function explorer(request: Request, env: Env, ctx: ExecutionContext
     if (request.method === 'POST' && url.pathname === '/vault/action') return await ownerAction(request, owner, local)
     if (request.method === 'POST' && url.pathname === '/vault/import/preview') return await uploadImport(request, owner, local)
     if (request.method === 'POST' && url.pathname === '/vault/import/save') return await saveImport(request, owner, local)
+    if (url.pathname === '/vault/data') {
+      const space = principal.spaces.find(({ id }) => id === url.searchParams.get('space')) ?? principal.spaces[0]
+      if (request.method === 'GET') return page(vaultDataPage(space))
+      if (request.method === 'POST') {
+        const fields = new URLSearchParams(await readBody(request, 128))
+        if (fields.get('confirmation') !== 'DELETE') return page(vaultDataPage(space, true), 400)
+        await owner.removeVault()
+        const headers = new Headers()
+        if (local) headers.set('Set-Cookie', sessionValue('', 0, url.protocol === 'https:'))
+        return page(vaultRemovedPage(), 200, headers)
+      }
+    }
     if (request.method === 'GET' && url.pathname === '/vault/export') {
       const requestedSpace = url.searchParams.get('space')
       const spaces = requestedSpace ? [recordId.parse(requestedSpace)] : principal.spaces.map((space) => space.id)
-      return new Response(await owner.export(spaces), {
+      return new Response(await owner.export(spaces, url.searchParams.get('history') === '1'), {
         headers: {
           'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename="memory-vault.zip"',
           'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
