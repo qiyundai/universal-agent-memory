@@ -1,5 +1,7 @@
 import type { z } from 'zod'
 import { VaultError, type completeReview, type issueInput } from './contracts'
+import { checkupFindingStatements, reviewCounts } from './findings'
+import type { ReviewCounts } from './findings'
 import { relatedRecords } from './graph'
 import { hashToken, requireSpace, type Vault } from './vault'
 
@@ -15,6 +17,8 @@ type Checkup = {
 type Issue = {
   id: string
   kind: string
+  origin: string
+  expected_revision: number | null
   record_ids: string
   affected_revisions: string
   reason: string
@@ -22,10 +26,14 @@ type Issue = {
   reported_at: string
 }
 
-export type AffectedRevision = { id: string; title: string; revision: number }
+export type AffectedRevision = { id: string; title: string; revision: number; status: string; current_status: string }
 
 export const affectedRevisionsSql = `(
-  SELECT json_group_array(json_object('id', v.record_id, 'title', v.title, 'revision', v.revision))
+  SELECT json_group_array(json_object('id', v.record_id, 'title', v.title, 'revision', v.revision,
+    'status', v.status, 'current_status', CASE
+      WHEN r.status IN ('archived', 'superseded') THEN r.status
+      WHEN NOT EXISTS (SELECT 1 FROM records_for_review current WHERE current.id = r.id) THEN 'superseded'
+      ELSE r.status END))
   FROM issue_record_revisions affected JOIN revisions v
     ON v.record_id = affected.record_id AND v.revision = affected.revision
   JOIN records r ON r.id = v.record_id AND r.space_id = e.space_id
@@ -41,7 +49,7 @@ export class Checkups {
     if (principal.role !== 'owner') throw new VaultError('owner_required', 'The owner starts a checkup.')
     const id = crypto.randomUUID()
     const now = new Date().toISOString()
-    const session = await db.prepare(`
+    const create = db.prepare(`
       INSERT INTO checkups (id, space_id, delegate_id, through_sequence, created_at, reminder_id)
       SELECT ?2, cs.space_id, c.id,
              COALESCE((SELECT MAX(sequence) FROM changes WHERE space_id = cs.space_id), 0), ?3, ?1
@@ -53,7 +61,9 @@ export class Checkups {
           SELECT 1 FROM checkup_reminders r WHERE r.id = ?1 AND r.space_id = cs.space_id AND r.status = 'due'
         ))
       RETURNING *
-    `).bind(reminderId, id, now, delegateId, principal.vault_id, spaceId).first<Checkup>()
+    `).bind(reminderId, id, now, delegateId, principal.vault_id, spaceId)
+    const [created] = await db.batch<Checkup>([create, ...checkupFindingStatements(db, id, principal.id, now)])
+    const session = created?.results[0]
     if (session) return session
     if (reminderId !== null) {
       const previous = await db.prepare(`
@@ -82,10 +92,10 @@ export class Checkups {
     return session
   }
 
-  async read(sessionId: string, after: number, limit: number) {
+  async read(sessionId: string, after: number, limit: number, issueAfter: string | null = null) {
     const session = await this.session(sessionId)
     const { db, principal } = this.vault
-    const [changePage, issuePage] = await db.batch<Record<string, unknown>>([
+    const [changePage, issuePage, counts, outcomes] = await db.batch<Record<string, unknown>>([
       db.prepare(`
         SELECT j.sequence, j.record_id, j.revision, j.kind, j.committed_at,
                v.title, v.path, v.type, v.status
@@ -97,25 +107,41 @@ export class Checkups {
         LIMIT ?
       `).bind(session.space_id, after, session.through_sequence, limit + 1),
       db.prepare(`
-        SELECT e.id, e.kind, e.record_ids, e.reason, e.status, e.reported_at, ${affectedRevisionsSql} AS affected_revisions
+        SELECT e.id, e.kind, e.origin, e.expected_revision, e.record_ids, e.reason, e.status, e.reported_at,
+               ${affectedRevisionsSql} AS affected_revisions
         FROM issues e
-        WHERE e.space_id = ? AND e.status IN ('open', 'deferred')
+        WHERE e.space_id = ?1 AND e.status IN ('open', 'deferred')
+          AND (?2 IS NULL OR (e.reported_at, e.id) > (
+            SELECT p.reported_at, p.id FROM issues p WHERE p.id = ?2 AND p.space_id = ?1
+          ))
         ORDER BY e.reported_at, e.id
-        LIMIT 20
-      `).bind(session.space_id),
+        LIMIT 21
+      `).bind(session.space_id, issueAfter),
+      reviewCounts(db, session.space_id, session.through_sequence),
+      db.prepare(`
+        SELECT o.id, o.summary, o.completed_at, o.examined_sequences, o.issue_outcomes
+        FROM checkup_outcomes o WHERE o.checkup_id = ? ORDER BY o.completed_at DESC, o.id LIMIT 20
+      `).bind(session.id),
     ])
     const changes = changePage?.results.slice(0, limit) ?? []
+    const issues = (issuePage?.results.slice(0, 20) ?? []) as Issue[]
     const recordIds = [...new Set(changes.map((change) => String(change.record_id)))].slice(0, 5)
     return {
       ...session,
       access: principal.spaces.find((space) => space.id === session.space_id)?.access,
       changes,
+      counts: counts?.results[0] as ReviewCounts | undefined,
       related: await relatedRecords(db, session.space_id, recordIds),
       next_after: (changePage?.results.length ?? 0) > limit ? changes.at(-1)?.sequence : null,
-      issues: ((issuePage?.results ?? []) as Issue[]).map((issue) => ({
+      next_issue_after: (issuePage?.results.length ?? 0) > 20 ? issues.at(-1)?.id : null,
+      issues: issues.map((issue) => ({
         ...issue,
         record_ids: JSON.parse(issue.record_ids) as string[],
         affected_revisions: JSON.parse(issue.affected_revisions) as AffectedRevision[],
+      })),
+      outcomes: (outcomes?.results ?? []).map(({ examined_sequences, issue_outcomes, ...outcome }) => ({
+        ...outcome, examined_sequences: JSON.parse(String(examined_sequences)) as number[],
+        issue_outcomes: JSON.parse(String(issue_outcomes)) as z.infer<typeof completeReview>['issue_outcomes'],
       })),
     }
   }
@@ -185,11 +211,6 @@ export class Checkups {
         WHERE j.space_id = ? AND j.sequence <= ?
         ON CONFLICT (sequence) DO NOTHING
       `).bind(session.id, now, examinedJson, session.space_id, session.through_sequence),
-      db.prepare(`
-        INSERT INTO checkup_outcomes (id, checkup_id, completed_at, examined_sequences, summary)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT (id) DO NOTHING
-      `).bind(uniqueId, session.id, now, JSON.stringify(examined.map((item) => item.sequence)), input.summary),
     ]
     for (const outcome of outcomes) {
       mutations.push(db.prepare(`
@@ -197,6 +218,14 @@ export class Checkups {
         WHERE id = ? AND space_id = ? AND status IN ('open', 'deferred')
       `).bind(outcome.status, now, principal.id, outcome.issue_id, session.space_id))
     }
+    mutations.push(db.prepare(`
+      INSERT INTO checkup_outcomes (id, checkup_id, completed_at, examined_sequences, summary, issue_outcomes)
+      SELECT ?, ?, ?, ?, ?, json_group_array(json(report.value))
+      FROM json_each(?) report JOIN issues e ON e.id = json_extract(report.value, '$.issue_id')
+      WHERE e.space_id = ? AND e.status = json_extract(report.value, '$.status')
+      ON CONFLICT (id) DO NOTHING
+    `).bind(uniqueId, session.id, now, JSON.stringify(examined.map((item) => item.sequence)),
+      input.summary, outcomesJson, session.space_id))
     mutations.push(db.prepare(`
       UPDATE checkups SET completed_at = ?
       WHERE id = ? AND completed_at IS NULL AND NOT EXISTS (

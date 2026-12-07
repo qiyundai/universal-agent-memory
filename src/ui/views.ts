@@ -1,5 +1,5 @@
 import { markdownParser } from '../markdown'
-import type { OwnerVault, LibraryFilters, Listing, TreeFile } from '../owner'
+import type { OwnerVault, LibraryFilters, Listing, ReviewIssue, TreeFile } from '../owner'
 import type { ConnectionScope, Principal, Vault } from '../vault'
 import type { PersonalProfile, profileDraft } from '../profile'
 import type { z } from 'zod'
@@ -321,6 +321,21 @@ export function editor(space: string, name: string, folder: string, record?: Vie
       <div class="field"><label for="note-tags">Tags</label><input class="input" id="note-tags" name="tags"
         value="${html(record?.tags.join(', '))}" maxlength="505" aria-describedby="tag-hint">
         <p class="quiet" id="tag-hint">Separate tags with commas.</p></div>
+      <details class="stack-tight"><summary>Review metadata</summary>
+        <div class="field"><label for="review-on">Review on</label><input class="input" type="date" name="review_on"
+          id="review-on" value="${html(record?.review?.review_on)}"></div>
+        <div class="field"><label for="subject-key">Subject key</label><input class="input" id="subject-key"
+          name="subject_key" value="${html(record?.review?.subject_key)}" maxlength="120"></div>
+        <div class="field"><label for="structured-value">Structured value</label><textarea class="input editor" id="structured-value"
+          name="structured_value" rows="2" maxlength="6000" aria-describedby="structured-value-help">${html(JSON.stringify(record?.review?.structured_value))}</textarea>
+          <p class="quiet" id="structured-value-help">Use a JSON scalar or a flat object with a subject key.</p></div>
+        <div class="row">
+          <div class="field"><label for="effective-from">Effective from</label><input class="input" type="date"
+            id="effective-from" name="effective_from" value="${html(record?.review?.effective_from)}"></div>
+          <div class="field"><label for="effective-until">Effective until</label><input class="input" type="date"
+            id="effective-until" name="effective_until" value="${html(record?.review?.effective_until)}"></div>
+        </div>
+      </details>
       <div class="field"><label for="markdown">Markdown</label><textarea class="input editor" id="markdown" name="markdown" rows="14" maxlength="24000">${html(record?.markdown)}</textarea></div>
       <div class="row"><button class="button button-primary" type="submit">${record?.status === 'approved' ? 'Save and approve' : 'Save note'}</button>
         ${link('Cancel', vaultUrl({ space, folder, record: record?.id }), 'button')}</div>
@@ -345,14 +360,29 @@ function differences(current: string, old: string) {
   </div>`
 }
 
-function reviewIssues(items: ReviewIssues, space: string, record?: string) {
-  return `<ul class="review-list">${items.map((issue) => `<li class="stack-tight" id="issue-${html(issue.id)}">
-    <div class="row">${badge(issue.status)}<span class="quiet">${html(issue.kind.replaceAll('_', ' '))}</span></div>
+const findingLabels: Record<string, string> = {
+  exact_duplicate: 'Identical Markdown', rejected_revision: 'Rejected edit',
+  subject_collision: 'Overlapping structured values', overdue_review: 'Review date reached',
+}
+
+function reviewEvidence(issue: ReviewIssue, space: string) {
+  return `
+    <div class="row">${badge(issue.status)}<span class="quiet">${html(findingLabels[issue.origin] ?? issue.kind.replaceAll('_', ' '))}</span></div>
     <p>${html(issue.reason)}</p>
-    ${issue.affected_revisions.length ? `<ul class="linked-notes" role="list">${issue.affected_revisions.map((affected) => `<li>
+    ${issue.affected_revisions.length ? `<ul class="linked-notes" role="list">${issue.affected_revisions.map((affected) => `<li class="row">
       ${link(affected.title + ' · Revision ' + affected.revision,
         vaultUrl({ space, record: affected.id, view: 'history', previous: affected.revision }))}
+      ${badge(affected.status)}
+      ${affected.current_status !== affected.status ? `<span class="quiet">Now ${badge(affected.current_status)}</span>` : ''}
+      ${issue.expected_revision ? link('Rejected edit base · Revision ' + issue.expected_revision,
+        vaultUrl({ space, record: affected.id, view: 'history', previous: issue.expected_revision })) : ''}
     </li>`).join('')}</ul>` : ''}
+  `
+}
+
+function reviewIssues(items: ReviewIssues, space: string, record?: string) {
+  return `<ul class="review-list">${items.map((issue) => `<li class="stack-tight" id="issue-${html(issue.id)}">
+    ${reviewEvidence(issue, space)}
     <div class="row">
       ${action('Resolve', 'resolve_issue', { space, issue: issue.id, status: 'resolved', ...(record ? { record } : {}) })}
       ${action('Defer', 'resolve_issue', { space, issue: issue.id, status: 'deferred', ...(record ? { record } : {}) })}
@@ -434,6 +464,11 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
         <div><dt>Updated</dt><dd>${when(record.updated_at)}</dd></div>
         <div><dt>Record ID</dt><dd class="identifier">${html(record.id)}</dd></div>
         ${record.tags.length ? `<div><dt>Tags</dt><dd>${html(record.tags.join(', '))}</dd></div>` : ''}
+        ${record.review?.review_on ? `<div><dt>Review on</dt><dd>${when(record.review.review_on)}</dd></div>` : ''}
+        ${record.review?.subject_key ? `<div><dt>Subject key</dt><dd class="identifier">${html(record.review.subject_key)}</dd></div>
+          <div><dt>Structured value</dt><dd class="identifier">${html(JSON.stringify(record.review.structured_value))}</dd></div>` : ''}
+        ${record.review?.effective_from ? `<div><dt>Effective from</dt><dd>${when(record.review.effective_from)}</dd></div>` : ''}
+        ${record.review?.effective_until ? `<div><dt>Effective until</dt><dd>${when(record.review.effective_until)}</dd></div>` : ''}
         ${origin ? `<div><dt>Source note</dt><dd>${origin.url ? link('Open in Notion', origin.url) : html(origin.path)}</dd></div>
           <div><dt>Source updated</dt><dd>${when(origin.upstream_updated_at)}</dd></div>` : ''}
         ${record.imported_from ? `<div><dt>Imported from</dt><dd>${html(record.imported_from.name)}${record.imported_from.format === 'memory_export' ? ` · Entry ${record.imported_from.entry}` : ''}</dd></div>
@@ -485,7 +520,9 @@ export function reviewPage(space: string, issues: ReviewIssues,
       <div>${link('Resume checkup', vaultUrl({ space, view: 'review', session: reminder.session_id }), 'button')}</div>
     </section>` : ''}
     <section class="panel panel-body stack"><h2 id="start-checkup">Start a checkup</h2>
-      <p>${overview.pending} unreviewed changes</p>
+      <div class="row"><span>${overview.counts?.new_records ?? 0} new records</span>
+        <span>${overview.counts?.updated_records ?? 0} updated records</span>
+        <span>${overview.counts?.overdue_reviews ?? 0} overdue reviews</span></div>
       ${startForm('start-checkup', 'Start checkup')}
       ${prompt ? `<div class="field"><label for="review-prompt">Copy into your agent</label>
         <textarea class="input editor" id="review-prompt" rows="4" readonly>${html(prompt)}</textarea></div>` : ''}
@@ -517,7 +554,12 @@ export function reviewPage(space: string, issues: ReviewIssues,
       </li>`).join('')}</ul></section>` : ''}
     <section class="panel panel-body stack"><h2>Recent outcomes</h2>
       ${overview.history.length ? `<ul class="review-list">${overview.history.map((entry) =>
-        `<li><p>${html(entry.summary)}</p><span class="quiet">${html(entry.examined)} revisions reviewed · ${when(String(entry.completed_at))}</span></li>`).join('')}</ul>` :
+        `<li class="stack-tight"><p>${html(entry.summary)}</p>
+          <span class="quiet">${html(entry.examined)} revisions reviewed · ${when(String(entry.completed_at))}</span>
+          ${entry.issues.length ? `<details><summary>Finding outcomes</summary><ul class="review-list">
+            ${entry.issues.map((issue) => `<li class="stack-tight">${reviewEvidence(issue, space)}</li>`).join('')}
+          </ul></details>` : ''}
+        </li>`).join('')}</ul>` :
         '<p class="quiet">No completed work yet</p>'}
     </section>`
 }

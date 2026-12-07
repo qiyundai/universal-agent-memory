@@ -540,7 +540,7 @@ test('acknowledges exact examined revisions and carries concurrent changes and d
   const page = await call('codex', 'get_checkup', { session_id: session.id, limit: 1 })
   assert.equal(page.changes.length, 1)
   assert.deepEqual(page.issues.find((issue) => issue.id === open.issue_id).affected_revisions,
-    [{ id: state.id, title: state.title, revision: state.revision }])
+    [{ id: state.id, title: state.title, revision: state.revision, status: state.status, current_status: state.status }])
   assert.equal(page.next_after, page.changes[0].sequence)
   const later = await call('claude', 'create_memory', {
     space_id: fixture.space, path: 'notes/new-during-review.md', title: 'Later note', type: 'note',
@@ -566,7 +566,7 @@ test('acknowledges exact examined revisions and carries concurrent changes and d
   const next = await checkup()
   const pending = await call('codex', 'get_checkup', { session_id: next.id })
   assert.deepEqual(pending.changes.map((entry) => entry.record_id), [later.id])
-  assert.equal(pending.issues[0].status, 'deferred')
+  assert.equal(pending.issues.find((issue) => issue.id === open.issue_id).status, 'deferred')
 })
 
 test('proxies Site discovery and authorized calls to the same vault', async () => {
@@ -889,19 +889,44 @@ test('prefers reviewed replacements in search and graph traversal and keeps the 
   assert.equal((await search()).records[0].id, second.id)
 })
 
-test('schedules, defers, dismisses, and resumes a scoped invitation in the hosted Worker', async () => {
+async function hostedReviewFixture(name) {
   const domain = 'https://hosted-owner.example.invalid'
   const worker = await emulator.getWorker('hosted-owner')
   const db = await emulator.getD1Database('DB', 'hosted-owner')
   const space = crypto.randomUUID()
   await db.batch([
-    db.prepare('INSERT INTO spaces (id, vault_id, title) VALUES (?, ?, ?)').bind(space, hostedFixture.vault, 'Rookery log'),
+    db.prepare('INSERT INTO spaces (id, vault_id, title) VALUES (?, ?, ?)').bind(space, hostedFixture.vault, name),
     db.prepare('INSERT INTO connection_spaces (vault_id, connection_id, space_id, access) VALUES (?, ?, ?, ?)').bind(
       hostedFixture.vault, hostedFixture.clients.owner.id, space, 'write',
     ),
   ])
   const post = sourceOwner(domain, space, (url, init) => emulator.dispatchFetch(url, init), { 'CF-Connecting-IP': '192.0.2.60' })
   const open = (params = '') => emulator.dispatchFetch(domain + '/vault?space=' + space + '&view=review' + params)
+  const label = name + ' reviewer'
+  const agentForm = await post('create_connection', { label, access: 'write' })
+  assert.equal(agentForm.status, 200)
+  const token = (await agentForm.text()).match(/value="(uam_[a-zA-Z0-9_-]{43})"/)?.[1]
+  assert.ok(token)
+  const delegate = await db.prepare('SELECT id FROM connections WHERE label = ? AND vault_id = ?')
+    .bind(label, hostedFixture.vault).first('id')
+  const agent = async (name, args, accessToken = token) => {
+    const reply = await worker.fetch(domain + '/mcp', {
+      method: 'POST', headers: { ...jsonHeaders, Authorization: 'Bearer ' + accessToken, 'CF-Connecting-IP': '192.0.2.61' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })
+    assert.equal(reply.status, 200)
+    return (await wire(reply, 1)).result.structuredContent
+  }
+  const start = async (fields = {}) => {
+    const response = await post('start_review', { delegate, ...fields })
+    assert.equal(response.status, 303)
+    return new URL(response.headers.get('Location'), domain).searchParams.get('session')
+  }
+  return { domain, worker, db, space, post, open, token, delegate, agent, start }
+}
+
+test('schedules, defers, dismisses, and resumes a scoped invitation in the hosted Worker', async () => {
+  const { domain, worker, db, space, post, open, token, delegate, agent } = await hostedReviewFixture('Rookery log')
   const reminder = () => db.prepare('SELECT * FROM checkup_reminders WHERE space_id = ?').bind(space).first()
   const tick = async (time = Date.now() + 1000) => {
     const result = await worker.scheduled({ cron: pilotConfig.triggers.crons[0], scheduledTime: new Date(time) })
@@ -934,20 +959,6 @@ test('schedules, defers, dismisses, and resumes a scoped invitation in the hoste
   assert.doesNotMatch(await (await open()).text(), /Checkup due/)
 
   assert.equal((await post('set_reminders', { cadence: '0', threshold: '2' })).status, 303)
-  const agentForm = await post('create_connection', { label: 'Rookery reviewer', access: 'write' })
-  assert.equal(agentForm.status, 200)
-  const token = (await agentForm.text()).match(/value="(uam_[a-zA-Z0-9_-]{43})"/)?.[1]
-  assert.ok(token)
-  const delegate = await db.prepare('SELECT id FROM connections WHERE label = ? AND vault_id = ?')
-    .bind('Rookery reviewer', hostedFixture.vault).first('id')
-  const agent = async (name, args) => {
-    const reply = await worker.fetch(domain + '/mcp', {
-      method: 'POST', headers: { ...jsonHeaders, Authorization: 'Bearer ' + token, 'CF-Connecting-IP': '192.0.2.61' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
-    })
-    assert.equal(reply.status, 200)
-    return (await wire(reply, 1)).result.structuredContent
-  }
   const write = (name) => agent('create_memory', { space_id: space, path: name + '.md',
     title: name, markdown: 'Fictional detail for ' + name, type: 'note' })
   const first = await write('First observation')
@@ -980,4 +991,89 @@ test('schedules, defers, dismisses, and resumes a scoped invitation in the hoste
   await tick()
   assert.equal(await reminder(), null)
   assert.equal((await post('start_review', { delegate })).status, 303)
+})
+
+test('reviews deterministic findings with exact evidence across an interrupted hosted checkup', async () => {
+  const { space, db, agent, post, open, start } = await hostedReviewFixture('Fictional buoy timing')
+  const create = (title, markdown, review, type = 'note') => agent('create_memory', {
+    space_id: space, path: title + '.md', title, markdown, review, type,
+  })
+  const check = (session_id, limit = 20) => agent('get_checkup', { session_id, limit })
+  const baseline = await create('Calibration log', 'Original fixture calibration.')
+  const pilotSession = await start()
+  const initial = await check(pilotSession)
+  assert.equal((await agent('complete_checkup', { session_id: pilotSession, examined: initial.changes.map(changeEntry),
+    summary: 'Read calibration before collecting the other notes.' })).completed, true)
+  const revised = await agent('update_memory', { record_id: baseline.id, expected_revision: baseline.revision,
+    patch: { markdown: 'Calibrated at the new setting.', review: { review_on: '2000-04-02' } } })
+  for (let count = 0; count < 2; count++) {
+    const rejected = await agent('update_memory', { record_id: baseline.id, expected_revision: baseline.revision,
+      patch: { markdown: 'An earlier fixture update.' } })
+    assert.equal(rejected.code, 'revision_conflict')
+  }
+
+  const firstCopy = await create('Rehearsal A', 'Fixed marker\r\nAudited fixture\n')
+  const secondCopy = await create('Rehearsal B', 'Fixed marker\nAudited fixture')
+  const subject = (value, effective_from, effective_until) => ({ subject_key: 'buoy/period',
+    structured_value: { value, unit: 'seconds' }, effective_from, effective_until })
+  const choice = await create('Approved buoy decision', 'Decision by the owner.', subject(4, '2025-01-01'), 'decision')
+  assert.equal((await post('approve', { record: choice.id, revision: choice.revision })).status, 303)
+  const approved = await agent('read_memory', { record_id: choice.id })
+  const current = await create('Current field note', 'Measurement made during rehearsal.', subject(5, '2026-01-01'))
+  const proposal = await create('Draft buoy proposal', 'Suggestion awaiting approval.', subject(8), 'decision')
+  const historical = await create('Archived period narrative', 'Measurement from a past project period.',
+    subject(2, '2020-01-01', '2022-01-01'))
+  const previous = await create('Earlier buoy value', 'Prior value changed by the decision.', subject(3))
+  const replacement = await agent('propose_relationship', { space_id: space, source_id: approved.id,
+    target_id: previous.id, source_revision: approved.revision, target_revision: previous.revision,
+    kind: 'supersedes', evidence: 'The signed decision replaces the earlier value.' })
+  assert.equal((await post('review_link', { record: approved.id, relationship: replacement.id, status: 'accepted' })).status, 303)
+  const sameA = await create('Anchor note', 'Anchor specification A.',
+    { subject_key: 'buoy/anchor', structured_value: { weight: 6, unit: 'kg' } })
+  const sameB = await create('Anchor reference', 'Anchor specification B.',
+    { subject_key: 'buoy/anchor', structured_value: { unit: 'kg', weight: 6 } })
+  const ambiguity = await agent('flag_issue', { space_id: space, kind: 'ambiguous', record_ids: [choice.id],
+    reason: 'Confirm whether the fictional measurement refers to a full cycle.' })
+  const newRecords = [firstCopy, secondCopy, choice, current, proposal, historical, previous, sameA, sameB]
+  assert.equal((await post('set_reminders', { cadence: '0', threshold: '1' })).status, 303)
+  const reminder = await db.prepare('SELECT id FROM checkup_reminders WHERE space_id = ?').bind(space).first('id')
+  const session = await start({ reminder })
+  assert.equal((await agent('get_checkup', { session_id: session }, hostedFixture.clients.outsider.token)).code, 'not_found')
+  const firstPage = await check(session, 1)
+  assert.equal(firstPage.changes.length, 1)
+  assert.deepEqual(firstPage.counts, { pending: newRecords.length + 2, new_records: newRecords.length, updated_records: 1, overdue_reviews: 1 })
+  const grouped = Object.groupBy(firstPage.issues, (issue) => issue.origin)
+  assert.equal(grouped.exact_duplicate.length, 1)
+  assert.deepEqual(grouped.exact_duplicate[0].record_ids.toSorted(), [firstCopy.id, secondCopy.id].toSorted())
+  assert.equal(grouped.subject_collision.length, 1)
+  const collision = grouped.subject_collision[0]
+  assert.deepEqual(collision.affected_revisions.map(({ id }) => id).toSorted(), [approved.id, current.id].toSorted())
+  assert.deepEqual(collision.affected_revisions.map(({ status }) => status).toSorted(), ['active', 'approved'])
+  assert.equal(grouped.rejected_revision.length, 1)
+  assert.equal(grouped.rejected_revision[0].expected_revision, baseline.revision)
+  assert.equal(grouped.rejected_revision[0].affected_revisions[0].revision, revised.revision)
+  assert.equal(grouped.overdue_review[0].affected_revisions[0].id, baseline.id)
+  assert.ok(grouped.reported.some((issue) => issue.id === ambiguity.issue_id))
+
+  const partial = await agent('complete_checkup', { session_id: session, examined: firstPage.changes.map(changeEntry),
+    issue_outcomes: [{ issue_id: collision.id, status: 'deferred' }], summary: 'Reviewed the first change and deferred the overlapping values.' })
+  assert.equal(partial.completed, false)
+  const concurrent = await agent('update_memory', { record_id: secondCopy.id, expected_revision: secondCopy.revision,
+    patch: { markdown: 'An updated note arrived during this review.' } })
+  const resumed = await check(session)
+  assert.equal(resumed.changes.length, firstPage.counts.pending - 1)
+  assert.equal(resumed.changes.find((change) => change.record_id === secondCopy.id).revision, secondCopy.revision)
+  assert.equal(resumed.issues.find((issue) => issue.id === collision.id).status, 'deferred')
+  assert.deepEqual(resumed.outcomes[0].issue_outcomes, [{ issue_id: collision.id, status: 'deferred' }])
+  assert.equal((await agent('complete_checkup', { session_id: session, examined: resumed.changes.map(changeEntry),
+    issue_outcomes: [{ issue_id: grouped.overdue_review[0].id, status: 'resolved' }],
+    summary: 'Reviewed the remaining results in the original snapshot.' })).completed, true)
+  const history = await (await open()).text()
+  assert.match(history, /Finding outcomes/)
+  assert.match(history, /Deferred.*Overlapping structured values/s)
+  const next = await check(await start())
+  assert.deepEqual(next.changes.map(({ record_id, revision }) => [record_id, revision]), [[concurrent.id, concurrent.revision]])
+  assert.ok(next.issues.every((issue) => issue.id !== grouped.exact_duplicate[0].id))
+  assert.equal(next.issues.find((issue) => issue.id === collision.id).status, 'deferred')
+  assert.equal(next.counts.overdue_reviews, 0)
 })

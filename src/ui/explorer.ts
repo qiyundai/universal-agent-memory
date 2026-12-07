@@ -195,6 +195,26 @@ function formTags(fields: URLSearchParams) {
   return fields.get('tags')?.split(',').map((tag) => tag.trim()).filter(Boolean)
 }
 
+function formReview(fields: URLSearchParams) {
+  if (!fields.has('review_on')) return undefined
+  const value = fields.get('structured_value')?.trim()
+  let structured: unknown
+  if (value) {
+    try {
+      structured = JSON.parse(value) as unknown
+    } catch {
+      throw new VaultError('invalid_record_review', 'Enter the structured value as JSON.')
+    }
+  }
+  return {
+    review_on: fields.get('review_on') || undefined,
+    subject_key: fields.get('subject_key') || undefined,
+    structured_value: structured,
+    effective_from: fields.get('effective_from') || undefined,
+    effective_until: fields.get('effective_until') || undefined,
+  }
+}
+
 async function ownerAction(request: Request, owner: OwnerVault, local: boolean) {
   const { vault } = owner
   const fields = new URLSearchParams(await readBody(request, 200_000))
@@ -218,6 +238,7 @@ async function ownerAction(request: Request, owner: OwnerVault, local: boolean) 
       space_id: space, type: fields.get('type'), path: fields.get('path'), title: fields.get('title'),
       markdown: fields.get('markdown') ?? '',
       tags: formTags(fields),
+      review: formReview(fields),
     }))
     return redirect(vaultUrl({ space, record: created.id }))
   }
@@ -291,6 +312,7 @@ async function ownerAction(request: Request, owner: OwnerVault, local: boolean) 
       await vault.update(id, revision, recordPatch.parse({
         path: fields.get('path'), title: fields.get('title'), markdown: fields.get('markdown') ?? '',
         tags: formTags(fields),
+        review: formReview(fields),
       }), true)
       break
     case 'approve':

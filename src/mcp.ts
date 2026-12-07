@@ -131,14 +131,15 @@ export function memoryMcp(vault: Vault) {
 
     server.registerTool('get_checkup', {
       title: 'Read delegated checkup',
-      description: 'Load a review session selected by the owner. Use next_after to page through unreviewed changes.',
+      description: 'Load a review session selected by the owner. Page changes with next_after and findings with next_issue_after.',
       inputSchema: z.object({
         session_id: recordId,
         after: z.int().nonnegative().default(0),
         limit: z.int().min(1).max(20).default(10),
+        issue_after: recordId.optional(),
       }),
       annotations: { readOnlyHint: true },
-    }, async ({ session_id, after, limit }) => runTool(() => checkups.read(session_id, after, limit)))
+    }, async ({ session_id, after, limit, issue_after }) => runTool(() => checkups.read(session_id, after, limit, issue_after)))
 
     server.registerTool('complete_checkup', {
       title: 'Record checkup findings',

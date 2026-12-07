@@ -1,6 +1,7 @@
 import type { z } from 'zod'
 import { VaultError } from './contracts'
-import type { createRecord, recordPatch, sourceReference } from './contracts'
+import type { createRecord, recordPatch, ReviewMetadata, sourceReference } from './contracts'
+import { encodeReviewMetadata, recordRejectedRevision } from './findings'
 import { currentRecordsSql, relatedRecords } from './graph'
 import type { ImportOrigin, ImportPreview, ReviewedImport } from './imports'
 import { linkedPaths } from './markdown'
@@ -34,6 +35,7 @@ type RecordRow = {
   markdown: string
   sources: string
   tags: string
+  review_metadata: string
   revision: number
   created_at: string
   updated_at: string
@@ -106,11 +108,12 @@ export function requireSpace(principal: Principal, spaceId: string, write = fals
 }
 
 function toRecord(row: RecordRow) {
-  const { sources, tags, linked_paths: _linkedPaths, import_fingerprint: _fingerprint, import_origin,
+  const { sources, tags, review_metadata, linked_paths: _linkedPaths, import_fingerprint: _fingerprint, import_origin,
     connected_source_id: _source, connected_note_id: _note, connected_origin, ...rest } = row
   const origin = connected_origin ? publicOrigin(connected_origin) : undefined
   return { ...rest, sources: JSON.parse(sources) as SourceReference[],
     tags: origin?.tags ?? JSON.parse(tags) as string[],
+    ...(review_metadata !== '{}' ? { review: JSON.parse(review_metadata) as ReviewMetadata } : {}),
     ...(origin ? { connected_from: origin } : {}),
     ...(import_origin ? { imported_from: JSON.parse(import_origin) as ImportOrigin } : {}) }
 }
@@ -182,7 +185,7 @@ export class Vault {
     const historical = await this.db.prepare(`
       SELECT r.id, r.space_id, v.path, v.title, v.type, v.status, v.markdown, v.sources,
              v.revision, r.created_at, v.committed_at AS updated_at, v.writer_id, c.label AS writer, r.import_origin,
-             v.connected_origin, v.tags
+             v.connected_origin, v.tags, v.review_metadata
       FROM revisions v
       JOIN records r ON r.id = v.record_id
       JOIN connections c ON c.id = v.writer_id
@@ -195,8 +198,9 @@ export class Vault {
   private insertRecord(input: z.infer<typeof createRecord>, now: string, imported?: ReviewedImport) {
     const statement = this.db.prepare(`
       INSERT INTO records (id, space_id, path, title, type, status, markdown, sources,
-                           revision, created_at, updated_at, writer_id, linked_paths, import_fingerprint, import_origin, tags)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?
+                           revision, created_at, updated_at, writer_id, linked_paths, import_fingerprint, import_origin,
+                           tags, review_metadata)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?
       ${imported ? `WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.space_id = ? AND ${importMatch})` : ''}
       ON CONFLICT DO NOTHING
       RETURNING *
@@ -205,6 +209,7 @@ export class Vault {
       input.type === 'decision' ? 'proposed' : 'active', input.markdown, JSON.stringify(input.sources),
       now, now, this.principal.id, JSON.stringify(linkedPaths(input.markdown, input.path)),
       imported?.fingerprint ?? null, imported ? JSON.stringify({ ...imported.origin, imported_at: now }) : null, JSON.stringify(input.tags),
+      encodeReviewMetadata(input.review),
       ...(imported ? [input.space_id, imported.fingerprint, comparableMarkdown(input.markdown)] : []))
   }
 
@@ -245,7 +250,12 @@ export class Vault {
     requireSpace(this.principal, current.space_id, true)
     if (current.connected_from) throw new VaultError('read_only', 'Edit this note in its connected source.')
     if (patch.path && patch.path !== current.path) requireNativePath(patch.path)
-    if (current.revision !== expectedRevision) throw revisionConflict(current.revision)
+    if (current.revision !== expectedRevision) {
+      if (expectedRevision < current.revision) {
+        await recordRejectedRevision(this.db, current.space_id, id, expectedRevision, this.principal.id)
+      }
+      throw revisionConflict(current.revision)
+    }
     const ownerApproval = ownerEdit && this.principal.role === 'owner' && current.status === 'approved'
     if (current.status !== 'active' && current.status !== 'proposed' && !ownerApproval) {
       throw new VaultError('protected_status', 'Create a proposal for the owner to review.')
@@ -254,19 +264,22 @@ export class Vault {
     const markdown = patch.markdown ?? current.markdown
     const next = await this.db.prepare(`
       UPDATE records
-      SET path = ?, title = ?, markdown = ?, sources = ?, tags = ?, revision = revision + 1,
+      SET path = ?, title = ?, markdown = ?, sources = ?, tags = ?, review_metadata = ?, revision = revision + 1,
           updated_at = ?, writer_id = ?, linked_paths = ?
       WHERE id = ? AND space_id = ? AND revision = ?
         AND NOT EXISTS (SELECT 1 FROM records WHERE space_id = ? AND path = ? AND id <> ?)
       RETURNING *
     `).bind(path, patch.title ?? current.title, markdown,
       JSON.stringify(patch.sources ?? current.sources), JSON.stringify(patch.tags ?? current.tags),
-      new Date().toISOString(), this.principal.id,
+      encodeReviewMetadata(patch.review ?? current.review), new Date().toISOString(), this.principal.id,
       JSON.stringify(linkedPaths(markdown, path)),
       id, current.space_id, expectedRevision, current.space_id, path, id).first<RecordRow>()
     if (!next) {
       const latest = await this.read(id)
-      if (latest.revision !== expectedRevision) throw revisionConflict(latest.revision)
+      if (latest.revision !== expectedRevision) {
+        await recordRejectedRevision(this.db, latest.space_id, id, expectedRevision, this.principal.id)
+        throw revisionConflict(latest.revision)
+      }
       throw new VaultError('path_taken', 'A record already uses this path in the space.')
     }
     return toRecord({ ...next, writer: this.principal.label })

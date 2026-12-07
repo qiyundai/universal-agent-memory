@@ -35,6 +35,7 @@ In Cloudflare Zero Trust, add a self-hosted Access application for the Worker ho
 2. Verify that `/health` returns `{"status":"ok"}`. Confirm that `/mcp` rejects missing and expired keys. Connect a client with the scoped Codex key from `.trial/remote.json`. Verify that `list_spaces` returns only Harbor Sketch, read `state.md`, and write and read back a new fictional decision.
 3. Verify that `/vault/session`, `/trial/checkups`, and `/trial/approvals` are unavailable. Keep the Worker URL, deployed version, test date, and results with the pilot evidence. Keep connection keys in your local credential storage.
 4. In **Memory Checkup**, opt in to a cadence or a change threshold for the fictional project. Cloudflare checks eligible spaces every 15 minutes. Verify that the invitation appears on the files page, persists when you reopen the vault, can be deferred or dismissed, and opens one scoped checkup. [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
+5. In that fictional review, flag an ambiguity, defer one finding, and pause after recording part of the review. Make another edit, then resume the same session. Verify the outcome lists the reviewed revisions, the deferred finding stays open, and the edit made during review appears in the next session.
 
 The [ChatGPT Sites setup and handoff test](feasibility.md#live-test) use this HTTPS endpoint and the separate ChatGPT key.
 

@@ -1,6 +1,7 @@
 import { zipSync, strToU8 } from 'fflate'
 import { affectedRevisionsSql, type AffectedRevision } from './checkups'
 import { VaultError } from './contracts'
+import { encodeReviewMetadata, reviewCounts, type ReviewCounts } from './findings'
 import { newConnectionKey, requireSpace, type ConnectionScope, type Vault } from './vault'
 import { linkedPaths } from './markdown'
 import type { ImportOrigin } from './imports'
@@ -25,8 +26,13 @@ export type TreeFile = Pick<Listing, 'id' | 'path' | 'title' | 'type'> & {
   source_label: string | null
 }
 
-type OwnerEntry = Omit<Listing, 'pending_review'> & { markdown: string; sources: string; tags: string }
+type OwnerEntry = Omit<Listing, 'pending_review'> & { markdown: string; sources: string; tags: string; review_metadata: string }
 type Revision = { revision: number; title: string; status: string; committed_at: string; writer: string }
+
+export type ReviewIssue = {
+  id: string; kind: string; origin: string; reason: string; status: string; expected_revision: number | null
+  affected_revisions: AffectedRevision[]
+}
 
 export type LibraryFilters = { query: string; status: string; tag: string; days: number; pending: boolean }
 
@@ -121,11 +127,12 @@ export class OwnerVault {
     if (record.connected_from) throw new VaultError('read_only', 'Edit this note in its connected source.')
     const result = await this.vault.db.prepare(`
       UPDATE records
-      SET path = ?, title = ?, markdown = ?, sources = ?, tags = ?, status = ?, revision = revision + 1,
+      SET path = ?, title = ?, markdown = ?, sources = ?, tags = ?, review_metadata = ?, status = ?, revision = revision + 1,
           updated_at = ?, writer_id = ?, linked_paths = ?
       WHERE id = ? AND space_id = ? AND revision = ?
         AND NOT EXISTS (SELECT 1 FROM records WHERE space_id = ? AND path = ? AND id <> ?)
-    `).bind(record.path, record.title, record.markdown, JSON.stringify(record.sources), JSON.stringify(record.tags), record.status,
+    `).bind(record.path, record.title, record.markdown, JSON.stringify(record.sources), JSON.stringify(record.tags),
+      encodeReviewMetadata(record.review), record.status,
       new Date().toISOString(), this.vault.principal.id, JSON.stringify(linkedPaths(record.markdown, record.path)),
       record.id, record.space_id, expected, record.space_id, record.path, record.id).run()
     if (!result.meta.changes) throw new VaultError('revision_conflict', 'Reload the file. Its revision or path changed.')
@@ -167,14 +174,16 @@ export class OwnerVault {
   async issues(spaceId: string, recordId?: string) {
     requireSpace(this.vault.principal, spaceId)
     const { results } = await this.vault.db.prepare(`
-      SELECT e.id, e.kind, e.reason, e.status, e.reported_at, ${affectedRevisionsSql} AS affected_revisions
+      SELECT e.id, e.kind, e.origin, e.reason, e.status, e.reported_at, e.expected_revision,
+             ${affectedRevisionsSql} AS affected_revisions
       FROM issues e WHERE space_id = ?1 AND status IN ('open', 'deferred')
         AND (?2 IS NULL OR EXISTS (
           SELECT 1 FROM issue_record_revisions affected WHERE affected.issue_id = e.id AND affected.record_id = ?2
         ))
       ORDER BY reported_at DESC, id LIMIT 50
     `).bind(spaceId, recordId ?? null).all<{
-      id: string; kind: string; reason: string; status: string; reported_at: string; affected_revisions: string
+      id: string; kind: string; origin: string; reason: string; status: string; reported_at: string;
+      expected_revision: number | null; affected_revisions: string
     }>()
     return results.map(({ affected_revisions, ...item }) => ({
       ...item, affected_revisions: JSON.parse(affected_revisions) as AffectedRevision[],
@@ -185,13 +194,17 @@ export class OwnerVault {
     requireSpace(this.vault.principal, spaceId)
     const { db } = this.vault
     const [counts, settings, history, broken, reminder] = await db.batch<Record<string, unknown>>([
-      db.prepare(`
-        SELECT COUNT(*) AS pending FROM changes j LEFT JOIN reviewed_changes r ON r.sequence = j.sequence
-        WHERE j.space_id = ? AND r.sequence IS NULL
-      `).bind(spaceId),
+      reviewCounts(db, spaceId),
       db.prepare('SELECT cadence_days, change_threshold FROM review_preferences WHERE space_id = ?').bind(spaceId),
       db.prepare(`
-        SELECT o.summary, o.completed_at, json_array_length(o.examined_sequences) AS examined
+        SELECT o.summary, o.completed_at, json_array_length(o.examined_sequences) AS examined,
+          (SELECT json_group_array(json_object(
+             'id', e.id, 'kind', e.kind, 'origin', e.origin, 'reason', e.reason,
+             'expected_revision', e.expected_revision, 'status', json_extract(ref.value, '$.status'),
+             'affected_revisions', json(${affectedRevisionsSql})
+           ))
+           FROM json_each(o.issue_outcomes) ref JOIN issues e ON e.id = json_extract(ref.value, '$.issue_id')
+           WHERE e.space_id = c.space_id) AS issue_outcomes
         FROM checkup_outcomes o JOIN checkups c ON c.id = o.checkup_id
         WHERE c.space_id = ? ORDER BY o.completed_at DESC LIMIT 10
       `).bind(spaceId),
@@ -203,11 +216,16 @@ export class OwnerVault {
       `).bind(spaceId),
       visibleReminder(db, spaceId),
     ])
-    const pending = Number(counts?.results[0]?.pending ?? 0)
+    const count = counts?.results[0] as ReviewCounts | undefined
     const preference = settings?.results[0]
     const cadence = Number(preference?.cadence_days ?? 0)
     const threshold = Number(preference?.change_threshold ?? 0)
-    return { cadence, threshold, pending, reminder: reminder?.results[0] as ReviewReminder | undefined, history: history?.results ?? [],
+    return { cadence, threshold, counts: count, reminder: reminder?.results[0] as ReviewReminder | undefined,
+      history: ((history?.results ?? []) as {
+        summary: string; completed_at: string; examined: number; issue_outcomes: string
+      }[]).map(({ issue_outcomes, ...item }) => ({
+        ...item, issues: JSON.parse(issue_outcomes) as ReviewIssue[],
+      })),
       broken: (broken?.results ?? []) as { id: string; title: string; target_path: string }[] }
   }
 
@@ -280,6 +298,7 @@ export class OwnerVault {
     const [records, noteLinks, typed, fields] = await this.vault.db.batch<Record<string, unknown>>([
       this.vault.db.prepare(`
         SELECT r.id, r.space_id, r.path, r.title, r.type, r.status, r.markdown, r.sources, r.revision, ${recordTagsSql} AS tags,
+               r.review_metadata,
                r.created_at, r.updated_at, s.title AS space, c.label AS writer, r.import_origin, r.connected_origin
         FROM records r JOIN spaces s ON s.id = r.space_id JOIN connections c ON c.id = r.writer_id
         WHERE r.space_id IN (SELECT value FROM json_each(?))
@@ -301,10 +320,11 @@ export class OwnerVault {
     const entries: Record<string, Uint8Array> = {}
     const catalog = ((records?.results ?? []) as (OwnerEntry & { space_id: string; space: string;
       import_origin: string | null; connected_origin: string | null })[])
-      .map(({ markdown, sources, tags, import_origin, connected_origin, ...item }) => {
+      .map(({ markdown, sources, tags, review_metadata, import_origin, connected_origin, ...item }) => {
         const filename = `spaces/${item.space_id}/${item.path}`
         entries[filename] = strToU8(markdown)
         return { ...item, filename, sources: JSON.parse(sources) as unknown, tags: JSON.parse(tags) as string[],
+          ...(review_metadata !== '{}' ? { review: JSON.parse(review_metadata) as unknown } : {}),
           ...(connected_origin ? { connected_from: publicOrigin(connected_origin) } : {}),
           ...(import_origin ? { imported_from: JSON.parse(import_origin) as ImportOrigin } : {}) }
       })
