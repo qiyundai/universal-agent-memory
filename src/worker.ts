@@ -5,6 +5,7 @@ import { reviewRelationship } from './graph'
 import { json, readBody, RequestTooLarge } from './http'
 import { memoryMcp } from './mcp'
 import { sourceRequest } from './note-sources'
+import { scheduleCheckupReminders } from './reminders'
 import { explorer } from './ui/explorer'
 import { authenticate, Vault } from './vault'
 
@@ -73,4 +74,7 @@ async function fetch(request: Request, env: Env, ctx: ExecutionContext): Promise
   }
 }
 
-export default { fetch } satisfies ExportedHandler<Env>
+export default {
+  fetch,
+  scheduled: async (controller, env) => scheduleCheckupReminders(env.DB, controller.scheduledTime),
+} satisfies ExportedHandler<Env>

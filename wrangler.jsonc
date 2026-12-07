@@ -7,6 +7,7 @@
   "send_metrics": false,
   "workers_dev": false,
   "preview_urls": false,
+  "triggers": { "crons": ["*/15 * * * *"] },
   "rules": [
     { "type": "Text", "globs": ["**/*.css", "**/*.client.js"], "fallthrough": true },
     { "type": "Data", "globs": ["**/*.woff2"], "fallthrough": true }

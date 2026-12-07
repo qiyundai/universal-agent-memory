@@ -11,6 +11,7 @@ import { createHostedVault, hasOwnerInvite } from '../onboarding'
 import { NoteSources } from '../note-sources'
 import { OwnerVault } from '../owner'
 import { PersonalProfile, profileDraft, profileFieldKey } from '../profile'
+import { configureCheckupReminders, reminderCadences, respondToCheckupReminder, visibleReminder, type ReviewReminder } from '../reminders'
 import { selectedNotionPages, sourceKinds, sourceLabel } from '../source-contracts'
 import { authenticate, authenticateOwner, requireSpace, type ConnectionScope, Vault } from '../vault'
 import { importResult, importReview, importUpload } from './imports'
@@ -103,7 +104,11 @@ async function ownerSetup(request: Request, db: D1Database, email: string) {
 }
 
 async function workspacePage(owner: OwnerVault, space: string, view: VaultPage, local: boolean, status = 200) {
-  return page(shell(owner.vault.principal, space, await owner.fileTree(space), view, local), status)
+  const [files, reminder] = await Promise.all([
+    owner.fileTree(space),
+    view.view === 'files' ? visibleReminder(owner.vault.db, space).first<ReviewReminder>() : null,
+  ])
+  return page(shell(owner.vault.principal, space, files, view, local, reminder?.status === 'due'), status)
 }
 
 async function connectionView(owner: OwnerVault, space: string, scope: ConnectionScope, local: boolean, token?: string) {
@@ -249,12 +254,19 @@ async function ownerAction(request: Request, owner: OwnerVault, local: boolean) 
     return redirect(vaultUrl({ space, view: 'sources' }))
   }
   if (intent === 'start_review') {
-    const checkup = await new Checkups(vault).start(space, recordId.parse(fields.get('delegate')))
+    const reminder = fields.has('reminder') ? revisionNumber.parse(Number(fields.get('reminder'))) : null
+    const checkup = await new Checkups(vault).start(space, recordId.parse(fields.get('delegate')), reminder)
     return redirect(vaultUrl({ space, view: 'review', session: checkup.id }))
   }
   if (intent === 'set_reminders') {
-    await owner.setReviewPreferences(space, fields.get('weekly') === 'yes',
+    await configureCheckupReminders(vault, space,
+      z.literal(reminderCadences).parse(Number(fields.get('cadence') ?? (fields.get('weekly') === 'yes' ? 7 : 0))),
       z.int().min(0).max(10_000).parse(Number(fields.get('threshold'))))
+    return redirect(vaultUrl({ space, view: 'review' }))
+  }
+  if (intent === 'respond_to_reminder') {
+    await respondToCheckupReminder(vault, space, revisionNumber.parse(Number(fields.get('reminder'))),
+      z.enum(['deferred', 'dismissed']).parse(fields.get('response')))
     return redirect(vaultUrl({ space, view: 'review' }))
   }
   if (intent === 'resolve_issue') {

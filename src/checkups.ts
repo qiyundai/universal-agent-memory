@@ -35,24 +35,38 @@ export const affectedRevisionsSql = `(
 export class Checkups {
   constructor(readonly vault: Vault) {}
 
-  async start(spaceId: string, delegateId: string) {
+  async start(spaceId: string, delegateId: string, reminderId: number | null = null) {
     const { principal, db } = this.vault
     requireSpace(principal, spaceId, true)
     if (principal.role !== 'owner') throw new VaultError('owner_required', 'The owner starts a checkup.')
     const id = crypto.randomUUID()
     const now = new Date().toISOString()
     const session = await db.prepare(`
-      INSERT INTO checkups (id, space_id, delegate_id, through_sequence, created_at)
-      SELECT ?, cs.space_id, c.id,
-             COALESCE((SELECT MAX(sequence) FROM changes WHERE space_id = cs.space_id), 0), ?
+      INSERT INTO checkups (id, space_id, delegate_id, through_sequence, created_at, reminder_id)
+      SELECT ?2, cs.space_id, c.id,
+             COALESCE((SELECT MAX(sequence) FROM changes WHERE space_id = cs.space_id), 0), ?3, ?1
       FROM connections c
       JOIN connection_spaces cs ON cs.connection_id = c.id AND cs.vault_id = c.vault_id
-      WHERE c.id = ? AND c.vault_id = ? AND cs.space_id = ?
-        AND c.scope = 'memory' AND c.revoked_at IS NULL AND c.expires_at > ?
+      WHERE c.id = ?4 AND c.vault_id = ?5 AND cs.space_id = ?6
+        AND c.scope = 'memory' AND c.revoked_at IS NULL AND c.expires_at > ?3
+        AND (?1 IS NULL OR EXISTS (
+          SELECT 1 FROM checkup_reminders r WHERE r.id = ?1 AND r.space_id = cs.space_id AND r.status = 'due'
+        ))
       RETURNING *
-    `).bind(id, now, delegateId, principal.vault_id, spaceId, now).first<Checkup>()
-    if (!session) throw new VaultError('not_found', 'The connection is unavailable for this space.')
-    return session
+    `).bind(reminderId, id, now, delegateId, principal.vault_id, spaceId).first<Checkup>()
+    if (session) return session
+    if (reminderId !== null) {
+      const previous = await db.prepare(`
+        SELECT s.* FROM checkups s JOIN connections c ON c.id = s.delegate_id
+        JOIN connection_spaces cs ON cs.connection_id = c.id AND cs.space_id = s.space_id
+        JOIN checkup_reminders r ON r.id = s.reminder_id AND r.space_id = s.space_id AND r.status = 'started'
+        WHERE s.reminder_id = ? AND s.space_id = ? AND s.delegate_id = ? AND cs.vault_id = ?
+          AND c.scope = 'memory' AND c.revoked_at IS NULL AND c.expires_at > ?
+      `).bind(reminderId, spaceId, delegateId, principal.vault_id, now).first<Checkup>()
+      if (previous) return previous
+      throw new VaultError('not_found', 'The reminder or connection is unavailable for this space.')
+    }
+    throw new VaultError('not_found', 'The connection is unavailable for this space.')
   }
 
   private async session(sessionId: string, write = false) {

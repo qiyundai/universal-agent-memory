@@ -247,15 +247,24 @@ test('edits, restores, exports, and deletes the same canonical Markdown', async 
   await expect(page.getByRole('link', { name: 'Browser validation' })).toHaveCount(0)
 })
 
-test('starts an owner-scoped checkup and configures a deterministic reminder', async ({ page }) => {
+test('opens and resumes an invited checkup while keeping manual review available', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
   await ownerLogin(page)
   await openVaultTool(page, 'Memory Checkup')
   await page.getByLabel('Unreviewed changes before a reminder').fill('1')
   await page.getByRole('button', { name: 'Save reminders' }).click()
-  await expect(page.getByText('Checkup due', { exact: true })).toBeVisible()
-  await page.getByLabel('Agent').selectOption({ label: 'Codex (write)' })
-  await page.getByRole('button', { name: 'Start checkup' }).click()
-  await expect(page.getByLabel('Copy into your agent')).toHaveValue(/Session [0-9a-f-]{36}/)
+  await expect(page.getByRole('heading', { name: 'Checkup due' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Start checkup', exact: true })).toBeVisible()
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([])
+  const invite = page.getByRole('form', { name: 'Checkup due' })
+  await invite.getByLabel('Agent').selectOption({ label: 'Codex (write)' })
+  await invite.getByRole('button', { name: 'Start from reminder' }).click()
+  const prompt = page.getByLabel('Copy into your agent')
+  await expect(prompt).toHaveValue(/Session [0-9a-f-]{36}/)
+  const text = await prompt.inputValue()
+  await openVaultTool(page, 'Memory Checkup')
+  await page.getByRole('link', { name: 'Resume checkup' }).click()
+  await expect(prompt).toHaveValue(text)
 })
 
 test('manages a read-only note source on a phone viewport', async ({ page }) => {

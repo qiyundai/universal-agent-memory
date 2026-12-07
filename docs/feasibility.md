@@ -26,4 +26,4 @@ For the form workflow, give Codex read-only access to an owner-approved fictiona
 
 Use OAuth reauthentication in the supported Claude client if the Claude fallback is needed.
 
-Live deployment, phone validation, production Access sign-in, onboarding the first real project, Notion and Obsidian source connections, and a hosted restore drill remain pending. The local explorer supports manual checkups and opt-in weekly or change-count reminders when you visit the review page.
+Live deployment, phone validation, production Access sign-in, onboarding the first real project, live Notion and Obsidian source connections, and a hosted restore drill remain pending. The explorer supports manual checkups and durable opt-in reminders by cadence or change count. The scheduled Worker evaluates reminders, and the owner chooses when to start an agent review.

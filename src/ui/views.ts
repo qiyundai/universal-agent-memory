@@ -5,6 +5,7 @@ import type { PersonalProfile, profileDraft } from '../profile'
 import type { z } from 'zod'
 import type { recordRelationships } from '../graph'
 import type { ListedSource } from '../note-sources'
+import { reminderCadences } from '../reminders'
 
 const statuses = {
   active: 'Active', proposed: 'Proposed', approved: 'Approved',
@@ -180,7 +181,7 @@ export type VaultPage = {
   record?: string
 }
 
-export function shell(principal: Principal, spaceId: string, files: TreeFile[], current: VaultPage, local: boolean) {
+export function shell(principal: Principal, spaceId: string, files: TreeFile[], current: VaultPage, local: boolean, checkupDue = false) {
   const { view, title, content, folder, record } = current
   const spaceName = principal.spaces.find((space) => space.id === spaceId)?.title ?? 'Space'
   const spaces = principal.spaces.map((space) => `<li><a class="nav-link" href="${html(vaultUrl({ space: space.id }))}"${space.id === spaceId ? ' aria-current="page"' : ''}>${html(space.title)}</a></li>`).join('')
@@ -205,7 +206,9 @@ export function shell(principal: Principal, spaceId: string, files: TreeFile[], 
       ${fileMenu(spaceId, files, folder, record)}
       ${files.length === 500 ? link('Browse all files', vaultUrl({ space: spaceId }), 'nav-link') : ''}
     </nav>
-    <main id="main" class="workspace stack" tabindex="-1">${content}</main>
+    <main id="main" class="workspace stack" tabindex="-1">
+      ${checkupDue ? `<div class="row">${link('Memory Checkup is due', vaultUrl({ space: spaceId, view: 'review' }), 'button')}</div>` : ''}
+      ${content}</main>
   </div>
   <dialog id="file-search" class="search-dialog" aria-labelledby="file-search-title" closedby="any">
     <div class="row row-spread"><h2 id="file-search-title">Find a file</h2><form method="dialog">
@@ -454,25 +457,53 @@ export function reviewPage(space: string, issues: ReviewIssues,
   connections: Awaited<ReturnType<OwnerVault['connections']>>,
   overview: Awaited<ReturnType<OwnerVault['reviewOverview']>>, prompt?: string) {
   const choices = connections.filter((connection) => !connection.revoked_at && connection.expires_at > new Date().toISOString())
+  const reminder = overview.reminder
+  const startForm = (heading: string, label: string, reminderId?: number) => {
+    const selectId = heading + '-delegate'
+    return choices.length ? `<form class="row" method="post" action="/vault/action" aria-labelledby="${heading}">
+      ${input('intent', 'start_review')}${input('space', space)}${reminderId ? input('reminder', reminderId) : ''}
+      <div class="field"><label for="${selectId}">Agent</label>
+        <select id="${selectId}" class="input" name="delegate">${choices.map((choice) =>
+          `<option value="${html(choice.id)}">${html(choice.label)} (${choice.access})</option>`).join('')}</select></div>
+      <button class="button button-primary" type="submit">${label}</button></form>` : '<p>Add an active agent in Connections.</p>'
+  }
+  const cadenceLabels = { 0: 'Off', 1: 'Daily', 7: 'Weekly', 30: 'Every 30 days' }
   return `<h1 class="view-title">Memory Checkup</h1>
-    <section class="panel panel-body stack"><h2>Start a checkup</h2>
-      <p class="row">${overview.due ? '<span class="tag tag-proposed">Checkup due</span>' : ''}<span>${overview.pending} unreviewed changes</span></p>
-      ${choices.length ? `<form class="row" method="post" action="/vault/action">
-        ${input('intent', 'start_review')}${input('space', space)}
-        <label class="field" for="delegate">Agent<select id="delegate" class="input" name="delegate">${choices.map((choice) =>
-          `<option value="${html(choice.id)}">${html(choice.label)} (${choice.access})</option>`).join('')}</select></label>
-        <button class="button button-primary" type="submit">Start checkup</button></form>` : '<p>Add an active agent in Connections.</p>'}
+    ${reminder?.status === 'due' ? `<section class="panel panel-body stack" aria-labelledby="checkup-reminder">
+      <h2 id="checkup-reminder">Checkup due</h2>
+      <p>${reminder.reason === 'cadence' ? 'Your scheduled review is ready.' : 'This space reached its change threshold.'}</p>
+      ${startForm('checkup-reminder', 'Start from reminder', reminder.id)}
+      <div class="row">
+        ${action('Defer for a day', 'respond_to_reminder', { space, reminder: reminder.id, response: 'deferred' })}
+        ${action('Dismiss reminder', 'respond_to_reminder', { space, reminder: reminder.id, response: 'dismissed' })}
+      </div>
+    </section>` : reminder?.status === 'deferred' && reminder.deferred_until ? `<section class="panel panel-body stack">
+      <h2>Reminder deferred</h2>
+      <p>Next reminder ${when(reminder.deferred_until)}</p>
+      <div>${action('Dismiss reminder', 'respond_to_reminder', { space, reminder: reminder.id, response: 'dismissed' })}</div>
+    </section>` : reminder?.session_id && !prompt ? `<section class="panel panel-body stack"><h2>Checkup in progress</h2>
+      <div>${link('Resume checkup', vaultUrl({ space, view: 'review', session: reminder.session_id }), 'button')}</div>
+    </section>` : ''}
+    <section class="panel panel-body stack"><h2 id="start-checkup">Start a checkup</h2>
+      <p>${overview.pending} unreviewed changes</p>
+      ${startForm('start-checkup', 'Start checkup')}
       ${prompt ? `<div class="field"><label for="review-prompt">Copy into your agent</label>
         <textarea class="input editor" id="review-prompt" rows="4" readonly>${html(prompt)}</textarea></div>` : ''}
     </section>
-    <section class="panel panel-body stack"><h2>Reminders</h2>
-      <form class="stack-tight" method="post" action="/vault/action">
+    <section class="panel panel-body stack"><h2 id="checkup-settings">Reminders</h2>
+      <form class="stack-tight" method="post" action="/vault/action" aria-labelledby="checkup-settings">
         ${input('intent', 'set_reminders')}${input('space', space)}
-        <label><input type="checkbox" name="weekly" value="yes"${overview.weekly ? ' checked' : ''}> Show a weekly reminder</label>
-        <label class="field" for="threshold">Unreviewed changes before a reminder
-          <input class="input" type="number" id="threshold" name="threshold" min="0" max="10000" value="${overview.threshold}">
-        </label>
-        <p class="quiet">Use 0 to turn off change-count reminders.</p>
+        <fieldset class="form-options stack-tight">
+          <legend>Reminder cadence</legend>
+          <div class="row">${reminderCadences.map((cadence) =>
+            `<label class="row form-option"><input type="radio" name="cadence" value="${cadence}"${cadence === overview.cadence ? ' checked' : ''}>
+              ${cadenceLabels[cadence]}</label>`).join('')}</div>
+        </fieldset>
+        <div class="field"><label for="threshold">Unreviewed changes before a reminder</label>
+          <input class="input" type="number" id="threshold" name="threshold" min="0" max="10000"
+            value="${overview.threshold}" aria-describedby="threshold-help">
+          <p class="quiet" id="threshold-help">Use 0 to turn off change-count reminders.</p>
+        </div>
         <div><button class="button" type="submit">Save reminders</button></div>
       </form>
     </section>

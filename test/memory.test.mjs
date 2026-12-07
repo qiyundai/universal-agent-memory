@@ -142,6 +142,7 @@ test('requires a dedicated D1 target and disables preview URLs and trial routes 
   const target = trialTarget(pilotConfig)
   assert.deepEqual(target, { accountId: pilotAccountId, databaseId: pilotDatabaseId })
   assert.equal(pilotConfig.name, trialName)
+  assert.deepEqual(pilotConfig.triggers.crons, baseConfig.triggers.crons)
   assert.equal(pilotConfig.preview_urls, false)
   assert.equal(pilotConfig.vars.TRIAL_MODE, 'disabled')
   assert.throws(() => trialTarget(baseConfig), /dedicated hosted pilot config/)
@@ -886,4 +887,97 @@ test('prefers reviewed replacements in search and graph traversal and keeps the 
     { Cookie: 'uam_trial=' + fixture.clients.owner.token })
   assert.equal((await post('archive', { record: newest.id, revision: newest.revision })).status, 303)
   assert.equal((await search()).records[0].id, second.id)
+})
+
+test('schedules, defers, dismisses, and resumes a scoped invitation in the hosted Worker', async () => {
+  const domain = 'https://hosted-owner.example.invalid'
+  const worker = await emulator.getWorker('hosted-owner')
+  const db = await emulator.getD1Database('DB', 'hosted-owner')
+  const space = crypto.randomUUID()
+  await db.batch([
+    db.prepare('INSERT INTO spaces (id, vault_id, title) VALUES (?, ?, ?)').bind(space, hostedFixture.vault, 'Rookery log'),
+    db.prepare('INSERT INTO connection_spaces (vault_id, connection_id, space_id, access) VALUES (?, ?, ?, ?)').bind(
+      hostedFixture.vault, hostedFixture.clients.owner.id, space, 'write',
+    ),
+  ])
+  const post = sourceOwner(domain, space, (url, init) => emulator.dispatchFetch(url, init), { 'CF-Connecting-IP': '192.0.2.60' })
+  const open = (params = '') => emulator.dispatchFetch(domain + '/vault?space=' + space + '&view=review' + params)
+  const reminder = () => db.prepare('SELECT * FROM checkup_reminders WHERE space_id = ?').bind(space).first()
+  const tick = async (time = Date.now() + 1000) => {
+    const result = await worker.scheduled({ cron: pilotConfig.triggers.crons[0], scheduledTime: new Date(time) })
+    assert.equal(result.outcome, 'ok')
+  }
+  assert.equal((await post('set_reminders', { cadence: '1', threshold: '0' })).status, 303)
+  assert.equal(await reminder(), null)
+  const cadenceDue = Date.now() - 3_600_000
+  await db.prepare('UPDATE review_preferences SET configured_at = ? WHERE space_id = ?')
+    .bind(new Date(cadenceDue - 86_400_000).toISOString(), space).run()
+  await tick(cadenceDue - 1000)
+  assert.equal(await reminder(), null)
+  await Promise.all([tick(cadenceDue), tick(cadenceDue + 1000)])
+  const daily = await reminder()
+  assert.equal(daily.reason, 'cadence')
+  assert.equal(daily.status, 'due')
+  assert.match(await (await emulator.dispatchFetch(domain + '/vault?space=' + space)).text(), /Memory Checkup is due/)
+  assert.equal((await post('respond_to_reminder', { space: hostedFixture.space, reminder: daily.id, response: 'dismissed' })).status, 404)
+  assert.equal((await post('respond_to_reminder', { reminder: daily.id, response: 'deferred' })).status, 303)
+  const snoozed = await reminder()
+  assert.equal(snoozed.status, 'deferred')
+  await tick(Date.parse(snoozed.deferred_until) - 1000)
+  assert.equal((await reminder()).status, 'deferred')
+  await tick(Date.parse(snoozed.deferred_until))
+  assert.equal((await reminder()).id, daily.id)
+  assert.equal((await reminder()).status, 'due')
+  assert.equal((await post('respond_to_reminder', { reminder: daily.id, response: 'dismissed' })).status, 303)
+  await tick()
+  assert.equal((await reminder()).status, 'dismissed')
+  assert.doesNotMatch(await (await open()).text(), /Checkup due/)
+
+  assert.equal((await post('set_reminders', { cadence: '0', threshold: '2' })).status, 303)
+  const agentForm = await post('create_connection', { label: 'Rookery reviewer', access: 'write' })
+  assert.equal(agentForm.status, 200)
+  const token = (await agentForm.text()).match(/value="(uam_[a-zA-Z0-9_-]{43})"/)?.[1]
+  assert.ok(token)
+  const delegate = await db.prepare('SELECT id FROM connections WHERE label = ? AND vault_id = ?')
+    .bind('Rookery reviewer', hostedFixture.vault).first('id')
+  const agent = async (name, args) => {
+    const reply = await worker.fetch(domain + '/mcp', {
+      method: 'POST', headers: { ...jsonHeaders, Authorization: 'Bearer ' + token, 'CF-Connecting-IP': '192.0.2.61' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })
+    assert.equal(reply.status, 200)
+    return (await wire(reply, 1)).result.structuredContent
+  }
+  const write = (name) => agent('create_memory', { space_id: space, path: name + '.md',
+    title: name, markdown: 'Fictional detail for ' + name, type: 'note' })
+  const first = await write('First observation')
+  await tick()
+  assert.equal((await reminder()).id, daily.id)
+  const second = await write('Second observation')
+  await tick()
+  const threshold = await reminder()
+  assert.equal(threshold.reason, 'changes')
+  assert.notEqual(threshold.id, daily.id)
+  assert.equal((await post('start_review', { delegate: hostedFixture.clients.outsider.id, reminder: threshold.id })).status, 404)
+  const starts = await Promise.all([0, 1].map(() => post('start_review', { delegate, reminder: threshold.id })))
+  assert.deepEqual(starts.map((reply) => reply.status), [303, 303])
+  assert.equal(starts[0].headers.get('Location'), starts[1].headers.get('Location'))
+  const session = new URL(starts[0].headers.get('Location'), domain).searchParams.get('session')
+  const later = await write('Arrived during review')
+  await tick()
+  assert.equal((await reminder()).status, 'started')
+  const active = await agent('get_checkup', { session_id: session })
+  assert.deepEqual(active.changes.map((entry) => entry.record_id), [first.id, second.id])
+  assert.ok(active.changes.every((entry) => entry.record_id !== later.id))
+  const page = await (await open('&session=' + session)).text()
+  assert.ok(page.includes('Session ' + session))
+  assert.ok(!page.includes(token))
+  assert.doesNotMatch(page, /Fictional detail for/)
+  assert.equal((await post('set_reminders', { cadence: '0', threshold: '0' })).status, 303)
+  assert.equal((await reminder()).status, 'started')
+  assert.equal((await agent('complete_checkup', { session_id: session,
+    examined: active.changes.map(changeEntry), summary: 'Reviewed both fictional observations.' })).completed, true)
+  await tick()
+  assert.equal(await reminder(), null)
+  assert.equal((await post('start_review', { delegate })).status, 303)
 })

@@ -6,6 +6,7 @@ import { linkedPaths } from './markdown'
 import type { ImportOrigin } from './imports'
 import { PersonalProfile, profileField, type ProfileFieldRow } from './profile'
 import { publicOrigin } from './source-contracts'
+import { visibleReminder, type ReviewReminder } from './reminders'
 
 export type Listing = {
   id: string
@@ -183,14 +184,12 @@ export class OwnerVault {
   async reviewOverview(spaceId: string) {
     requireSpace(this.vault.principal, spaceId)
     const { db } = this.vault
-    const [counts, settings, history, broken] = await db.batch<Record<string, unknown>>([
+    const [counts, settings, history, broken, reminder] = await db.batch<Record<string, unknown>>([
       db.prepare(`
-        SELECT
-          (SELECT COUNT(*) FROM changes j LEFT JOIN reviewed_changes r ON r.sequence = j.sequence
-           WHERE j.space_id = ?1 AND r.sequence IS NULL) AS pending,
-          (SELECT MAX(completed_at) FROM checkups WHERE space_id = ?1) AS last_review
+        SELECT COUNT(*) AS pending FROM changes j LEFT JOIN reviewed_changes r ON r.sequence = j.sequence
+        WHERE j.space_id = ? AND r.sequence IS NULL
       `).bind(spaceId),
-      db.prepare('SELECT weekly, change_threshold, configured_at FROM review_preferences WHERE space_id = ?').bind(spaceId),
+      db.prepare('SELECT cadence_days, change_threshold FROM review_preferences WHERE space_id = ?').bind(spaceId),
       db.prepare(`
         SELECT o.summary, o.completed_at, json_array_length(o.examined_sequences) AS examined
         FROM checkup_outcomes o JOIN checkups c ON c.id = o.checkup_id
@@ -202,27 +201,14 @@ export class OwnerVault {
         WHERE l.space_id = ? AND l.target_id IS NULL AND r.status NOT IN ('archived', 'superseded')
         ORDER BY r.updated_at DESC, r.id, l.target_path LIMIT 20
       `).bind(spaceId),
+      visibleReminder(db, spaceId),
     ])
     const pending = Number(counts?.results[0]?.pending ?? 0)
-    const lastReview = counts?.results[0]?.last_review
     const preference = settings?.results[0]
-    const weekly = preference?.weekly === 1
+    const cadence = Number(preference?.cadence_days ?? 0)
     const threshold = Number(preference?.change_threshold ?? 0)
-    const since = String(lastReview ?? preference?.configured_at ?? '')
-    const due = (weekly && Date.now() - Date.parse(since) >= 7 * 86_400_000) ||
-      (threshold > 0 && pending >= threshold)
-    return { weekly, threshold, pending, due, history: history?.results ?? [],
+    return { cadence, threshold, pending, reminder: reminder?.results[0] as ReviewReminder | undefined, history: history?.results ?? [],
       broken: (broken?.results ?? []) as { id: string; title: string; target_path: string }[] }
-  }
-
-  async setReviewPreferences(spaceId: string, weekly: boolean, threshold: number) {
-    requireSpace(this.vault.principal, spaceId, true)
-    await this.vault.db.prepare(`
-      INSERT INTO review_preferences (space_id, weekly, change_threshold, configured_at)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT (space_id) DO UPDATE SET weekly = excluded.weekly, change_threshold = excluded.change_threshold,
-        configured_at = CASE WHEN weekly <> excluded.weekly THEN excluded.configured_at ELSE configured_at END
-    `).bind(spaceId, weekly ? 1 : 0, threshold, new Date().toISOString()).run()
   }
 
   async resolveIssue(spaceId: string, id: string, status: 'resolved' | 'dismissed' | 'deferred') {
