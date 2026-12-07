@@ -8,7 +8,8 @@
   "workers_dev": false,
   "preview_urls": false,
   "rules": [
-    { "type": "Text", "globs": ["**/*.css"], "fallthrough": true }
+    { "type": "Text", "globs": ["**/*.css", "**/*.client.js"], "fallthrough": true },
+    { "type": "Data", "globs": ["**/*.woff2"], "fallthrough": true }
   ],
   "observability": {
     "enabled": false

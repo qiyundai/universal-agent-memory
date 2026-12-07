@@ -14,6 +14,8 @@ export type Listing = {
   writer: string
 }
 
+export type TreeFile = Pick<Listing, 'id' | 'path' | 'title' | 'type'>
+
 type OwnerEntry = Listing & { markdown: string; sources: string }
 type Revision = { revision: number; title: string; status: string; committed_at: string; writer: string }
 
@@ -28,6 +30,15 @@ async function newConnectionKey() {
 export class OwnerVault {
   constructor(readonly vault: Vault) {
     if (vault.principal.role !== 'owner') throw new VaultError('owner_required', 'The vault owner must sign in.')
+  }
+
+  async fileTree(spaceId: string) {
+    requireSpace(this.vault.principal, spaceId)
+    const { results } = await this.vault.db.prepare(`
+      SELECT id, path, title, type FROM records WHERE space_id = ?
+      ORDER BY path COLLATE NOCASE, id LIMIT 500
+    `).bind(spaceId).all<TreeFile>()
+    return results
   }
 
   async listing(spaceId: string, folder: string, query: string, status: string, page: number) {

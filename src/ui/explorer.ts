@@ -11,12 +11,15 @@ import { OwnerVault } from '../owner'
 import { authenticate, authenticateOwner, requireSpace, Vault } from '../vault'
 import {
   connectionsPage, detail, document, editor, html, loginPage, ownerSetupPage, recordList, reviewPage, shell, vaultUrl,
+  type VaultPage,
 } from './views'
 import tokensCss from './tokens.css'
 import explorerCss from './explorer.css'
+import explorerScript from './explorer.client.js'
+import dmSans from './fonts/dm-sans.woff2'
 
 const sessionCookie = 'uam_trial'
-const csp = "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+const csp = "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 const allowedStatus = z.enum(['all', 'active', 'proposed', 'approved', 'superseded', 'archived'])
 const projectName = z.string().trim().min(1, 'Enter a project name.').max(80, 'Use 80 characters or fewer.')
 
@@ -37,9 +40,9 @@ function redirect(location: string, cookie?: string) {
   return new Response(null, { status: 303, headers })
 }
 
-function style(content: string) {
+function asset(content: string | ArrayBuffer, type: string) {
   return new Response(content, {
-    headers: { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'max-age=300', 'X-Content-Type-Options': 'nosniff' },
+    headers: { 'Content-Type': type, 'Cache-Control': 'max-age=300', 'X-Content-Type-Options': 'nosniff' },
   })
 }
 
@@ -91,6 +94,10 @@ async function ownerSetup(request: Request, db: D1Database, email: string) {
   return page(loginPage(false), 401)
 }
 
+async function workspacePage(owner: OwnerVault, space: string, view: VaultPage, local: boolean) {
+  return page(shell(owner.vault.principal, space, await owner.fileTree(space), view, local))
+}
+
 async function ownerAction(request: Request, owner: OwnerVault, local: boolean) {
   const { vault } = owner
   const fields = new URLSearchParams(await readBody(request, 200_000))
@@ -109,13 +116,13 @@ async function ownerAction(request: Request, owner: OwnerVault, local: boolean) 
     const label = z.string().trim().min(1).max(80).parse(fields.get('label'))
     const access = z.enum(['read', 'write']).parse(fields.get('access'))
     const token = await owner.createConnection(space, label, access)
-    return page(shell(vault.principal, space, 'connections', 'Connections',
-      connectionsPage(space, spaceName, await owner.connections(space), token), local))
+    return workspacePage(owner, space, { view: 'connections', title: 'Connections',
+      content: connectionsPage(space, spaceName, await owner.connections(space), token) }, local)
   }
   if (intent === 'replace_connection') {
     const token = await owner.replaceConnection(space, recordId.parse(fields.get('connection')))
-    return page(shell(vault.principal, space, 'connections', 'Connections',
-      connectionsPage(space, spaceName, await owner.connections(space), token), local))
+    return workspacePage(owner, space, { view: 'connections', title: 'Connections',
+      content: connectionsPage(space, spaceName, await owner.connections(space), token) }, local)
   }
   if (intent === 'revoke_connection') {
     await owner.revokeConnection(space, recordId.parse(fields.get('connection')))
@@ -188,44 +195,51 @@ async function ownerView(url: URL, owner: OwnerVault, local: boolean) {
     const prompt = session
       ? `Run a Universal Agent Memory checkup for ${space.title}. Session ${session.id}. Read each exact revision you examine, check related evidence, and acknowledge only the changes you actually reviewed.`
       : undefined
-    return page(shell(vault.principal, space.id, 'review', 'Memory Checkup',
-      reviewPage(space.id, issues, connections, overview, prompt), local))
+    return workspacePage(owner, space.id, { view: 'review', title: 'Memory Checkup',
+      content: reviewPage(space.id, issues, connections, overview, prompt) }, local)
   }
   if (view === 'connections') {
-    return page(shell(vault.principal, space.id, 'connections', 'Connections',
-      connectionsPage(space.id, space.title, await owner.connections(space.id)), local))
+    return workspacePage(owner, space.id, { view: 'connections', title: 'Connections',
+      content: connectionsPage(space.id, space.title, await owner.connections(space.id)) }, local)
   }
   const folder = (params.get('folder') ?? '').slice(0, 240)
-  if (view === 'new') return page(shell(vault.principal, space.id, 'files', 'New note', editor(space.id, space.title, folder), local))
+  if (view === 'new') return workspacePage(owner, space.id, { view: 'files', title: 'New note', folder,
+    content: editor(space.id, space.title, folder) }, local)
   const recordIdParam = params.get('record')
   if (recordIdParam) {
     const record = await vault.read(recordId.parse(recordIdParam))
     if (record.space_id !== space.id) return notice('This file is unavailable in the space.', 404)
+    const recordFolder = record.path.split('/').slice(0, -1).join('/')
     if (view === 'edit') {
-      return page(shell(vault.principal, space.id, 'files', record.title,
-        editor(space.id, space.title, record.path.split('/').slice(0, -1).join('/'), record), local))
+      return workspacePage(owner, space.id, { view: 'files', title: record.title, folder: recordFolder, record: record.id,
+        content: editor(space.id, space.title, recordFolder, record) }, local)
     }
     const previous = params.get('previous')
     const [graph, history, old] = await Promise.all([
       recordRelationships(vault, record.id),
-      view === 'history' ? owner.history(record.id) : undefined,
+      owner.history(record.id),
       previous && view === 'history' ? vault.read(record.id, revisionNumber.parse(Number(previous))) : undefined,
     ])
-    return page(shell(vault.principal, space.id, 'files', record.title, detail(space.title, record, graph, history, old), local))
+    return workspacePage(owner, space.id, { view: 'files', title: record.title, folder: recordFolder, record: record.id,
+      content: detail(space.title, record, graph, history, view === 'history' && !previous, old) }, local)
   }
   const query = (params.get('q') ?? '').trim().slice(0, 200)
   const status = allowedStatus.catch('all').parse(params.get('status'))
   const pageNumber = z.int().min(0).max(10_000).catch(0).parse(Number(params.get('page')))
   const listing = await owner.listing(space.id, folder, query, status, pageNumber)
-  return page(shell(vault.principal, space.id, 'files', space.title, recordList({
+  return workspacePage(owner, space.id, { view: 'files', title: space.title, folder, content: recordList({
     ...listing, space: space.id, name: space.title, folder, query, status, page: pageNumber,
-  }), local))
+  }) }, local)
 }
 
 export async function explorer(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url)
-  if (request.method === 'GET' && url.pathname === '/vault/tokens.css') return style(tokensCss)
-  if (request.method === 'GET' && url.pathname === '/vault/explorer.css') return style(explorerCss)
+  if (request.method === 'GET') {
+    if (url.pathname === '/vault/tokens.css') return asset(tokensCss, 'text/css; charset=utf-8')
+    if (url.pathname === '/vault/explorer.css') return asset(explorerCss, 'text/css; charset=utf-8')
+    if (url.pathname === '/vault/explorer.js') return asset(explorerScript, 'text/javascript; charset=utf-8')
+    if (url.pathname === '/vault/fonts/dm-sans.woff2') return asset(dmSans, 'font/woff2')
+  }
   const local = localTrial(url, env)
   try {
     if (!(await env.REQUEST_LIMIT.limit({ key: `vault:${request.headers.get('CF-Connecting-IP') ?? 'local'}` })).success) {
