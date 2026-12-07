@@ -16,7 +16,15 @@ The local Worker and the adapter call zero hosted models or embedding APIs. Code
 
 ## Live test
 
-The next acceptance gate is a hosted trial with fictional data. Follow the [hosted pilot runbook](hosted-pilot.md) for the Worker and D1 database. Build the Sites adapter with `npm run build:site` and configure an owner-private Site for MCP. The adapter reads `VAULT_MCP_URL`, `VAULT_TOKEN`, and `OWNER_EMAIL` from Site runtime settings. Use the trial ChatGPT connection key as the token.
+The next acceptance gate is a hosted trial with fictional data. Follow the [hosted pilot runbook](hosted-pilot.md) for the Worker and D1 database.
+
+### Prepare the owner-private Site
+
+Run `npm run stage:site` to build the adapter and create a standalone checkout under `.generated`. The command prints the checkout path. The checkout contains the MCP capability in `.openai/hosting.json` and the deployable Worker in `dist/server/index.js`.
+
+After the owner authorizes publication, register the private Site and use the Sites helper to save the returned project ID in that checkout. Configure `VAULT_MCP_URL` (the hosted HTTPS URL ending in `/mcp`), `VAULT_TOKEN` (the scoped ChatGPT trial key), and `OWNER_EMAIL` (the owner's ChatGPT sign-in email) in the Site's runtime environment. Mark the key and email as secrets. Use the Sites source and packaging workflow from the staged checkout and select owner-private publication.
+
+Verify that the publication includes MCP, then check whether the Site-created plugin is connected. If it needs installation, use the connection information from the published Site. Make a read-only vault call before trying the full phone workflow.
 
 ### Automatic handoff
 

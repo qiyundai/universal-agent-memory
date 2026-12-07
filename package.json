@@ -19,6 +19,7 @@
     "lint:css": "stylelint src/ui/*.css",
     "build": "wrangler deploy --dry-run --outdir .generated/build",
     "build:site": "wrangler deploy --dry-run --config integrations/chatgpt-sites/wrangler.jsonc --outdir dist/server",
+    "stage:site": "node scripts/stage-site.mjs",
     "test": "npm run build && npm run build:site && node --test test/*.test.mjs",
     "test:ui": "playwright test",
     "check": "npm run typecheck && npm run lint:css && npm test && npm run test:ui"
