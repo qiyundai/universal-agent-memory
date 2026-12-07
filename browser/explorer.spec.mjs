@@ -9,6 +9,7 @@ import { fixtureSql, makeFixture } from '../scripts/fixture.mjs'
 const fixture = makeFixture()
 let emulator
 let base
+let database
 
 test.beforeAll(async () => {
   emulator = new Miniflare(convertV4MiniflareOptions({
@@ -27,7 +28,7 @@ test.beforeAll(async () => {
     }],
   }))
   base = new URL(await emulator.ready)
-  const database = await emulator.getD1Database('DB')
+  database = await emulator.getD1Database('DB')
   const migrations = new URL('../migrations/', import.meta.url)
   for (const entry of (await readdir(migrations)).sort()) {
     const migration = await readFile(new URL(entry, migrations), 'utf8')
@@ -41,6 +42,10 @@ test.beforeAll(async () => {
   `).bind(crypto.randomUUID(), fixture.space, 'Check the [project state](../state.md) before running the test.',
     JSON.stringify([{ label: 'Fictional timing log', url: 'https://example.invalid/glow-test' }]),
     fixture.now, fixture.now, fixture.clients.codex.id).run()
+})
+
+test.beforeEach(async () => {
+  await database.prepare('UPDATE vault_usage SET window_start = 0, window_requests = 0').run()
 })
 
 test.afterAll(async () => {
@@ -64,6 +69,8 @@ test('exports the selected scope from Vault data and requires deletion confirmat
   await ownerLogin(page)
   await openVaultTool(page, 'Vault data')
   await expect(page.getByRole('heading', { name: 'Vault data' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Usage' })).toBeVisible()
+  await expect(page.getByText('Requests this minute')).toBeVisible()
   await expect(page.getByRole('radio', { name: 'Entire vault' })).toBeChecked()
   await page.getByRole('radio', { name: 'Only Harbor Sketch' }).check()
   await page.getByLabel('Include revision history').check()

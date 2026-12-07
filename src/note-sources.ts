@@ -5,6 +5,7 @@ import {
   maxSourceNotes, maxSourceUpload, notionPageId, sourceRefresh,
   type SourceKind, type SourceRefresh, type StoredOrigin,
 } from './source-contracts'
+import { admitVaultRequest } from './usage'
 import { hashToken, newConnectionKey, requireSpace, type Vault } from './vault'
 
 type SourceRow = {
@@ -279,9 +280,13 @@ export async function sourceRequest(request: Request, db: D1Database, path: stri
   }
   const token = request.headers.get('Authorization')?.match(/^Bearer (uas_[A-Za-z0-9_-]{43})$/i)?.[1]
   const source = token && await db.prepare(`
-    SELECT * FROM note_sources WHERE id = ? AND token_hash = ? AND expires_at > ? AND status <> 'disconnected'
-  `).bind(result.data, await hashToken(token), new Date().toISOString()).first<SourceRow>()
+    SELECT n.*, s.vault_id FROM note_sources n JOIN spaces s ON s.id = n.space_id
+    WHERE n.id = ? AND n.token_hash = ? AND n.expires_at > ? AND n.status <> 'disconnected'
+  `).bind(result.data, await hashToken(token), new Date().toISOString()).first<SourceRow & { vault_id: string }>()
   if (!source) return json({ code: 'unauthenticated' }, 401, new Headers({ 'WWW-Authenticate': 'Bearer' }))
+  if (!(await admitVaultRequest(db, source.vault_id, request.method === 'POST' ? 'sync' : 'general'))) {
+    return json({ code: 'request_limit' }, 429, new Headers({ 'Retry-After': '60' }))
+  }
   if (request.method === 'GET') {
     const current = source.kind === 'obsidian' ? await mirrors(db, source) : []
     return json({

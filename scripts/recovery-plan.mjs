@@ -3,6 +3,7 @@ import { identifier, openRecoveryDump, recoveryImportStatements } from './recove
 
 const controlQueries = {
   vaults: 'SELECT id, owner_email FROM vaults',
+  vault_usage: 'SELECT vault_id, content_limit_bytes, request_limit, window_start, window_requests FROM vault_usage',
   spaces: 'SELECT id, vault_id FROM spaces',
   connections: 'SELECT id, vault_id, role, scope, revoked_at FROM connections',
   connection_spaces: 'SELECT vault_id, connection_id, space_id, access FROM connection_spaces',
@@ -23,6 +24,7 @@ function copyControls(target, current) {
   }
   target.exec(`
     CREATE UNIQUE INDEX current_vault_id ON current_vaults(id);
+    CREATE UNIQUE INDEX current_usage_vault ON current_vault_usage(vault_id);
     CREATE UNIQUE INDEX current_space_id ON current_spaces(id);
     CREATE UNIQUE INDEX current_connection_id ON current_connections(id);
     CREATE UNIQUE INDEX current_grant_id ON current_connection_spaces(connection_id, space_id);
@@ -103,6 +105,12 @@ function applyPermissions(db, restoredAt) {
     DELETE FROM owner_invites;
     UPDATE vaults SET owner_email = NULL;
     UPDATE vaults AS v SET owner_email = (SELECT c.owner_email FROM current_vaults c WHERE c.id = v.id);
+    UPDATE vault_usage AS u
+      SET content_limit_bytes = c.content_limit_bytes, request_limit = c.request_limit,
+          window_start = c.window_start, window_requests = c.window_requests
+      FROM current_vault_usage c WHERE c.vault_id = u.vault_id;
+    UPDATE vault_usage AS u
+      SET content_bytes = coalesce((SELECT bytes FROM vault_revision_storage s WHERE s.vault_id = u.vault_id), 0);
     DELETE FROM connection_spaces AS g WHERE NOT EXISTS (
       SELECT 1 FROM current_connection_spaces c WHERE c.vault_id = g.vault_id
         AND c.connection_id = g.connection_id AND c.space_id = g.space_id

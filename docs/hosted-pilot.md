@@ -39,6 +39,8 @@ In Cloudflare Zero Trust, add a self-hosted Access application for the Worker ho
 
 The [ChatGPT Sites setup and handoff test](feasibility.md#live-test) use this HTTPS endpoint and the separate ChatGPT key.
 
+Measure the fictional workload and verify health and error alerts in the isolated configuration before onboarding real data. [Pilot operations](pilot-operations.md)
+
 ## Invite an owner
 
 Allow the approved sign-in email in the same Access application and create a seven-day vault invitation against the dedicated D1 database.

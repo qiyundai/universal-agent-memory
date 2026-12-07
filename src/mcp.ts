@@ -6,6 +6,7 @@ import {
 } from './contracts'
 import { proposeRelationship, recordRelationships } from './graph'
 import { PersonalProfile, profileFieldKey } from './profile'
+import { isVaultStorageLimit, storageLimitMessage } from './usage'
 import { requireSpace, type Vault } from './vault'
 
 const instructions = [
@@ -28,6 +29,7 @@ async function runTool(action: () => Promise<Record<string, unknown>>) {
     return response(await action())
   } catch (error) {
     if (error instanceof VaultError) return response({ code: error.code, message: error.message, ...error.details }, true)
+    if (isVaultStorageLimit(error)) return response({ code: 'storage_limit', message: storageLimitMessage }, true)
     console.error({ event: 'memory_tool_failed', error: error instanceof Error ? error.name : 'UnknownError' })
     return response({ code: 'unavailable', message: 'The memory operation could not complete.' }, true)
   }

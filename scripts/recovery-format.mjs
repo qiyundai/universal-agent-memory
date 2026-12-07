@@ -6,7 +6,7 @@ export const recoveryTables = [
   'vaults', 'spaces', 'connections', 'connection_spaces', 'owner_invites', 'note_sources',
   'records', 'revisions', 'changes', 'record_removals', 'profile_revisions', 'note_links', 'relationships',
   'issues', 'issue_record_revisions', 'review_preferences', 'checkup_reminders', 'checkups',
-  'reviewed_changes', 'checkup_outcomes',
+  'reviewed_changes', 'checkup_outcomes', 'vault_usage',
 ]
 
 const migrationsPath = new URL('../migrations/', import.meta.url)

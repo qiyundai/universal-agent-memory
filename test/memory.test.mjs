@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { after, before, test } from 'node:test'
+import { after, before, beforeEach, test } from 'node:test'
 import { strFromU8, unzipSync } from 'fflate'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { memoryBundle } from '../scripts/bundle.mjs'
@@ -55,13 +55,15 @@ const emulator = new Miniflare(convertV4MiniflareOptions({
       ['hosted-invitee', 'Invited@Example.Invalid'],
       ['hosted-uninvited', 'uninvited@example.invalid'],
       ['hosted-vault-data', 'portable-vault@example.invalid'],
+      ['hosted-quota', 'usage-trial@example.invalid'],
       ['hosted-anonymous', null],
-    ].map(([name, email]) => ({
+      ['hosted-unready', null, 'unmigrated-pilot'],
+    ].map(([name, email, database = 'hosted-pilot']) => ({
       ...workerOptions,
       ...memoryBundle(),
       name,
       routes: [`${name}.example.invalid/*`],
-      d1Databases: { DB: 'hosted-pilot' },
+      d1Databases: { DB: database },
       bindings: pilotConfig.vars,
       ratelimits: { REQUEST_LIMIT: { namespace_id: '1002', simple: { limit: 120, period: 60 } } },
       ...(email ? { access: { aud: 'pilot-owner', identity: { email } } } : {}),
@@ -72,23 +74,29 @@ const emulator = new Miniflare(convertV4MiniflareOptions({
 let memory
 let site
 let database
+let hostedDatabase
 let nextId = 1
 
 before(async () => {
   memory = await emulator.getWorker('memory')
   site = await emulator.getWorker('site')
   database = await emulator.getD1Database('DB', 'memory')
-  const hosted = await emulator.getD1Database('DB', 'hosted-owner')
+  hostedDatabase = await emulator.getD1Database('DB', 'hosted-owner')
   const migrations = new URL('../migrations/', import.meta.url)
   for (const entry of (await readdir(migrations)).sort()) {
     const migration = await readFile(new URL(entry, migrations), 'utf8')
     const statements = migration.trim().split(/\r?\n\s*\r?\n/)
-    await Promise.all([database, hosted].map((db) => db.batch(statements.map((sql) => db.prepare(sql)))))
+    await Promise.all([database, hostedDatabase].map((db) => db.batch(statements.map((sql) => db.prepare(sql)))))
   }
   await database.batch(fixtureSql(fixture).trim().split(/;\n/).map((sql) => database.prepare(sql)))
   const seed = fixtureSql(hostedFixture).trim().split(/;\n/)
-  await hosted.batch(seed.map((sql) => hosted.prepare(sql)))
-  await hosted.batch(seed.map((sql) => hosted.prepare(sql)))
+  await hostedDatabase.batch(seed.map((sql) => hostedDatabase.prepare(sql)))
+  await hostedDatabase.batch(seed.map((sql) => hostedDatabase.prepare(sql)))
+})
+
+beforeEach(async () => {
+  await Promise.all([database, hostedDatabase].map((db) =>
+    db.prepare('UPDATE vault_usage SET window_start = 0, window_requests = 0').run()))
 })
 
 after(async () => {
@@ -145,6 +153,10 @@ test('requires a dedicated D1 target and disables preview URLs and trial routes 
   assert.deepEqual(target, { accountId: pilotAccountId, databaseId: pilotDatabaseId })
   assert.equal(pilotConfig.name, trialName)
   assert.deepEqual(pilotConfig.triggers.crons, baseConfig.triggers.crons)
+  assert.equal(pilotConfig.observability.redact_query_string, true)
+  assert.equal(pilotConfig.observability.logs.invocation_logs, false)
+  assert.equal(pilotConfig.observability.traces.enabled, false)
+  assert.equal(pilotConfig.observability.issues.enabled, true)
   assert.equal(pilotConfig.preview_urls, false)
   assert.equal(pilotConfig.vars.TRIAL_MODE, 'disabled')
   assert.throws(() => trialTarget(baseConfig), /dedicated hosted pilot config/)
@@ -295,6 +307,89 @@ test('exports a large scoped ZIP with usable history and removes only the signed
   assert.equal((await emulator.dispatchFetch('https://hosted-owner.example.invalid/vault')).status, 200)
   t.diagnostic(JSON.stringify({ projectRecords: project.manifest.records.length, projectZipBytes: project.bytes,
     wholeZipBytes: whole.bytes, historyEntries: whole.manifest.history.records.length + whole.manifest.history.profile.length }))
+})
+
+test('enforces shared request and storage limits across simultaneous hosted clients', async (t) => {
+  const domain = 'https://hosted-quota.example.invalid'
+  const data = { ...makeFixture(), hosted: { ...trialTarget(pilotConfig), ownerEmail: 'usage-trial@example.invalid' } }
+  const db = await emulator.getD1Database('DB', 'hosted-quota')
+  await db.batch(fixtureSql(data).trim().split(/;\n/).map((sql) => db.prepare(sql)))
+  const meter = () => db.prepare('SELECT * FROM vault_usage WHERE vault_id = ?').bind(data.vault).first()
+  const call = (number, token, name, args) => emulator.dispatchFetch(domain + '/mcp', {
+    method: 'POST', headers: { ...jsonHeaders, Authorization: 'Bearer ' + token, 'CF-Connecting-IP': `192.0.2.${number}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id: number, method: 'tools/call', params: { name, arguments: args } }),
+  })
+  const startWindow = Math.floor(Date.now() / 60_000) + 1
+  const initial = await meter()
+  assert.equal(initial.request_limit, 120)
+  assert.equal(initial.content_limit_bytes, 8 * 1024 ** 2)
+  await db.prepare('UPDATE vault_usage SET request_limit = 4, window_start = ? WHERE vault_id = ?')
+    .bind(startWindow, data.vault).run()
+  const clients = [data.clients.codex, data.clients.claude, data.clients.reader]
+  const requests = await Promise.all(Array.from({ length: 12 }, (_, index) =>
+    call(26 + index, clients[index % clients.length].token, 'search_memory', { space_id: data.space, query: 'lighthouse' })))
+  assert.equal(requests.filter((response) => response.status === 200).length, 4)
+  const refused = requests.filter((response) => response.status === 429)
+  assert.equal(refused.length, 8)
+  assert.ok(refused.every((response) => response.headers.get('Retry-After') === '60'))
+  assert.deepEqual(await refused[0].json(), { code: 'request_limit' })
+  const exhausted = await meter()
+  assert.equal(exhausted.window_requests, 4)
+  assert.equal(exhausted.requests, 4)
+  assert.equal(exhausted.searches, 4)
+  const capped = await emulator.dispatchFetch(domain + '/vault')
+  assert.equal(capped.status, 429)
+  assert.match(await capped.text(), /View vault usage/)
+  const usage = await emulator.dispatchFetch(domain + '/vault/data')
+  assert.equal(usage.status, 200)
+  assert.match(await usage.text(), /Requests this minute<\/dt><dd>4 of 4/)
+  assert.equal((await call(50, hostedFixture.clients.codex.token, 'list_spaces', {})).status, 200)
+  await db.prepare('UPDATE vault_usage SET window_start = ? WHERE vault_id = ?')
+    .bind(startWindow - 2, data.vault).run()
+  assert.equal((await call(50, data.clients.codex.token, 'list_spaces', {})).status, 200)
+  assert.equal((await meter()).window_requests, 1)
+
+  await db.prepare(`
+    UPDATE vault_usage SET request_limit = 120, window_requests = 0, content_limit_bytes = content_bytes + 2000
+    WHERE vault_id = ?
+  `).bind(data.vault).run()
+  const markdown = 'Fictional é'.repeat(140)
+  const writes = await Promise.all([51, 52, 53].map(async (number) => {
+    const response = await call(number, clients[number % 2].token, 'create_memory', {
+      space_id: data.space, title: 'Capacity sample', type: 'note', path: `capacity-${number}.md`, markdown,
+    })
+    assert.equal(response.status, 200)
+    return (await wire(response, number)).result.structuredContent
+  }))
+  assert.equal(writes.filter((item) => item.code === 'storage_limit').length, 2)
+  const created = writes.find((item) => item.id)
+  assert.ok(created?.id)
+  const filled = await meter()
+  assert.ok(filled.content_bytes > initial.content_bytes + 1600)
+  assert.ok(filled.content_bytes <= filled.content_limit_bytes)
+  assert.equal(await db.prepare('SELECT bytes FROM vault_revision_storage WHERE vault_id = ?')
+    .bind(data.vault).first('bytes'), filled.content_bytes)
+  const matches = await db.prepare("SELECT count(*) AS notes FROM records WHERE space_id = ? AND path LIKE 'capacity-%'")
+    .bind(data.space).first('notes')
+  assert.equal(matches, 1)
+  const removal = await emulator.dispatchFetch(domain + '/vault/action', {
+    method: 'POST', redirect: 'manual', headers: { Origin: domain },
+    body: new URLSearchParams({ intent: 'delete', record: created.id, space: data.space, revision: '1', confirmed: 'yes' }),
+  })
+  assert.equal(removal.status, 303, await removal.text())
+  assert.equal((await meter()).content_bytes, initial.content_bytes)
+  t.diagnostic(JSON.stringify({ admittedSearches: exhausted.searches, requestRejections: refused.length,
+    concurrentStorageRejections: 2, revisionBytes: filled.content_bytes - initial.content_bytes }))
+})
+
+test('reports storage readiness without exposing datastore errors', async () => {
+  const ready = await emulator.dispatchFetch('https://hosted-anonymous.example.invalid/health')
+  assert.equal(ready.status, 200)
+  assert.equal(ready.headers.get('Cache-Control'), 'no-store')
+  assert.deepEqual(await ready.json(), { status: 'ok' })
+  const unavailable = await emulator.dispatchFetch('https://hosted-unready.example.invalid/health')
+  assert.equal(unavailable.status, 503)
+  assert.deepEqual(await unavailable.json(), { status: 'unavailable' })
 })
 
 test('maps an Access-authenticated hosted owner and gates the vault, export, and local login paths', async () => {

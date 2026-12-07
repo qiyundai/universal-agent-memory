@@ -25,7 +25,7 @@ export function trialTarget(config) {
 }
 
 export function createTrialConfig(base, { accountId, databaseId }) {
-  const { $schema, main, compatibility_date, compatibility_flags, rules, ratelimits, observability, triggers } = base
+  const { $schema, main, compatibility_date, compatibility_flags, rules, ratelimits, triggers } = base
   const database = base.d1_databases?.find(({ binding }) => binding === 'DB')
   if (!database) throw new Error('The local Worker config must define the DB binding.')
   const config = {
@@ -41,7 +41,13 @@ export function createTrialConfig(base, { accountId, databaseId }) {
     rules,
     ratelimits,
     triggers,
-    observability,
+    observability: {
+      enabled: true,
+      redact_query_string: true,
+      issues: { enabled: true },
+      logs: { enabled: true, invocation_logs: false },
+      traces: { enabled: false },
+    },
     vars: { TRIAL_MODE: 'disabled' },
     d1_databases: [{ ...database, database_name: trialName, database_id: databaseId }],
   }

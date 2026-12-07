@@ -13,6 +13,7 @@ import { OwnerVault } from '../owner'
 import { PersonalProfile, profileDraft, profileFieldKey } from '../profile'
 import { configureCheckupReminders, reminderCadences, respondToCheckupReminder, visibleReminder, type ReviewReminder } from '../reminders'
 import { selectedNotionPages, sourceKinds, sourceLabel } from '../source-contracts'
+import { admitVaultRequest, isVaultStorageLimit, storageLimitMessage, vaultUsage } from '../usage'
 import { authenticate, authenticateOwner, requireSpace, type ConnectionScope, Vault } from '../vault'
 import { importResult, importReview, importUpload } from './imports'
 import {
@@ -71,11 +72,12 @@ function sessionValue(token: string, lifetime: number, secure: boolean) {
   return `${sessionCookie}=${token}; Path=/vault; Max-Age=${lifetime}; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`
 }
 
-function notice(message: string, status: number) {
+function notice(message: string, status: number, action = { href: '/vault', label: 'Back to vault' }) {
+  const headers = status === 429 ? new Headers({ 'Retry-After': '60' }) : new Headers()
   return page(document('Vault message', `<main id="main" class="login"><div class="panel panel-body stack">
     <h1>Vault message</h1><p role="alert" class="notice">${html(message)}</p>
-    <a class="button" href="/vault">Back to vault</a>
-  </div></main>`), status)
+    <a class="button" href="${html(action.href)}">${html(action.label)}</a>
+  </div></main>`), status, headers)
 }
 
 async function ownerSession(request: Request, url: URL, env: Env, local: boolean) {
@@ -436,21 +438,29 @@ export async function explorer(request: Request, env: Env, ctx: ExecutionContext
       return page(loginPage(local), 401)
     }
     const owner = new OwnerVault(new Vault(env.DB, principal))
-    if (request.method === 'POST' && url.pathname === '/vault/action') return await ownerAction(request, owner, local)
-    if (request.method === 'POST' && url.pathname === '/vault/import/preview') return await uploadImport(request, owner, local)
-    if (request.method === 'POST' && url.pathname === '/vault/import/save') return await saveImport(request, owner, local)
     if (url.pathname === '/vault/data') {
       const space = principal.spaces.find(({ id }) => id === url.searchParams.get('space')) ?? principal.spaces[0]
-      if (request.method === 'GET') return page(vaultDataPage(space))
+      if (request.method === 'GET') return page(vaultDataPage(space, await vaultUsage(env.DB, principal.vault_id)))
       if (request.method === 'POST') {
         const fields = new URLSearchParams(await readBody(request, 128))
-        if (fields.get('confirmation') !== 'DELETE') return page(vaultDataPage(space, true), 400)
+        if (fields.get('confirmation') !== 'DELETE') {
+          return page(vaultDataPage(space, await vaultUsage(env.DB, principal.vault_id), true), 400)
+        }
         await owner.removeVault()
         const headers = new Headers()
         if (local) headers.set('Set-Cookie', sessionValue('', 0, url.protocol === 'https:'))
         return page(vaultRemovedPage(), 200, headers)
       }
     }
+    const kind = url.pathname === '/vault/export' ? 'export' : url.searchParams.get('q') ? 'search'
+      : url.searchParams.get('view') === 'review' ? 'checkup' : 'general'
+    if (!(await admitVaultRequest(env.DB, principal.vault_id, kind))) {
+      return notice('This vault has reached its request limit. Try again in a minute.', 429,
+        { href: '/vault/data', label: 'View vault usage' })
+    }
+    if (request.method === 'POST' && url.pathname === '/vault/action') return await ownerAction(request, owner, local)
+    if (request.method === 'POST' && url.pathname === '/vault/import/preview') return await uploadImport(request, owner, local)
+    if (request.method === 'POST' && url.pathname === '/vault/import/save') return await saveImport(request, owner, local)
     if (request.method === 'GET' && url.pathname === '/vault/export') {
       const requestedSpace = url.searchParams.get('space')
       const spaces = requestedSpace ? [recordId.parse(requestedSpace)] : principal.spaces.map((space) => space.id)
@@ -469,6 +479,7 @@ export async function explorer(request: Request, env: Env, ctx: ExecutionContext
       return notice(error.message, status)
     }
     if (error instanceof z.ZodError) return notice(error.issues[0]?.message ?? 'Check the submitted fields.', 400)
+    if (isVaultStorageLimit(error)) return notice(storageLimitMessage, 409)
     if (error instanceof RequestTooLarge) return notice(url.pathname.startsWith('/vault/import/')
       ? 'This import is too large. Try fewer or smaller files.' : 'This form is too large. Shorten the note and try again.', 413)
     console.error({ event: 'explorer_request_failed', error: error instanceof Error ? error.name : 'UnknownError' })

@@ -6,6 +6,7 @@ import type { z } from 'zod'
 import type { recordRelationships } from '../graph'
 import type { ListedSource } from '../note-sources'
 import { reminderCadences } from '../reminders'
+import type { VaultUsage } from '../usage'
 
 const statuses = {
   active: 'Active', proposed: 'Proposed', approved: 'Approved',
@@ -131,13 +132,28 @@ export function ownerSetupPage(project = '', error?: string) {
   </div></main>`)
 }
 
-export function vaultDataPage(space: Principal['spaces'][number] | undefined, invalid = false) {
+function readableStorage(bytes: number) {
+  const number = new Intl.NumberFormat('en', { maximumFractionDigits: 1 })
+  if (bytes < 1024) return number.format(bytes) + ' B'
+  if (bytes < 1024 ** 2) return number.format(bytes / 1024) + ' KiB'
+  return number.format(bytes / 1024 ** 2) + ' MiB'
+}
+
+export function vaultDataPage(space: Principal['spaces'][number] | undefined,
+  usage: VaultUsage | null, invalid = false) {
   const href = '/vault/data' + (space ? '?space=' + encodeURIComponent(space.id) : '')
   return document('Vault data', `<main id="main" class="login stack">
     <div class="stack-tight">
       ${link('Back to files', vaultUrl({ space: space?.id }))}
       <h1>Vault data</h1>
     </div>
+    ${usage ? `<section class="panel panel-body stack-tight">
+      <h2>Usage</h2>
+      <dl class="details">
+        <div><dt>Notes, profile fields, and history</dt><dd>${readableStorage(usage.content_bytes)} of ${readableStorage(usage.content_limit_bytes)}</dd></div>
+        <div><dt>Requests this minute</dt><dd>${usage.window_requests} of ${usage.request_limit}</dd></div>
+      </dl>
+    </section>` : ''}
     <section class="panel panel-body stack">
       <h2 id="export-title">Export Markdown</h2>
       <p class="quiet">Download a ZIP with notes, sources, and links you can open offline.</p>

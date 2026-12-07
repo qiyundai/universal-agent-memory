@@ -101,6 +101,7 @@ function currentRecoveryControls(state) {
   for (const id of [deletedNote, lostNote, withdrawnMirror]) db.prepare('DELETE FROM records WHERE id = ?').run(id)
   db.prepare('DELETE FROM vaults WHERE id = ?').run(removedVault)
   db.prepare('UPDATE connections SET revoked_at = ? WHERE id = ?').run(after, fixture.clients.reader.id)
+  db.prepare('UPDATE vault_usage SET request_limit = 80, content_limit_bytes = 2000000 WHERE vault_id = ?').run(fixture.vault)
   db.prepare("UPDATE connection_spaces SET access = 'read' WHERE connection_id = ? AND space_id = ?")
     .run(fixture.clients.claude.id, fixture.space)
   db.prepare('DELETE FROM connection_spaces WHERE connection_id = ? AND space_id = ?')
@@ -178,6 +179,13 @@ test('restores encrypted fictional data into an empty Worker and reconciles curr
   const origin = 'https://recovery-owner.example.invalid'
   const getVault = (domain, space) => emulator.dispatchFetch(domain + '/vault?space=' + space)
   assert.equal((await getVault(origin, fixture.space)).status, 200)
+  const restoredUsage = await db.prepare(`
+    SELECT u.content_bytes, u.content_limit_bytes, u.request_limit, s.bytes
+    FROM vault_usage u JOIN vault_revision_storage s USING (vault_id) WHERE u.vault_id = ?
+  `).bind(fixture.vault).first()
+  assert.equal(restoredUsage.content_bytes, restoredUsage.bytes)
+  assert.equal(restoredUsage.content_limit_bytes, 2_000_000)
+  assert.equal(restoredUsage.request_limit, 80)
   assert.equal((await getVault(origin, fixture.otherSpace)).status, 404)
   assert.equal((await getVault(origin, state.profile)).status, 404)
   assert.equal((await getVault('https://recovery-second.example.invalid', fixture.otherSpace)).status, 200)
