@@ -16,7 +16,7 @@ The local Worker and the adapter call zero hosted models or embedding APIs. Code
 
 ## Live test
 
-The next acceptance gate is a hosted trial with fictional data. Build the Sites adapter with `npm run build:site`. The Cloudflare Worker needs an isolated trial D1 database and the adapter needs an owner-private Site configured for MCP. The adapter reads `VAULT_MCP_URL`, `VAULT_TOKEN`, and `OWNER_EMAIL` from Site runtime settings. Use the trial ChatGPT connection key as the token.
+The next acceptance gate is a hosted trial with fictional data. Follow the [hosted pilot runbook](hosted-pilot.md) for the Worker and D1 database. Build the Sites adapter with `npm run build:site` and configure an owner-private Site for MCP. The adapter reads `VAULT_MCP_URL`, `VAULT_TOKEN`, and `OWNER_EMAIL` from Site runtime settings. Use the trial ChatGPT connection key as the token.
 
 ### Automatic handoff
 

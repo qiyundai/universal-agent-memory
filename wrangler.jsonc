@@ -5,6 +5,7 @@
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat"],
   "send_metrics": false,
+  "workers_dev": false,
   "preview_urls": false,
   "rules": [
     { "type": "Text", "globs": ["**/*.css"], "fallthrough": true }

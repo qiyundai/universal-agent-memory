@@ -38,7 +38,7 @@ npm run check
 
 This runs TypeScript, Stylelint, both Worker builds, the D1 and MCP integration tests, and the explorer’s Chrome tests. The browser tests use an installed Chrome, temporary local data, and reviewed desktop and phone snapshots.
 
-[Feasibility evidence](docs/feasibility.md) · [Explorer design system](docs/design-system.md)
+[Feasibility evidence](docs/feasibility.md) · [Hosted fictional pilot](docs/hosted-pilot.md) · [Explorer design system](docs/design-system.md)
 
 ## License
 

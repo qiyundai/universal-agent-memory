@@ -4,8 +4,17 @@ import { after, before, test } from 'node:test'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { memoryBundle } from '../scripts/bundle.mjs'
 import { fixtureSql, makeFixture } from '../scripts/fixture.mjs'
+import { createTrialConfig, trialName, trialTarget, verifyTrialDatabase } from '../scripts/trial-config.mjs'
 
 const fixture = makeFixture()
+const pilotAccountId = '1234567890abcdef1234567890abcdef'
+const pilotDatabaseId = '12345678-90ab-4cde-81ab-1234567890ab'
+const baseConfig = JSON.parse(await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8'))
+const pilotConfig = createTrialConfig(baseConfig, { accountId: pilotAccountId, databaseId: pilotDatabaseId })
+const hostedFixture = {
+  ...makeFixture(),
+  hosted: { ...trialTarget(pilotConfig), ownerEmail: 'owner@example.invalid' },
+}
 const workerOptions = {
   modules: true,
   compatibilityDate: '2026-12-01',
@@ -35,6 +44,20 @@ const emulator = new Miniflare(convertV4MiniflareOptions({
       },
       outboundService: 'memory',
     },
+    ...[
+      ['hosted-owner', hostedFixture.hosted.ownerEmail],
+      ['hosted-uninvited', 'uninvited@example.invalid'],
+      ['hosted-anonymous', null],
+    ].map(([name, email]) => ({
+      ...workerOptions,
+      ...memoryBundle(),
+      name,
+      routes: [`${name}.example.invalid/*`],
+      d1Databases: { DB: 'hosted-pilot' },
+      bindings: pilotConfig.vars,
+      ratelimits: { REQUEST_LIMIT: { namespace_id: '1002', simple: { limit: 120, period: 60 } } },
+      ...(email ? { access: { aud: 'pilot-owner', identity: { email } } } : {}),
+    })),
   ],
 }))
 
@@ -47,12 +70,17 @@ before(async () => {
   memory = await emulator.getWorker('memory')
   site = await emulator.getWorker('site')
   database = await emulator.getD1Database('DB', 'memory')
+  const hosted = await emulator.getD1Database('DB', 'hosted-owner')
   const migrations = new URL('../migrations/', import.meta.url)
   for (const entry of (await readdir(migrations)).sort()) {
     const migration = await readFile(new URL(entry, migrations), 'utf8')
-    await database.batch(migration.trim().split(/\r?\n\s*\r?\n/).map((sql) => database.prepare(sql)))
+    const statements = migration.trim().split(/\r?\n\s*\r?\n/)
+    await Promise.all([database, hosted].map((db) => db.batch(statements.map((sql) => db.prepare(sql)))))
   }
   await database.batch(fixtureSql(fixture).trim().split(/;\n/).map((sql) => database.prepare(sql)))
+  const seed = fixtureSql(hostedFixture).trim().split(/;\n/)
+  await hosted.batch(seed.map((sql) => hosted.prepare(sql)))
+  await hosted.batch(seed.map((sql) => hosted.prepare(sql)))
 })
 
 after(async () => {
@@ -100,6 +128,72 @@ async function checkup(delegate = 'codex') {
 function changeEntry({ sequence, record_id, revision }) {
   return { sequence, record_id, revision }
 }
+
+test('requires a dedicated D1 target and disables preview URLs and trial routes for hosting', () => {
+  const target = trialTarget(pilotConfig)
+  assert.deepEqual(target, { accountId: pilotAccountId, databaseId: pilotDatabaseId })
+  assert.equal(pilotConfig.name, trialName)
+  assert.equal(pilotConfig.preview_urls, false)
+  assert.equal(pilotConfig.vars.TRIAL_MODE, 'disabled')
+  assert.throws(() => trialTarget(baseConfig), /dedicated hosted pilot config/)
+  assert.throws(() => trialTarget({ ...pilotConfig, vars: { TRIAL_MODE: 'enabled' } }), /trial routes disabled/)
+  assert.throws(() => trialTarget({ ...pilotConfig, access: { dev: { aud: 'local' } } }), /dedicated hosted pilot config/)
+  assert.throws(() => createTrialConfig(baseConfig, {
+    accountId: pilotAccountId, databaseId: baseConfig.d1_databases[0].database_id,
+  }), /dedicated pilot D1 database ID/)
+  assert.doesNotThrow(() => verifyTrialDatabase(target, { name: trialName, uuid: pilotDatabaseId }))
+  assert.throws(() => verifyTrialDatabase(target, { name: 'customer-data', uuid: pilotDatabaseId }), /dedicated pilot database/)
+})
+
+test('maps an Access-authenticated hosted owner and gates the vault, export, and local login paths', async () => {
+  const home = 'https://hosted-owner.example.invalid/vault'
+  const visible = await emulator.dispatchFetch(home)
+  assert.equal(visible.status, 200)
+  assert.match(await visible.text(), /Harbor Sketch/)
+  const unrelated = await emulator.dispatchFetch(home + '?space=' + hostedFixture.otherSpace)
+  assert.equal(unrelated.status, 404)
+  for (const name of ['hosted-uninvited', 'hosted-anonymous']) {
+    const vaultUrl = `https://${name}.example.invalid/vault`
+    const denied = await emulator.dispatchFetch(vaultUrl, {
+      headers: { Cookie: 'uam_trial=' + hostedFixture.clients.owner.token },
+    })
+    assert.equal(denied.status, 401)
+    assert.doesNotMatch(await denied.text(), /Harbor Sketch|Private Second Account/)
+    assert.equal((await emulator.dispatchFetch(vaultUrl + '/export')).status, 401)
+  }
+  const anonymous = await emulator.getWorker('hosted-anonymous')
+  const loopback = 'http://127.0.0.1:8787'
+  assert.equal((await anonymous.fetch(loopback + '/vault/session', {
+    method: 'POST',
+    headers: { Origin: loopback },
+    body: new URLSearchParams({ key: hostedFixture.clients.owner.token }),
+  })).status, 404)
+})
+
+test('keeps the hosted health and scoped MCP paths available with trial routes disabled', async () => {
+  const worker = await emulator.getWorker('hosted-anonymous')
+  const origin = 'https://pilot.example.invalid'
+  assert.deepEqual(await (await worker.fetch(origin + '/health')).json(), { status: 'ok' })
+  const request = (name, args = {}, headers = jsonHeaders) => ({
+    method: 'POST', headers,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  })
+  for (const headers of [
+    jsonHeaders,
+    { ...jsonHeaders, Authorization: 'Bearer ' + hostedFixture.clients.owner.token },
+    { ...jsonHeaders, Authorization: 'Bearer ' + hostedFixture.clients.expired.token },
+  ]) {
+    assert.equal((await worker.fetch(origin + '/mcp', request('list_spaces', {}, headers))).status, 401)
+  }
+  const headers = { ...jsonHeaders, Authorization: 'Bearer ' + hostedFixture.clients.codex.token }
+  const { result } = await wire(await worker.fetch(origin + '/mcp', request('list_spaces', {}, headers)), 1)
+  assert.deepEqual(result.structuredContent.spaces.map(({ id }) => id), [hostedFixture.space])
+  const { result: read } = await wire(await worker.fetch(origin + '/mcp', request('read_memory', {
+    record_id: hostedFixture.stateId,
+  }, headers)), 1)
+  assert.match(read.structuredContent.markdown, /lighthouse display/)
+  assert.equal((await worker.fetch(origin + '/trial/checkups', request('list_spaces', {}, headers))).status, 404)
+})
 
 test('authenticates both protocol envelopes and rejects expired credentials', async () => {
   const request = { method: 'POST', headers: jsonHeaders, body: '{}' }

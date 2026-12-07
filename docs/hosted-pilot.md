@@ -1,0 +1,50 @@
+# Host the fictional pilot
+
+Use the owner-approved Cloudflare account and the same Node.js version as the local vault. Provision a dedicated D1 database and a Worker named `universal-agent-memory-pilot`. The Harbor Sketch fixtures contain fictional records. Access uses the owner’s sign-in email.
+
+## Provision and deploy
+
+From the repository root, install the dependencies, confirm the Wrangler login, and create the dedicated D1 database.
+
+```powershell
+npm ci
+npx wrangler whoami
+$env:CLOUDFLARE_ACCOUNT_ID = Read-Host 'Authorized Cloudflare account ID'
+npx wrangler d1 create universal-agent-memory-pilot
+$uamDatabaseId = Read-Host 'ID of the dedicated pilot D1 database'
+npm run trial -- configure --account-id $env:CLOUDFLARE_ACCOUNT_ID --database-id $uamDatabaseId
+npm run build -- --config wrangler.trial.jsonc
+```
+
+The generated `wrangler.trial.jsonc` is ignored by Git. It targets the dedicated database, disables preview URLs, and turns off the local login and trial endpoints. The checked-in `wrangler.jsonc` is for local development.
+
+```powershell
+$env:UAM_TRIAL_OWNER_EMAIL = Read-Host 'Email allowed in the pilot Access policy'
+npm run trial -- seed --remote
+Remove-Item Env:UAM_TRIAL_OWNER_EMAIL
+npx wrangler deploy --config wrangler.trial.jsonc
+```
+
+The seed checks the live database name and ID before applying migrations. You can rerun it with the same `.trial/remote.json` to preserve existing records and keys. The file holds the fictional connection credentials and the owner mapping. Initial agent keys last 48 hours. Issue replacement keys in **Connections** after signing in. [D1 commands](https://developers.cloudflare.com/d1/wrangler-commands/)
+
+## Configure sign-in and check the deployment
+
+In Cloudflare Zero Trust, add a self-hosted Access application for the Worker hostname with `/vault` and `/vault/*` as its two paths. Allow the email supplied when seeding. The browser uses Access identity, and `/mcp` uses the vault’s scoped bearer keys. Keep `/mcp` outside browser Access so clients can reach it. [Access for Workers](https://developers.cloudflare.com/workers/configuration/cloudflare-access/) · [Access path matching](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/app-paths/)
+
+1. Open `/vault` on desktop and phone as the invited owner. Confirm Harbor Sketch opens. Check in a separate signed-out browser that `/vault` and `/vault/export` require sign-in, then confirm an uninvited account cannot view the vault.
+2. Verify that `/health` returns `{"status":"ok"}`. Confirm that `/mcp` rejects missing and expired keys. Connect a client with the scoped Codex key from `.trial/remote.json`. Verify that `list_spaces` returns only Harbor Sketch, read `state.md`, and write and read back a new fictional decision.
+3. Verify that `/vault/session`, `/trial/checkups`, and `/trial/approvals` are unavailable. Keep the Worker URL, deployed version, test date, and results with the pilot evidence. Keep connection keys in your local credential storage.
+
+The [ChatGPT Sites setup and handoff test](feasibility.md#live-test) use this HTTPS endpoint and the separate ChatGPT key.
+
+## Roll back a Worker release
+
+Record the current version before a rollout. Back up D1 before schema changes and check that the rollback version supports the current schema. D1 recovery is a separate operation. [Worker deployments and rollback](https://developers.cloudflare.com/workers/wrangler/commands/workers/) · [Hosted recovery work](https://github.com/qiyundai/universal-agent-memory/issues/15)
+
+```powershell
+npx wrangler deployments list --config wrangler.trial.jsonc
+$uamPreviousVersion = Read-Host 'Previous Worker version ID'
+npx wrangler rollback $uamPreviousVersion --config wrangler.trial.jsonc
+```
+
+Repeat the sign-in and scoped MCP checks after a rollback.

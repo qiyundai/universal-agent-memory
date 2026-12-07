@@ -1,14 +1,17 @@
 import { spawnSync } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { dirname, relative, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
 import { fixtureSql, makeFixture } from './fixture.mjs'
+import { createTrialConfig, trialConfigPath, trialName, trialTarget, verifyTrialDatabase } from './trial-config.mjs'
 
 const { positionals: [action], values } = parseArgs({
   allowPositionals: true,
   options: {
     config: { type: 'string' },
     remote: { type: 'boolean', default: false },
+    'account-id': { type: 'string' },
+    'database-id': { type: 'string' },
     url: { type: 'string' },
     delegate: { type: 'string', default: 'codex' },
     record: { type: 'string' },
@@ -18,37 +21,80 @@ const { positionals: [action], values } = parseArgs({
 
 const directory = resolve('.trial')
 const fixturePath = resolve(directory, values.remote ? 'remote.json' : 'local.json')
+const configPath = values.config ?? (values.remote ? trialConfigPath : undefined)
 
 async function readFixture() {
   return JSON.parse(await readFile(fixturePath, 'utf8'))
 }
 
-function runWrangler(args) {
+function runWrangler(args, capture = false) {
   const result = spawnSync(process.execPath, [
-    'node_modules/wrangler/bin/wrangler.js', ...args, values.remote ? '--remote' : '--local',
-    ...(values.config ? ['--config', values.config] : []),
+    'node_modules/wrangler/bin/wrangler.js', ...args,
+    ...(configPath ? ['--config', configPath] : []),
   ], {
-    stdio: 'inherit',
+    stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+    encoding: 'utf8',
     env: { ...process.env, WRANGLER_LOG_PATH: resolve(directory, 'wrangler.log'), WRANGLER_SEND_METRICS: 'false' },
   })
+  if (capture && result.status !== 0) throw new Error('Wrangler could not verify the dedicated pilot database.')
   if (result.status !== 0) throw new Error('Wrangler could not finish the trial setup.')
+  return result.stdout
+}
+
+async function configure() {
+  const base = JSON.parse(await readFile('wrangler.jsonc', 'utf8'))
+  const config = createTrialConfig(base, {
+    accountId: values['account-id'],
+    databaseId: values['database-id'],
+  })
+  const path = resolve(values.config ?? trialConfigPath)
+  const relativeToConfig = (file) => relative(dirname(path), resolve(file)).split(sep).join('/')
+  config.$schema = relativeToConfig(config.$schema)
+  config.main = relativeToConfig(config.main)
+  config.d1_databases[0].migrations_dir = relativeToConfig(config.d1_databases[0].migrations_dir)
+  const contents = JSON.stringify(config, null, 2) + '\n'
+  try {
+    await writeFile(path, contents, { mode: 0o600, flag: 'wx' })
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error
+    if (await readFile(path, 'utf8') !== contents) {
+      throw new Error('The pilot config exists with different settings. Choose a different --config path.')
+    }
+  }
+  console.log(`Hosted pilot settings written locally to ${path}.`)
+}
+
+async function hostedSeedTarget() {
+  const target = trialTarget(JSON.parse(await readFile(configPath, 'utf8')))
+  const ownerEmail = process.env.UAM_TRIAL_OWNER_EMAIL?.trim().toLowerCase()
+  if (!ownerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ownerEmail)) {
+    throw new Error('Set UAM_TRIAL_OWNER_EMAIL to the email allowed by Cloudflare Access.')
+  }
+  const database = JSON.parse(runWrangler(['d1', 'info', trialName, '--json'], true))
+  verifyTrialDatabase(target, database)
+  return { ...target, ownerEmail }
 }
 
 async function seed() {
-  if (values.remote && !values.config) throw new Error('Provide the dedicated trial Worker config for remote seeding.')
   await mkdir(directory, { recursive: true })
+  const hosted = values.remote ? await hostedSeedTarget() : undefined
   let fixture
   try {
     fixture = await readFixture()
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
-    fixture = makeFixture()
+    fixture = { ...makeFixture(), hosted }
     await writeFile(fixturePath, JSON.stringify(fixture, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
   }
+  if (hosted && (fixture.hosted?.accountId !== hosted.accountId ||
+      fixture.hosted?.databaseId !== hosted.databaseId || fixture.hosted?.ownerEmail !== hosted.ownerEmail)) {
+    throw new Error('The saved synthetic fixture belongs to a different database or owner. Use an isolated trial checkout.')
+  }
   const sql = resolve(directory, values.remote ? 'remote.sql' : 'local.sql')
+  const target = values.remote ? '--remote' : '--local'
   await writeFile(sql, fixtureSql(fixture), { mode: 0o600 })
-  runWrangler(['d1', 'migrations', 'apply', 'DB'])
-  runWrangler(['d1', 'execute', 'DB', '--file', sql])
+  runWrangler(['d1', 'migrations', 'apply', 'DB', target])
+  runWrangler(['d1', 'execute', 'DB', '--file', sql, target])
   console.log(`Harbor Sketch is ready. Trial credentials are stored locally in ${fixturePath}.`)
 }
 
@@ -69,10 +115,12 @@ async function ownerRequest(path, body, token) {
 }
 
 async function main() {
+  if (action === 'configure') return configure()
   if (action === 'seed') return seed()
   if (action !== 'checkup' && action !== 'approve') {
-    throw new Error('Use trial seed, trial checkup, or trial approve.')
+    throw new Error('Use trial configure, trial seed, trial checkup, or trial approve.')
   }
+  if (values.remote) throw new Error('Open the hosted vault with Access to start checkups or approve decisions.')
   const fixture = await readFixture()
   if (action === 'checkup') {
     const delegate = fixture.clients[values.delegate]
