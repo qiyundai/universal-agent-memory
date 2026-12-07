@@ -1,6 +1,8 @@
 import { markdownParser } from '../markdown'
 import type { OwnerVault, Listing, TreeFile } from '../owner'
-import type { Principal, Vault } from '../vault'
+import type { ConnectionScope, Principal, Vault } from '../vault'
+import type { PersonalProfile, profileDraft } from '../profile'
+import type { z } from 'zod'
 import type { recordRelationships } from '../graph'
 
 const statuses = {
@@ -161,7 +163,7 @@ function fileMenu(space: string, files: TreeFile[], selectedPath = '', selectedR
 }
 
 export type VaultPage = {
-  view: 'files' | 'review' | 'connections'
+  view: 'files' | 'review' | 'connections' | 'profile'
   title: string
   content: string
   folder?: string
@@ -172,7 +174,7 @@ export function shell(principal: Principal, spaceId: string, files: TreeFile[], 
   const { view, title, content, folder, record } = current
   const spaceName = principal.spaces.find((space) => space.id === spaceId)?.title ?? 'Space'
   const spaces = principal.spaces.map((space) => `<li><a class="nav-link" href="${html(vaultUrl({ space: space.id }))}"${space.id === spaceId ? ' aria-current="page"' : ''}>${html(space.title)}</a></li>`).join('')
-  const tools = [['review', 'Memory Checkup'], ['connections', 'Connections']].map(([key, label]) =>
+  const tools = [['profile', 'Personal profile'], ['review', 'Memory Checkup'], ['connections', 'Connections']].map(([key, label]) =>
     `<a class="nav-link" href="${html(vaultUrl({ space: spaceId, view: key }))}"${view === key ? ' aria-current="page"' : ''}>${label}</a>`).join('')
   const leading = `<button class="button button-icon tree-toggle" type="button" id="tree-toggle" aria-controls="file-tree" aria-label="Hide file tree" aria-expanded="true" title="Hide file tree">${icon('tree')}</button>`
   const trailing = `<div class="row masthead-actions">
@@ -403,23 +405,110 @@ export function reviewPage(space: string, issues: Awaited<ReturnType<OwnerVault[
     </section>`
 }
 
+type ProfileDraft = z.infer<typeof profileDraft>
+type ProfileHistory = Awaited<ReturnType<PersonalProfile['history']>>
+type ProfileFields = Awaited<ReturnType<PersonalProfile['list']>>
+type ProfileErrors = Partial<Record<keyof ProfileDraft, string>>
+
+function verifiedTag(verifiedAt: string | null) {
+  return verifiedAt ? '<span class="tag tag-approved">Verified</span>' : '<span class="tag">Private</span>'
+}
+
+export function createProfilePage(space: string) {
+  return `<div class="library stack"><h1 class="view-title">Personal profile</h1>
+    <p>Create a Personal space to keep reusable form details and preferences.</p>
+    <div>${action('Create Personal space', 'create_profile_space', { space }, 'button-primary')}</div></div>`
+}
+
+export function profilePage(space: string, fields: ProfileFields) {
+  const profileUrl = vaultUrl({ space, view: 'profile' })
+  const rows = fields.map((field) => `<li class="library-file">
+    <a class="file-link" href="${html(vaultUrl({ space, view: 'profile', field: field.field_key }))}">
+      <span class="stack-tight"><strong>${html(field.label)}</strong><span class="identifier">${html(field.field_key)}</span></span></a>
+    <div>${verifiedTag(field.verified_at)}</div>
+  </li>`).join('')
+  return `<div class="library stack"><h1 class="view-title">Personal profile</h1>
+    <p>Assistants with a profile key can request your verified fields.</p>
+    <div class="row">${link('Add field', `${profileUrl}&new=1`, 'button button-primary')}
+      ${link('Manage profile keys', vaultUrl({ space, view: 'connections', scope: 'profile' }), 'button')}</div>
+    ${rows ? `<ul class="library-files" role="list" aria-label="Profile fields">${rows}</ul>` : '<p class="quiet">Add a field such as your name, mailing address, or a preference you reuse.</p>'}
+  </div>`
+}
+
+export function profileEditor(space: string, options: {
+  history?: ProfileHistory
+  draft?: ProfileDraft
+  errors?: ProfileErrors
+}) {
+  const { history = [], errors = {} } = options
+  const latest = history[0]
+  const draft = options.draft ?? {
+    key: latest?.field_key ?? '', label: latest?.label ?? '', value: latest?.value ?? '',
+    sourceLabel: latest?.sources[0]?.label ?? '', sourceUrl: latest?.sources[0]?.url ?? '',
+  }
+  const firstError = Object.keys(errors)[0]
+  const attributes = (field: keyof ProfileDraft, hint?: string) => {
+    const id = [hint, errors[field] ? `profile-error-${field}` : undefined].filter(Boolean).join(' ')
+    return ` aria-invalid="${Boolean(errors[field])}"${id ? ` aria-describedby="${id}"` : ''}${firstError === field ? ' autofocus' : ''}`
+  }
+  const fieldError = (field: keyof ProfileDraft) => errors[field]
+    ? `<p class="notice" id="profile-error-${field}">${html(errors[field])}</p>` : ''
+  const draftLabel = latest ? `Edit ${latest.label}` : 'Add profile field'
+  const previous = history.slice(1)
+  const profileUrl = vaultUrl({ space, view: 'profile' })
+  return `<div class="library stack">
+    <div>${link('Personal profile', profileUrl, 'button button-quiet')}</div>
+    <h1 class="view-title">${html(draftLabel)}</h1>
+    <form class="panel panel-body stack" method="post" action="/vault/action">
+      ${input('intent', 'save_profile_field')}${input('space', space)}${input('revision', latest?.revision ?? 0)}
+      <div class="field"><label for="profile-key">Field key</label>
+        ${latest ? '' : '<p class="quiet" id="profile-key-hint">Use a name such as full_name, mailing_address, phone, or business_registration_number.</p>'}
+        <input class="input" id="profile-key" name="key" value="${html(draft.key)}" required maxlength="64"
+          pattern="[a-z][a-z0-9_]{0,63}"${latest ? ' readonly' : ''}${attributes('key', latest ? undefined : 'profile-key-hint')}>${fieldError('key')}</div>
+      <div class="field"><label for="profile-label">Label</label><input class="input" id="profile-label" name="label"
+        required maxlength="80" value="${html(draft.label)}"${attributes('label')}>${fieldError('label')}</div>
+      <div class="field"><label for="profile-value">Value</label><textarea class="input" id="profile-value" name="value"
+        required maxlength="2000" rows="3"${attributes('value')}>${html(draft.value)}</textarea>${fieldError('value')}</div>
+      <fieldset class="form-options stack-tight"><legend>Source (optional)</legend>
+        <div class="field"><label for="profile-source-label">Source label</label><input class="input" id="profile-source-label"
+          name="source_label" maxlength="160" value="${html(draft.sourceLabel)}"${attributes('sourceLabel')}>${fieldError('sourceLabel')}</div>
+        <div class="field"><label for="profile-source-url">Source URL</label><input class="input" id="profile-source-url"
+          type="url" name="source_url" maxlength="2048" value="${html(draft.sourceUrl)}"${attributes('sourceUrl')}>${fieldError('sourceUrl')}</div>
+      </fieldset>
+      <div class="row"><button class="button button-primary" type="submit">Save private revision</button>${link('Cancel', profileUrl, 'button')}</div>
+    </form>
+    ${latest ? `<section class="panel panel-body stack-tight"><h2>Saved value</h2><div class="row">${verifiedTag(latest.verified_at)}
+      <span class="quiet">Revision ${latest.revision}${latest.verified_at ? ` · ${when(latest.verified_at)}` : ''}</span></div>
+      <p class="profile-value">${html(latest.value)}</p>
+      ${latest.sources.map((source) => `<div>${link(source.label, source.url)}</div>`).join('')}
+      ${action(latest.verified_at ? 'Make private' : 'Verify saved value', 'verify_profile_field', {
+        space, key: latest.field_key, revision: latest.revision, verified: latest.verified_at ? 'no' : 'yes',
+      })}</section>` : ''}
+    ${previous.length ? `<details class="panel panel-body stack-tight"><summary>Previous revisions</summary>
+      <ol class="review-list" role="list">${previous.map((field) => `<li class="stack-tight"><p>Revision ${field.revision} · ${when(field.committed_at)} ${verifiedTag(field.verified_at)}</p>
+        <p class="profile-value">${html(field.value)}</p>${field.sources.map((source) => `<div>${link(source.label, source.url)}</div>`).join('')}</li>`).join('')}</ol></details>` : ''}
+  </div>`
+}
+
 export function connectionsPage(space: string, spaceName: string,
-  connections: Awaited<ReturnType<OwnerVault['connections']>>, token?: string) {
-  return `<h1 class="view-title">Connections</h1>
+  connections: Awaited<ReturnType<OwnerVault['connections']>>, token?: string, scope: ConnectionScope = 'memory') {
+  const profile = scope === 'profile'
+  return `<h1 class="view-title">${profile ? 'Profile keys' : 'Connections'}</h1>
+    ${profile ? `<div>${link('Personal profile', vaultUrl({ space, view: 'profile' }), 'button button-quiet')}</div>` : ''}
     ${token ? `<section class="panel panel-body stack"><h2>New agent key</h2><p>Copy this key into the agent’s credential settings. It is shown once.</p>
       <label class="field" for="issued-key">Agent key<input class="input editor" id="issued-key" readonly value="${html(token)}" autocomplete="off"></label></section>` : ''}
     <section class="panel panel-body stack"><h2 id="connection-title">Add an agent</h2>
       <form method="post" action="/vault/action" class="stack" aria-labelledby="connection-title">
-        ${input('intent', 'create_connection')}${input('space', space)}
+        ${input('intent', 'create_connection')}${input('space', space)}${input('scope', scope)}
         <div class="field"><label for="label">Assistant name</label><input class="input" id="label" name="label" maxlength="80" required></div>
-        <fieldset class="form-options stack-tight" aria-describedby="connection-scope">
+        ${profile ? `${input('access', 'read')}<p class="quiet">A profile key can read verified values and their sources.</p>` : `<fieldset class="form-options stack-tight" aria-describedby="connection-scope">
           <legend>Access</legend>
           <p class="quiet" id="connection-scope">The assistant can read notes and links in <strong>${html(spaceName)}</strong>. Write access also lets it save and edit notes there.</p>
           <div class="row">
             <label class="row form-option" for="key-read"><input type="radio" id="key-read" name="access" value="read" checked>Read only</label>
             <label class="row form-option" for="key-write"><input type="radio" id="key-write" name="access" value="write">Read and write</label>
           </div>
-        </fieldset>
+        </fieldset>`}
         <div><button class="button button-primary" type="submit">Create key</button></div>
       </form>
     </section>
@@ -429,8 +518,8 @@ export function connectionsPage(space: string, spaceName: string,
         <strong>${html(item.label)}</strong><p class="quiet">${item.access === 'read' ? 'Read only' : 'Read and write'}
         ${item.revoked_at ? ' · Revoked' : ` · Expires ${when(item.expires_at)}`}</p></div>
         ${item.revoked_at ? '' : `<div class="row">
-          ${action('Replace key', 'replace_connection', { space, connection: item.id }, '', `Replace key for ${item.label}`)}
-          ${action('Revoke', 'revoke_connection', { space, connection: item.id }, '', `Revoke key for ${item.label}`)}
+          ${action('Replace key', 'replace_connection', { space, scope, connection: item.id }, '', `Replace key for ${item.label}`)}
+          ${action('Revoke', 'revoke_connection', { space, scope, connection: item.id }, '', `Revoke key for ${item.label}`)}
         </div>`}</li>`).join('')}</ul>` :
         '<p class="quiet">No agent keys in this space</p>'}
     </section>`

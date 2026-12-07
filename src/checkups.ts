@@ -37,7 +37,7 @@ export class Checkups {
       FROM connections c
       JOIN connection_spaces cs ON cs.connection_id = c.id AND cs.vault_id = c.vault_id
       WHERE c.id = ? AND c.vault_id = ? AND cs.space_id = ?
-        AND c.revoked_at IS NULL AND c.expires_at > ?
+        AND c.scope = 'memory' AND c.revoked_at IS NULL AND c.expires_at > ?
       RETURNING *
     `).bind(id, now, delegateId, principal.vault_id, spaceId, now).first<Checkup>()
     if (!session) throw new VaultError('not_found', 'The connection is unavailable for this space.')

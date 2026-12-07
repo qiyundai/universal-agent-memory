@@ -1,7 +1,8 @@
 import { zipSync, strToU8 } from 'fflate'
 import { VaultError } from './contracts'
-import { hashToken, requireSpace, type Vault } from './vault'
+import { hashToken, requireSpace, type ConnectionScope, type Vault } from './vault'
 import { linkedPaths } from './markdown'
+import { PersonalProfile, profileField, type ProfileFieldRow } from './profile'
 
 export type Listing = {
   id: string
@@ -194,61 +195,64 @@ export class OwnerVault {
     if (!result.meta.changes) throw new VaultError('not_found', 'This issue is unavailable.')
   }
 
-  async connections(spaceId: string) {
+  async connections(spaceId: string, scope: ConnectionScope = 'memory') {
     requireSpace(this.vault.principal, spaceId)
     return (await this.vault.db.prepare(`
       SELECT c.id, c.label, c.expires_at, c.revoked_at, cs.access
       FROM connections c JOIN connection_spaces cs ON cs.connection_id = c.id AND cs.vault_id = c.vault_id
-      WHERE cs.space_id = ? AND cs.vault_id = ? AND c.role = 'agent'
+      WHERE cs.space_id = ? AND cs.vault_id = ? AND c.role = 'agent' AND c.scope = ?
       ORDER BY c.revoked_at IS NOT NULL, c.label, c.id LIMIT 50
-    `).bind(spaceId, this.vault.principal.vault_id).all<{
+    `).bind(spaceId, this.vault.principal.vault_id, scope).all<{
       id: string; label: string; expires_at: string; revoked_at: string | null; access: 'read' | 'write'
     }>()).results
   }
 
-  async createConnection(spaceId: string, label: string, access: 'read' | 'write') {
-    requireSpace(this.vault.principal, spaceId, true)
+  async createConnection(spaceId: string, label: string, access: 'read' | 'write', scope: ConnectionScope = 'memory') {
+    if (scope === 'profile') {
+      if (access !== 'read') throw new VaultError('read_only', 'Profile connections can only read verified fields.')
+      await new PersonalProfile(this.vault).requireOwnerSpace(spaceId)
+    } else requireSpace(this.vault.principal, spaceId, true)
     const { db, principal } = this.vault
     const id = crypto.randomUUID()
     const { token, tokenHash, expiresAt } = await newConnectionKey()
     await db.batch([
       db.prepare(`
-        INSERT INTO connections (id, vault_id, label, role, token_hash, expires_at)
-        VALUES (?, ?, ?, 'agent', ?, ?)
-      `).bind(id, principal.vault_id, label, tokenHash, expiresAt),
+        INSERT INTO connections (id, vault_id, label, role, token_hash, expires_at, scope)
+        VALUES (?, ?, ?, 'agent', ?, ?, ?)
+      `).bind(id, principal.vault_id, label, tokenHash, expiresAt, scope),
       db.prepare('INSERT INTO connection_spaces (vault_id, connection_id, space_id, access) VALUES (?, ?, ?, ?)')
         .bind(principal.vault_id, id, spaceId, access),
     ])
     return token
   }
 
-  async replaceConnection(spaceId: string, id: string) {
+  async replaceConnection(spaceId: string, id: string, scope: ConnectionScope = 'memory') {
     requireSpace(this.vault.principal, spaceId, true)
     const { db, principal } = this.vault
     const { token, tokenHash, expiresAt } = await newConnectionKey()
     const result = await db.prepare(`
       UPDATE connections SET token_hash = ?, expires_at = ?
-      WHERE id = ? AND vault_id = ? AND role = 'agent' AND revoked_at IS NULL
+      WHERE id = ? AND vault_id = ? AND role = 'agent' AND scope = ? AND revoked_at IS NULL
         AND EXISTS (SELECT 1 FROM connection_spaces WHERE connection_id = ? AND space_id = ?)
-    `).bind(tokenHash, expiresAt, id, principal.vault_id, id, spaceId).run()
+    `).bind(tokenHash, expiresAt, id, principal.vault_id, scope, id, spaceId).run()
     if (!result.meta.changes) throw new VaultError('not_found', 'The connection has already been revoked or is unavailable.')
     return token
   }
 
-  async revokeConnection(spaceId: string, id: string) {
+  async revokeConnection(spaceId: string, id: string, scope: ConnectionScope = 'memory') {
     requireSpace(this.vault.principal, spaceId, true)
     const result = await this.vault.db.prepare(`
       UPDATE connections SET revoked_at = ?
-      WHERE id = ? AND vault_id = ? AND role = 'agent' AND revoked_at IS NULL
+      WHERE id = ? AND vault_id = ? AND role = 'agent' AND scope = ? AND revoked_at IS NULL
         AND EXISTS (SELECT 1 FROM connection_spaces WHERE connection_id = ? AND space_id = ?)
-    `).bind(new Date().toISOString(), id, this.vault.principal.vault_id, id, spaceId).run()
+    `).bind(new Date().toISOString(), id, this.vault.principal.vault_id, scope, id, spaceId).run()
     if (!result.meta.changes) throw new VaultError('not_found', 'The connection has already been revoked or is unavailable.')
   }
 
   async export(spaceIds: string[]) {
     for (const spaceId of spaceIds) requireSpace(this.vault.principal, spaceId)
     const scopes = JSON.stringify(spaceIds)
-    const [records, noteLinks, typed] = await this.vault.db.batch<Record<string, unknown>>([
+    const [records, noteLinks, typed, fields] = await this.vault.db.batch<Record<string, unknown>>([
       this.vault.db.prepare(`
         SELECT r.id, r.space_id, r.path, r.title, r.type, r.status, r.markdown, r.sources, r.revision,
                r.created_at, r.updated_at, s.title AS space, c.label AS writer
@@ -264,6 +268,10 @@ export class OwnerVault {
         SELECT id, space_id, source_id, target_id, kind, status, source_revision, target_revision, evidence
         FROM relationships WHERE space_id IN (SELECT value FROM json_each(?))
       `).bind(scopes),
+      this.vault.db.prepare(`
+        SELECT f.* FROM current_profile_fields f JOIN spaces s ON s.id = f.space_id
+        WHERE s.kind = 'personal' AND f.space_id IN (SELECT value FROM json_each(?)) ORDER BY f.field_key
+      `).bind(scopes),
     ])
     const entries: Record<string, Uint8Array> = {}
     const catalog = ((records?.results ?? []) as (OwnerEntry & { space_id: string; space: string })[])
@@ -272,10 +280,17 @@ export class OwnerVault {
         entries[filename] = strToU8(markdown)
         return { ...item, filename, sources: JSON.parse(sources) as unknown }
       })
+    const profile = ((fields?.results ?? []) as ProfileFieldRow[]).map((row) => {
+      const { value, ...field } = profileField(row)
+      const filename = `profile/${field.space_id}/field-${field.field_key}.md`
+      entries[filename] = strToU8(`# ${field.label}\n\n${value}\n`)
+      return { ...field, filename }
+    })
     entries['manifest.json'] = strToU8(JSON.stringify({
       format_version: 1,
       records: catalog,
       relationships: [...(noteLinks?.results ?? []), ...(typed?.results ?? [])],
+      ...(profile.length ? { profile } : {}),
     }, null, 2) + '\n')
     return Uint8Array.from(zipSync(entries, { level: 0 })).buffer
   }

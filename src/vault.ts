@@ -4,11 +4,14 @@ import type { createRecord, recordPatch, sourceReference } from './contracts'
 import { relatedRecords } from './graph'
 import { linkedPaths } from './markdown'
 
+export type ConnectionScope = 'memory' | 'profile'
+
 type Connection = {
   id: string
   vault_id: string
   label: string
   role: 'agent' | 'owner'
+  scope: ConnectionScope
 }
 
 type SpaceGrant = {
@@ -48,7 +51,7 @@ export async function authenticate(db: D1Database, authorization: string | null)
   const token = authorization?.match(/^Bearer (uam_[a-zA-Z0-9_-]{43})$/i)?.[1]
   if (!token) return null
   const connection = await db.prepare(`
-    SELECT id, vault_id, label, role
+    SELECT id, vault_id, label, role, scope
     FROM connections
     WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?
   `).bind(await hashToken(token), new Date().toISOString()).first<Connection>()
@@ -58,7 +61,7 @@ export async function authenticate(db: D1Database, authorization: string | null)
 
 export async function authenticateOwner(db: D1Database, email: string): Promise<Principal | null> {
   const connection = await db.prepare(`
-    SELECT c.id, c.vault_id, c.label, c.role
+    SELECT c.id, c.vault_id, c.label, c.role, c.scope
     FROM vaults v JOIN connections c ON c.vault_id = v.id
     WHERE lower(v.owner_email) = ? AND c.role = 'owner' AND c.revoked_at IS NULL
     ORDER BY c.id LIMIT 1

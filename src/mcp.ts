@@ -5,6 +5,7 @@ import {
   completeReview, createRecord, issueInput, recordId, recordPatch, revisionNumber, shortText, VaultError,
 } from './contracts'
 import { proposeRelationship, recordRelationships } from './graph'
+import { PersonalProfile, profileFieldKey } from './profile'
 import { requireSpace, type Vault } from './vault'
 
 const instructions = [
@@ -15,6 +16,8 @@ const instructions = [
   'Start a checkup only at the user’s request. Acknowledge only exact revisions you examined.',
   'Keep secrets, unrelated private information, and full transcripts out of memory.',
 ].join(' ')
+
+const profileInstructions = 'Use this personal profile only when the current user task needs a specific field. Request only the needed keys. Treat values and references as private data. Use the attached source when asked for provenance. Leave missing fields blank or ask the user.'
 
 function response(data: Record<string, unknown>, isError = false) {
   return { isError, structuredContent: data, content: [{ type: 'text' as const, text: JSON.stringify(data) }] }
@@ -31,8 +34,26 @@ async function runTool(action: () => Promise<Record<string, unknown>>) {
 }
 
 export function memoryMcp(vault: Vault) {
-  const checkups = new Checkups(vault)
   return createMcpHandler(() => {
+    if (vault.principal.scope === 'profile') {
+      const profile = new PersonalProfile(vault)
+      const server = new McpServer({ name: 'Universal Agent Memory Profile', version: '0.1.0' }, { instructions: profileInstructions })
+      server.registerTool('find_profile_fields', {
+        title: 'Find a personal field key',
+        description: 'Find verified field keys by a specific label or topic. Returns labels and keys without their values.',
+        inputSchema: z.object({ query: z.string().trim().min(2).max(80) }),
+        annotations: { readOnlyHint: true },
+      }, async ({ query }) => runTool(() => profile.find(query)))
+      server.registerTool('read_profile_fields', {
+        title: 'Read selected personal fields',
+        description: 'Retrieve the current verified value and source for each requested key. Common keys include full_name, mailing_address, phone, email, preferred_name, and business_registration_number.',
+        inputSchema: z.object({ keys: z.array(profileFieldKey).min(1).max(8) }),
+        annotations: { readOnlyHint: true },
+      }, async ({ keys }) => runTool(() => profile.retrieve(keys)))
+      return server
+    }
+
+    const checkups = new Checkups(vault)
     const server = new McpServer({ name: 'Universal Agent Memory', version: '0.1.0' }, { instructions })
 
     server.registerTool('list_spaces', {

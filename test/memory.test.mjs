@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readdir, readFile } from 'node:fs/promises'
 import { after, before, test } from 'node:test'
+import { strFromU8, unzipSync } from 'fflate'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { memoryBundle } from '../scripts/bundle.mjs'
 import { fixtureSql, makeFixture } from '../scripts/fixture.mjs'
@@ -270,6 +271,95 @@ test('replaces and revokes hosted credentials while preserving their selected sp
   assert.equal((await post('revoke_connection', target)).status, 303)
   assert.equal((await mcp(replacement, 'list_spaces')).status, 401)
   assert.equal((await post('replace_connection', target)).status, 404)
+})
+
+test('limits profile keys to verified fields and keeps project, personal note, and account access separate', async () => {
+  const origin = 'http://127.0.0.1:8787'
+  const cookie = (client) => ({ Cookie: `uam_trial=${fixture.clients[client].token}` })
+  const post = (client, space, intent, fields = {}) => memory.fetch(origin + '/vault/action', {
+    method: 'POST', headers: { ...cookie(client), Origin: origin }, redirect: 'manual',
+    body: new URLSearchParams({ space, intent, ...fields }),
+  })
+  const setup = async (client, project) => {
+    const response = await post(client, project, 'create_profile_space')
+    assert.equal(response.status, 303)
+    const space = new URL(response.headers.get('Location'), origin).searchParams.get('space')
+    assert.ok(space && space !== project)
+    return space
+  }
+  const issue = async (client, space, scope) => {
+    const response = await post(client, space, 'create_connection', { label: `Profile check ${client} ${scope}`, access: 'read', scope })
+    assert.equal(response.status, 200)
+    const token = (await response.text()).match(/value="(uam_[a-zA-Z0-9_-]{43})"/)?.[1]
+    assert.ok(token)
+    return token
+  }
+  const rpc = (token, method, params = {}, id = 71) => memory.fetch(origin + '/mcp', {
+    method: 'POST', headers: { ...jsonHeaders, Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+  })
+  const invoke = async (token, name, args) => wire(await rpc(token, 'tools/call', { name, arguments: args }), 71)
+  const retrieve = async (token, keys) => (await invoke(token, 'read_profile_fields', { keys })).result.structuredContent.fields
+  const [personal, repeated] = await Promise.all([setup('owner', fixture.space), setup('owner', fixture.space)])
+  assert.equal(repeated, personal)
+  const otherPersonal = await setup('secondOwner', fixture.otherSpace)
+  assert.notEqual(otherPersonal, personal)
+  const key = 'business_registration_number'
+  const source = 'https://registry.example.invalid/fictional/sample'
+  const draft = { key, label: 'Business registration number', value: 'FICTIONAL-REG-0123',
+    source_label: 'Fictional register', source_url: source, revision: '0' }
+  assert.equal((await post('owner', fixture.space, 'create_connection', { label: 'Wrong space', access: 'read', scope: 'profile' })).status, 404)
+  assert.equal((await post('owner', personal, 'create_connection', { label: 'Wrong access', access: 'write', scope: 'profile' })).status, 400)
+  assert.equal((await post('owner', personal, 'save_profile_field', draft)).status, 303)
+  assert.equal((await post('owner', personal, 'save_profile_field', { key: 'phone', label: 'Phone', value: '555-0102', revision: '0' })).status, 303)
+  const profile = await issue('owner', personal, 'profile')
+  const notes = await issue('owner', personal, 'memory')
+  const project = fixture.clients.codex.token
+  const { result: profileTools } = await wire(await rpc(profile, 'tools/list'), 71)
+  assert.deepEqual(profileTools.tools.map(({ name }) => name).sort(), ['find_profile_fields', 'read_profile_fields'])
+  for (const token of [notes, project]) {
+    const { result } = await wire(await rpc(token, 'tools/list'), 71)
+    assert.ok(result.tools.every(({ name }) => !name.includes('profile')))
+    const denied = await invoke(token, 'read_profile_fields', { keys: [key] })
+    assert.ok(denied.error || denied.result?.isError)
+  }
+  assert.deepEqual(await retrieve(profile, [key, 'phone']), [])
+  const verify = (client, space, revision, verified = 'yes') => post(client, space, 'verify_profile_field', { key, revision, verified })
+  assert.equal((await verify('owner', personal, '1')).status, 303)
+  assert.equal((await post('secondOwner', otherPersonal, 'save_profile_field', { ...draft, value: 'FICTIONAL-SECOND-01' })).status, 303)
+  assert.equal((await verify('secondOwner', otherPersonal, '1')).status, 303)
+  assert.equal((await verify('secondOwner', personal, '2')).status, 404)
+  const otherProfile = await issue('secondOwner', otherPersonal, 'profile')
+  assert.equal((await retrieve(otherProfile, [key]))[0].value, 'FICTIONAL-SECOND-01')
+  const [verified, ...extra] = await retrieve(profile, [key, 'phone'])
+  assert.equal(verified.value, draft.value)
+  assert.equal(verified.revision, 2)
+  assert.deepEqual(verified.sources, [{ label: 'Fictional register', url: source }])
+  assert.deepEqual(extra, [])
+  assert.deepEqual((await invoke(profile, 'find_profile_fields', { query: 'registration' })).result.structuredContent.fields,
+    [{ key, label: draft.label }])
+  const personalSearch = await invoke(notes, 'search_memory', { space_id: personal, query: 'FICTIONAL-REG-0123' })
+  assert.deepEqual(personalSearch.result.structuredContent.records, [])
+
+  const corrected = 'FICTIONAL-REG-0456'
+  assert.equal((await post('owner', personal, 'save_profile_field', { ...draft, value: corrected, revision: '2' })).status, 303)
+  assert.deepEqual(await retrieve(profile, [key]), [])
+  assert.equal((await verify('owner', personal, '2')).status, 409)
+  assert.equal((await verify('owner', personal, '3')).status, 303)
+  assert.equal((await retrieve(profile, [key]))[0].value, corrected)
+
+  const download = (client, space) => memory.fetch(`${origin}/vault/export?space=${space}`, { headers: cookie(client) })
+  const zip = unzipSync(new Uint8Array(await (await download('owner', personal)).arrayBuffer()))
+  const manifest = JSON.parse(strFromU8(zip['manifest.json']))
+  assert.match(strFromU8(zip[manifest.profile.find(({ field_key }) => field_key === key).filename]), /FICTIONAL-REG-0456/)
+  const projectZip = unzipSync(new Uint8Array(await (await download('owner', fixture.space)).arrayBuffer()))
+  assert.equal(JSON.parse(strFromU8(projectZip['manifest.json'])).profile, undefined)
+  assert.equal((await download('secondOwner', personal)).status, 404)
+  assert.equal((await verify('owner', personal, '4', 'no')).status, 303)
+  assert.deepEqual(await retrieve(profile, [key]), [])
+  const { id } = await database.prepare('SELECT id FROM connections WHERE vault_id = ? AND scope = ?').bind(fixture.vault, 'profile').first()
+  assert.equal((await post('owner', personal, 'revoke_connection', { scope: 'profile', connection: id })).status, 303)
+  assert.equal((await rpc(profile, 'tools/list')).status, 401)
 })
 
 test('authenticates both protocol envelopes and rejects expired credentials', async () => {

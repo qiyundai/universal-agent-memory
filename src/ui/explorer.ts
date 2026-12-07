@@ -8,9 +8,11 @@ import { json, readBody, RequestTooLarge } from '../http'
 import { markdownParser } from '../markdown'
 import { createHostedVault, hasOwnerInvite } from '../onboarding'
 import { OwnerVault } from '../owner'
-import { authenticate, authenticateOwner, requireSpace, Vault } from '../vault'
+import { PersonalProfile, profileDraft, profileFieldKey } from '../profile'
+import { authenticate, authenticateOwner, requireSpace, type ConnectionScope, Vault } from '../vault'
 import {
-  connectionsPage, detail, document, editor, html, loginPage, ownerSetupPage, recordList, reviewPage, shell, vaultUrl,
+  connectionsPage, createProfilePage, detail, document, editor, html, loginPage, ownerSetupPage,
+  profileEditor, profilePage, recordList, reviewPage, shell, vaultUrl,
   type VaultPage,
 } from './views'
 import tokensCss from './tokens.css'
@@ -22,6 +24,7 @@ const sessionCookie = 'uam_trial'
 const csp = "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 const allowedStatus = z.enum(['all', 'active', 'proposed', 'approved', 'superseded', 'archived'])
 const projectName = z.string().trim().min(1, 'Enter a project name.').max(80, 'Use 80 characters or fewer.')
+const connectionScope = z.enum(['memory', 'profile']).default('memory')
 
 markdownParser.renderer.rules.image = (tokens, index) => html(tokens[index]?.content)
 
@@ -94,8 +97,50 @@ async function ownerSetup(request: Request, db: D1Database, email: string) {
   return page(loginPage(false), 401)
 }
 
-async function workspacePage(owner: OwnerVault, space: string, view: VaultPage, local: boolean) {
-  return page(shell(owner.vault.principal, space, await owner.fileTree(space), view, local))
+async function workspacePage(owner: OwnerVault, space: string, view: VaultPage, local: boolean, status = 200) {
+  return page(shell(owner.vault.principal, space, await owner.fileTree(space), view, local), status)
+}
+
+async function connectionView(owner: OwnerVault, space: string, scope: ConnectionScope, local: boolean, token?: string) {
+  const profile = scope === 'profile'
+  if (profile) await new PersonalProfile(owner.vault).requireOwnerSpace(space)
+  const spaceName = owner.vault.principal.spaces.find((grant) => grant.id === space)?.title ?? 'Space'
+  return workspacePage(owner, space, {
+    view: profile ? 'profile' : 'connections', title: profile ? 'Profile keys' : 'Connections',
+    content: connectionsPage(space, spaceName, await owner.connections(space, scope), token, scope),
+  }, local)
+}
+
+async function saveProfileField(owner: OwnerVault, space: string, fields: URLSearchParams, local: boolean) {
+  const profile = new PersonalProfile(owner.vault)
+  await profile.requireOwnerSpace(space)
+  const expected = z.int().min(0).max(Number.MAX_SAFE_INTEGER - 1).parse(Number(fields.get('revision') ?? '-1'))
+  const draft = {
+    key: fields.get('key') ?? '', label: fields.get('label') ?? '', value: fields.get('value') ?? '',
+    sourceLabel: fields.get('source_label') ?? '', sourceUrl: fields.get('source_url') ?? '',
+  }
+  const parsed = profileDraft.safeParse(draft)
+  if (!parsed.success) {
+    const history = expected > 0 ? await profile.history(space, profileFieldKey.parse(draft.key)) : []
+    if (expected > 0 && history[0]?.revision !== expected) {
+      throw new VaultError('revision_conflict', 'Open the latest profile field before saving.')
+    }
+    const errors = Object.fromEntries(parsed.error.issues.map((issue) => [String(issue.path[0]), issue.message]))
+    return workspacePage(owner, space, { view: 'profile', title: 'Edit profile field',
+      content: profileEditor(space, { draft, history, errors }) }, local, 400)
+  }
+  await profile.save(space, parsed.data, expected)
+  return redirect(vaultUrl({ space, view: 'profile', field: parsed.data.key }))
+}
+
+async function profileView(owner: OwnerVault, workspace: string, params: URLSearchParams, local: boolean) {
+  const profile = new PersonalProfile(owner.vault)
+  const space = await profile.space()
+  if (!space) return workspacePage(owner, workspace, { view: 'profile', title: 'Personal profile', content: createProfilePage(workspace) }, local)
+  const requested = params.get('field')
+  const content = requested !== null ? profileEditor(space.id, { history: await profile.history(space.id, profileFieldKey.parse(requested)) })
+    : params.has('new') ? profileEditor(space.id, {}) : profilePage(space.id, await profile.list(space.id))
+  return workspacePage(owner, space.id, { view: 'profile', title: 'Personal profile', content }, local)
 }
 
 async function ownerAction(request: Request, owner: OwnerVault, local: boolean) {
@@ -105,6 +150,17 @@ async function ownerAction(request: Request, owner: OwnerVault, local: boolean) 
   requireSpace(vault.principal, space, true)
   const spaceName = vault.principal.spaces.find((grant) => grant.id === space)?.title ?? 'Project'
   const intent = fields.get('intent')
+  if (intent === 'create_profile_space') {
+    const personal = await new PersonalProfile(vault).createSpace()
+    return redirect(vaultUrl({ space: personal, view: 'profile' }))
+  }
+  if (intent === 'save_profile_field') return saveProfileField(owner, space, fields, local)
+  if (intent === 'verify_profile_field') {
+    const key = profileFieldKey.parse(fields.get('key'))
+    const verified = z.enum(['yes', 'no']).parse(fields.get('verified')) === 'yes'
+    await new PersonalProfile(vault).verify(space, key, revisionNumber.parse(Number(fields.get('revision'))), verified)
+    return redirect(vaultUrl({ space, view: 'profile', field: key }))
+  }
   if (intent === 'create') {
     const created = await vault.create(createRecord.parse({
       space_id: space, type: fields.get('type'), path: fields.get('path'), title: fields.get('title'),
@@ -115,18 +171,19 @@ async function ownerAction(request: Request, owner: OwnerVault, local: boolean) 
   if (intent === 'create_connection') {
     const label = z.string().trim().min(1).max(80).parse(fields.get('label'))
     const access = z.enum(['read', 'write']).parse(fields.get('access'))
-    const token = await owner.createConnection(space, label, access)
-    return workspacePage(owner, space, { view: 'connections', title: 'Connections',
-      content: connectionsPage(space, spaceName, await owner.connections(space), token) }, local)
+    const scope = connectionScope.parse(fields.get('scope') ?? undefined)
+    const token = await owner.createConnection(space, label, access, scope)
+    return connectionView(owner, space, scope, local, token)
   }
   if (intent === 'replace_connection') {
-    const token = await owner.replaceConnection(space, recordId.parse(fields.get('connection')))
-    return workspacePage(owner, space, { view: 'connections', title: 'Connections',
-      content: connectionsPage(space, spaceName, await owner.connections(space), token) }, local)
+    const scope = connectionScope.parse(fields.get('scope') ?? undefined)
+    const token = await owner.replaceConnection(space, recordId.parse(fields.get('connection')), scope)
+    return connectionView(owner, space, scope, local, token)
   }
   if (intent === 'revoke_connection') {
-    await owner.revokeConnection(space, recordId.parse(fields.get('connection')))
-    return redirect(vaultUrl({ space, view: 'connections' }))
+    const scope = connectionScope.parse(fields.get('scope') ?? undefined)
+    await owner.revokeConnection(space, recordId.parse(fields.get('connection')), scope)
+    return redirect(vaultUrl({ space, view: 'connections', scope: scope === 'profile' ? scope : undefined }))
   }
   if (intent === 'start_review') {
     const checkup = await new Checkups(vault).start(space, recordId.parse(fields.get('delegate')))
@@ -183,6 +240,7 @@ async function ownerView(url: URL, owner: OwnerVault, local: boolean) {
   const space = vault.principal.spaces.find((grant) => grant.id === spaceId)
   if (!space) return notice('Choose a space available to this owner.', 404)
   const view = params.get('view') ?? 'files'
+  if (view === 'profile') return profileView(owner, space.id, params, local)
   if (view === 'review') {
     const sessionId = params.get('session')
     const [issues, connections, overview, session] = await Promise.all([
@@ -199,8 +257,7 @@ async function ownerView(url: URL, owner: OwnerVault, local: boolean) {
       content: reviewPage(space.id, issues, connections, overview, prompt) }, local)
   }
   if (view === 'connections') {
-    return workspacePage(owner, space.id, { view: 'connections', title: 'Connections',
-      content: connectionsPage(space.id, space.title, await owner.connections(space.id)) }, local)
+    return connectionView(owner, space.id, connectionScope.parse(params.get('scope') ?? undefined), local)
   }
   const folder = (params.get('folder') ?? '').slice(0, 240)
   if (view === 'new') return workspacePage(owner, space.id, { view: 'files', title: 'New note', folder,

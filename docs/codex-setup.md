@@ -27,6 +27,8 @@ Use ordinary project prompts after setup. Codex should find relevant current fac
 
 To refresh the project guidance, generate the blocks again and replace the previous guidance section. To rotate a key, replace it in the vault, update the launch environment, and start a new Codex session. To disconnect, set `enabled = false` in the generated server table, remove the guidance section, and revoke the key in the vault.
 
+The [personal profile setup](personal-profile.md) adds a separate read-only connection for verified form details and preferences.
+
 ## Fictional trial results
 
 On December 7, 2026, six fresh sessions in Codex CLI `0.174.0-alpha.17` used the generated configuration and project instructions after trusting a temporary project once. The vault ran on loopback. Codex’s own Memories, external apps, and web search were disabled for this test.

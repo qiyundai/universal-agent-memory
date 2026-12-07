@@ -195,6 +195,7 @@
   .detail-section { border-block-start: var(--border-thin) solid var(--line); padding-block-start: var(--space-4); }
   .linked-notes { display: grid; gap: var(--space-2); border-inline-start: var(--border-thin) solid var(--line); padding-inline-start: var(--space-3); }
   .manage-file { padding-block-start: var(--space-2); }
+  .profile-value { white-space: pre-wrap; overflow-wrap: anywhere; }
   .details { display: grid; gap: var(--space-3); }
   .details dt { font-size: var(--text-small); color: var(--text-secondary); }
   .line-diff { overflow: auto; max-block-size: var(--code-height); border-block: var(--border-thin) solid var(--line); font-family: var(--font-code); font-size: var(--text-small); }

@@ -6,6 +6,7 @@ const { values } = parseArgs({
   options: {
     url: { type: 'string' },
     space: { type: 'string' },
+    profile: { type: 'boolean', default: false },
     part: { type: 'string' },
   },
 })
@@ -22,19 +23,20 @@ function vaultEndpoint(value) {
 
 async function main() {
   const result = z.uuid().safeParse(values.space)
-  if (!result.success) throw new Error('Supply the project’s vault space ID with --space.')
+  if (!result.success) throw new Error('Supply the vault space ID with --space.')
   if (values.part && !['config', 'guidance'].includes(values.part)) {
     throw new Error('Use --part config or --part guidance for a single block.')
   }
   const space = result.data.toLowerCase()
   const suffix = space.replaceAll('-', '')
-  const server = `uam_${suffix}`
-  const tokenEnv = `UAM_TOKEN_${suffix.toUpperCase()}`
+  const server = values.profile ? `uam_p_${suffix}` : `uam_${suffix}`
+  const tokenEnv = values.profile ? `UAM_PROFILE_TOKEN_${suffix.toUpperCase()}` : `UAM_TOKEN_${suffix.toUpperCase()}`
   const config = `[mcp_servers.${server}]
 url = ${JSON.stringify(vaultEndpoint(values.url))}
 bearer_token_env_var = ${JSON.stringify(tokenEnv)}
 enabled = true`
-  const template = await readFile(new URL('../integrations/codex/project-memory.md', import.meta.url), 'utf8')
+  const guidanceFile = values.profile ? 'personal-profile.md' : 'project-memory.md'
+  const template = await readFile(new URL(`../integrations/codex/${guidanceFile}`, import.meta.url), 'utf8')
   const guidance = template.replace('{{server}}', server).replace('{{space}}', space).trimEnd()
   if (values.part) {
     console.log(values.part === 'config' ? config : guidance)
