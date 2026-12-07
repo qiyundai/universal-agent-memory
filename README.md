@@ -33,6 +33,7 @@ The one-time project setup lets Codex recall and save memory during ordinary wor
 - Create and edit Markdown, approve decisions, rename or move files, inspect history, restore an older revision, and export a portable ZIP. Source links, writer, and revision are visible on each file.
 - Link a note using a relative Markdown link or a vault-relative wikilink. For example, a note in `notes/` can link to `[Project state](../state.md)`. Related notes and backlinks appear on the file. Agents can propose a typed relationship for the owner to review.
 - Link directly to a connected Notion page using its Notion URL. Open **Memory Checkup** to find unresolved links in the project. When the owner accepts a supersession, agent search and related notes lead to the current record. Both records remain available through the supersession history.
+- Filter the library by space, tag, status, recency, and pending review. A flagged note links to the revision that was recorded with the evidence, where the owner can resolve, defer, or dismiss the issue.
 - Issue a read-only or writable key for the selected space in Connections. The key is shown once. Revoke it from the same screen.
 
 ## Verification

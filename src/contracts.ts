@@ -16,6 +16,8 @@ export const sourceReference = z.object({
 })
 export const sources = z.array(sourceReference).max(12)
 export const title = z.string().trim().min(1).max(160)
+export const recordTags = z.array(z.string().trim().min(1).max(40).regex(/^[^,\x00-\x1f]+$/)).max(12)
+  .transform((values) => [...new Map(values.map((tag) => [tag.toLowerCase(), tag])).values()])
 export const markdown = z.string().max(24_000)
 export const shortText = z.string().trim().min(1).max(400)
 
@@ -26,6 +28,7 @@ export const createRecord = z.object({
   type: recordType,
   markdown,
   sources: sources.default([]),
+  tags: recordTags.default([]),
 })
 
 export const recordPatch = z.object({
@@ -33,6 +36,7 @@ export const recordPatch = z.object({
   title: title.optional(),
   markdown: markdown.optional(),
   sources: sources.optional(),
+  tags: recordTags.optional(),
 }).refine((patch) => Object.values(patch).some((value) => value !== undefined),
   'Provide at least one field to update.')
 

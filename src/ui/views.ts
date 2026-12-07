@@ -1,5 +1,5 @@
 import { markdownParser } from '../markdown'
-import type { OwnerVault, Listing, TreeFile } from '../owner'
+import type { OwnerVault, LibraryFilters, Listing, TreeFile } from '../owner'
 import type { ConnectionScope, Principal, Vault } from '../vault'
 import type { PersonalProfile, profileDraft } from '../profile'
 import type { z } from 'zod'
@@ -33,6 +33,7 @@ function icon(name: keyof typeof icons) {
 type ViewedRecord = Awaited<ReturnType<Vault['read']>>
 type LinkView = Awaited<ReturnType<typeof recordRelationships>>
 type History = Awaited<ReturnType<OwnerVault['history']>>
+type ReviewIssues = Awaited<ReturnType<OwnerVault['issues']>>
 
 export function html(value: unknown): string {
   return String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
@@ -160,7 +161,7 @@ function fileMenu(space: string, files: TreeFile[], selectedPath = '', selectedR
       const label = folderName(path, sourceNames)
       return `<li><details${open ? ' open' : ''}><summary class="tree-folder">${html(label)}${icon('chevron')}</summary>
         <ul class="tree-list tree-children" role="list">
-          <li><a class="tree-file folder-browse" href="${html(vaultUrl({ space, folder: path }))}" aria-label="Browse ${html(label)} folder"${selected ? ' aria-current="page"' : ''}>Browse folder</a></li>
+          <li><a class="tree-file folder-browse" href="${html(vaultUrl({ space, folder: path }))}" aria-label="Browse folder ${html(label)}"${selected ? ' aria-current="page"' : ''}>Browse folder</a></li>
           ${entries(children, path)}
         </ul></details></li>`
     }).join('')
@@ -188,9 +189,9 @@ export function shell(principal: Principal, spaceId: string, files: TreeFile[], 
     `<a class="nav-link" href="${html(vaultUrl({ space: spaceId, view: key }))}"${view === key ? ' aria-current="page"' : ''}>${label}</a>`).join('')
   const leading = `<button class="button button-icon tree-toggle" type="button" id="tree-toggle" aria-controls="file-tree" aria-label="Hide file tree" aria-expanded="true" title="Hide file tree">${icon('tree')}</button>`
   const trailing = `<div class="row masthead-actions">
-    <a id="search-toggle" class="button search-trigger" href="${html(vaultUrl({ space: spaceId }))}#query" aria-label="Find a file">
-      ${icon('search')}<span class="toolbar-label">Find a file</span><kbd class="toolbar-key">Ctrl K</kbd></a>
-    <details class="space-menu"><summary class="button" aria-label="Spaces and vault tools">${icon('folder')}<span class="toolbar-label">${html(spaceName)}</span>${icon('chevron')}</summary>
+    <a id="search-toggle" class="button search-trigger" href="${html(vaultUrl({ space: spaceId }))}#query" aria-label="Find a file Ctrl K" aria-keyshortcuts="Control+K Meta+K">
+      ${icon('search')}<span class="toolbar-label">Find a file</span> <kbd class="toolbar-key" aria-hidden="true">Ctrl K</kbd></a>
+    <details class="space-menu"><summary class="button" aria-label="${html(spaceName)} spaces and vault tools">${icon('folder')}<span class="toolbar-label">${html(spaceName)}</span>${icon('chevron')}</summary>
       <div class="space-menu-items stack-tight">
         <nav aria-label="Spaces"><ul class="nav-links" role="list">${spaces}</ul></nav>
         <nav aria-label="Vault tools">${tools}</nav>
@@ -233,44 +234,73 @@ export function recordList(options: {
   space: string
   name: string
   folder: string
-  query: string
-  status: string
+  filters: LibraryFilters
+  spaces: Principal['spaces']
   page: number
   records: Listing[]
   folders: string[]
+  tags: string[]
   next: boolean
   sourceNames?: ReadonlyMap<string, string>
 }) {
-  const { space, name, folder, query, status, page, records, folders, next, sourceNames } = options
+  const { space, name, folder, filters, spaces, page, records, folders, tags, next, sourceNames } = options
+  const { query, status, tag, days, pending } = filters
   const rows = records.map((record) => `<li class="library-file">
     <a class="file-link" href="${html(vaultUrl({ space, record: record.id }))}">
       <span class="file-icon">${icon(record.type === 'decision' ? 'decision' : 'file')}</span>
       <span class="stack-tight"><strong>${html(record.title)}</strong><span class="identifier">${html(record.path)}</span></span>
     </a>
-    <div class="file-meta row">${badge(record.status)}<span>${html(record.writer)}</span>${when(record.updated_at)}</div>
+    <div class="file-meta row">${badge(record.status)}
+      ${record.pending_review ? '<span class="tag tag-proposed">Pending review</span>' : ''}
+      <span>${html(record.writer)}</span>${when(record.updated_at)}</div>
   </li>`).join('')
-  const filters = [`<option value="all"${status === 'all' ? ' selected' : ''}>All statuses</option>`,
+  const statusesList = [`<option value="all"${status === 'all' ? ' selected' : ''}>All statuses</option>`,
     ...Object.entries(statuses).filter(([key]) => key !== 'open' && key !== 'deferred').map(([key, label]) =>
       `<option value="${key}"${status === key ? ' selected' : ''}>${label}</option>`)].join('')
   const folderLinks = folders.map((path) => `<li><a class="nav-link folder-link" href="${html(vaultUrl({ space, folder: path }))}">${icon('folder')}${html(folderName(path, sourceNames))}</a></li>`).join('')
+  const filterTags = tag && !tags.includes(tag) ? [tag, ...tags] : tags
+  const filterParams = { space, folder, q: query, status, tag, days: days || undefined, pending: pending ? 'yes' : undefined }
   const connectedFolder = folder === 'connected' || folder.startsWith('connected/')
   return `<div class="library stack">${breadcrumbs(space, name, folder, sourceNames)}
     <div class="row row-spread"><h1 class="view-title">${html(folderName(folder, sourceNames) || name)}</h1>
       <div class="row">${link('Export project', `/vault/export?space=${encodeURIComponent(space)}`, 'button')}
       ${connectedFolder ? '' : link('New note', vaultUrl({ space, folder, view: 'new' }), 'button button-primary')}</div>
     </div>
-    <search><form class="row library-filter" action="/vault" method="get">
-      ${input('space', space)}${input('folder', folder)}
-      <label for="query" class="sr-only">Search notes</label>
-      <input class="input" type="search" name="q" id="query" placeholder="Search notes" value="${html(query)}">
-      <label for="status" class="sr-only">Record status</label><select class="input" id="status" name="status">${filters}</select>
-      <button class="button" type="submit">Search</button>
+    <search><form class="stack-tight" action="/vault" method="get">
+      ${input('folder', folder)}${input('folder_space', space)}
+      <div class="row library-filter">
+        <label for="query" class="sr-only">Search notes</label>
+        <input class="input" type="search" name="q" id="query" placeholder="Search notes" value="${html(query)}">
+        <button class="button" type="submit">Search</button>
+      </div>
+      <details${status !== 'all' || tag || days || pending ? ' open' : ''}>
+        <summary class="button button-quiet">Filters</summary>
+        <fieldset class="form-options stack-tight">
+          <legend class="sr-only">Filter notes</legend>
+          <div class="row">
+            <div class="field"><label for="filter-space">Space</label>
+              <select class="input" id="filter-space" name="space">${spaces.map((grant) =>
+                `<option value="${html(grant.id)}"${grant.id === space ? ' selected' : ''}>${html(grant.title)}</option>`).join('')}</select></div>
+            <div class="field"><label for="filter-tag">Tag</label>
+              <select class="input" id="filter-tag" name="tag"><option value="">Any tag</option>${filterTags.map((item) =>
+                `<option value="${html(item)}"${tag === item ? ' selected' : ''}>${html(item)}</option>`).join('')}</select></div>
+            <div class="field"><label for="filter-status">Status</label>
+              <select class="input" id="filter-status" name="status">${statusesList}</select></div>
+            <div class="field"><label for="filter-days">Updated</label>
+              <select class="input" id="filter-days" name="days">${[0, 7, 30, 90].map((value) =>
+                `<option value="${value}"${value === days ? ' selected' : ''}>${value ? 'Past ' + value + ' days' : 'Any time'}</option>`).join('')}</select></div>
+          </div>
+          <label class="row"><input type="checkbox" name="pending" value="yes"${pending ? ' checked' : ''}> Pending review only</label>
+          <div class="row"><button class="button" type="submit">Apply filters</button>
+            ${link('Clear filters', vaultUrl({ space, folder, q: query }), 'button button-quiet')}</div>
+        </fieldset>
+      </details>
     </form></search>
     ${folderLinks ? `<nav aria-label="Folders"><ul class="folder-grid" role="list">${folderLinks}</ul></nav>` : ''}
     ${rows ? `<ul class="library-files" role="list" aria-label="Files">${rows}</ul>` : '<p class="quiet">No matching notes.</p>'}
     <nav class="row" aria-label="File pages and export">
-      ${page > 0 ? link('Previous', vaultUrl({ space, folder, q: query, status, page: page - 1 }), 'button') : ''}
-      ${next ? link('Next', vaultUrl({ space, folder, q: query, status, page: page + 1 }), 'button') : ''}
+      ${page > 0 ? link('Previous', vaultUrl({ ...filterParams, page: page - 1 }), 'button') : ''}
+      ${next ? link('Next', vaultUrl({ ...filterParams, page: page + 1 }), 'button') : ''}
       ${link('Export entire vault', '/vault/export', 'button')}
     </nav></div>`
 }
@@ -285,6 +315,9 @@ export function editor(space: string, name: string, folder: string, record?: Vie
       <label class="field" for="note-title">Title<input class="input" id="note-title" name="title" required maxlength="160" value="${html(record?.title)}"></label>
       <label class="field" for="path">Markdown path<input class="input" id="path" name="path" required maxlength="240" value="${html(record?.path ?? (folder ? `${folder}/` : ''))}" placeholder="notes/example.md"></label>
       ${record ? '' : `<label class="field" for="type">Type<select class="input" id="type" name="type">${recordTypes.map((type) => `<option value="${type}">${type}</option>`).join('')}</select></label>`}
+      <div class="field"><label for="note-tags">Tags</label><input class="input" id="note-tags" name="tags"
+        value="${html(record?.tags.join(', '))}" maxlength="505" aria-describedby="tag-hint">
+        <p class="quiet" id="tag-hint">Separate tags with commas.</p></div>
       <div class="field"><label for="markdown">Markdown</label><textarea class="input editor" id="markdown" name="markdown" rows="14" maxlength="24000">${html(record?.markdown)}</textarea></div>
       <div class="row"><button class="button button-primary" type="submit">${record?.status === 'approved' ? 'Save and approve' : 'Save note'}</button>
         ${link('Cancel', vaultUrl({ space, folder, record: record?.id }), 'button')}</div>
@@ -309,7 +342,24 @@ function differences(current: string, old: string) {
   </div>`
 }
 
-export function detail(name: string, record: ViewedRecord, graph: LinkView, revisions: History,
+function reviewIssues(items: ReviewIssues, space: string, record?: string) {
+  return `<ul class="review-list">${items.map((issue) => `<li class="stack-tight" id="issue-${html(issue.id)}">
+    <div class="row">${badge(issue.status)}<span class="quiet">${html(issue.kind.replaceAll('_', ' '))}</span></div>
+    <p>${html(issue.reason)}</p>
+    ${issue.affected_revisions.length ? `<ul class="linked-notes" role="list">${issue.affected_revisions.map((affected) => `<li>
+      ${link(affected.title + ' · Revision ' + affected.revision,
+        vaultUrl({ space, record: affected.id, view: 'history', previous: affected.revision }))}
+    </li>`).join('')}</ul>` : ''}
+    <div class="row">
+      ${action('Resolve', 'resolve_issue', { space, issue: issue.id, status: 'resolved', ...(record ? { record } : {}) })}
+      ${action('Defer', 'resolve_issue', { space, issue: issue.id, status: 'deferred', ...(record ? { record } : {}) })}
+      ${action('Dismiss', 'resolve_issue', { space, issue: issue.id, status: 'dismissed', ...(record ? { record } : {}) })}
+      ${record ? link('View in checkup', vaultUrl({ space, view: 'review' }) + '#issue-' + issue.id) : ''}
+    </div>
+  </li>`).join('')}</ul>`
+}
+
+export function detail(name: string, record: ViewedRecord, graph: LinkView, revisions: History, issues: ReviewIssues,
   showHistory: boolean, previous?: ViewedRecord) {
   const { id, space_id: space, title, status, revision } = record
   const origin = record.connected_from
@@ -345,11 +395,14 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
           ${!origin && status !== 'archived' && status !== 'superseded' ? `<a class="button button-quiet" href="${html(vaultUrl({ ...listing, view: 'edit' }))}">${icon('edit')}Edit note</a>` : ''}
           <button class="button button-quiet" type="button" id="details-toggle" aria-controls="record-details" aria-expanded="false" hidden>${icon('info')}Details</button>
           <noscript>${link('History and details', vaultUrl({ ...listing, view: 'history' }), 'button')}</noscript>
+          ${issues.length ? link('Pending review', vaultUrl({ ...listing, view: 'history' }) + '#record-issues', 'button button-quiet') : ''}
           ${status === 'proposed' ? action('Approve decision', 'approve', fields) : ''}
         </div>
       </header>
       ${previous ? `<div class="stack"><h2>Changes since revision ${previous.revision}</h2>
         ${differences(record.markdown, previous.markdown)}
+        <details class="stack-tight"><summary>Read revision ${previous.revision}</summary>
+          <div class="prose">${markdownParser.render(previous.markdown) || '<p class="quiet">This revision is empty.</p>'}</div></details>
         <div class="row">${origin ? '' : action('Restore this revision', 'restore', { ...fields, previous: previous.revision })}
           ${link('Back to file', vaultUrl(listing), 'button')}</div></div>` :
         `<div class="prose">${markdownParser.render(record.markdown) || '<p class="quiet">This note is empty.</p>'}</div>`}
@@ -362,6 +415,8 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
         </div>
       </div>
       ${group('outgoing', 'Related notes')}${group('incoming', 'Backlinks')}
+      ${issues.length ? `<section class="detail-section stack-tight" id="record-issues"><h3>Pending review</h3>
+        ${reviewIssues(issues, space, id)}</section>` : ''}
       ${supersessions ? `<section class="detail-section stack-tight"><h3>Supersession history</h3>
         <ul class="linked-notes" role="list">${supersessions}</ul></section>` : ''}
       ${graph.broken.length ? `<section class="detail-section stack-tight"><h3>Unresolved links</h3><ul>${graph.broken.map((path) => `<li class="identifier">${html(path)}</li>`).join('')}</ul></section>` : ''}
@@ -375,9 +430,9 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
         <div><dt>Last writer</dt><dd>${html(record.writer ?? 'Unknown')}</dd></div>
         <div><dt>Updated</dt><dd>${when(record.updated_at)}</dd></div>
         <div><dt>Record ID</dt><dd class="identifier">${html(record.id)}</dd></div>
+        ${record.tags.length ? `<div><dt>Tags</dt><dd>${html(record.tags.join(', '))}</dd></div>` : ''}
         ${origin ? `<div><dt>Source note</dt><dd>${origin.url ? link('Open in Notion', origin.url) : html(origin.path)}</dd></div>
-          <div><dt>Source updated</dt><dd>${when(origin.upstream_updated_at)}</dd></div>
-          ${origin.tags?.length ? `<div><dt>Tags</dt><dd>${html(origin.tags.join(', '))}</dd></div>` : ''}` : ''}
+          <div><dt>Source updated</dt><dd>${when(origin.upstream_updated_at)}</dd></div>` : ''}
         ${record.imported_from ? `<div><dt>Imported from</dt><dd>${html(record.imported_from.name)}${record.imported_from.format === 'memory_export' ? ` · Entry ${record.imported_from.entry}` : ''}</dd></div>
           <div><dt>Imported</dt><dd>${when(record.imported_from.imported_at)}</dd></div>` : ''}
       </dl></details>
@@ -395,7 +450,7 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
   </div>`
 }
 
-export function reviewPage(space: string, issues: Awaited<ReturnType<OwnerVault['issues']>>,
+export function reviewPage(space: string, issues: ReviewIssues,
   connections: Awaited<ReturnType<OwnerVault['connections']>>,
   overview: Awaited<ReturnType<OwnerVault['reviewOverview']>>, prompt?: string) {
   const choices = connections.filter((connection) => !connection.revoked_at && connection.expires_at > new Date().toISOString())
@@ -422,13 +477,7 @@ export function reviewPage(space: string, issues: Awaited<ReturnType<OwnerVault[
       </form>
     </section>
     <section class="panel panel-body stack"><h2>Review queue</h2>
-      ${issues.length ? `<ul class="review-list">${issues.map((issue) => `<li class="stack-tight">
-        <div class="row">${badge(issue.status)}<span class="quiet">${html(issue.kind.replaceAll('_', ' '))}</span></div>
-        <p>${html(issue.reason)}</p><div class="row">
-        ${action('Resolve', 'resolve_issue', { space, issue: issue.id, status: 'resolved' })}
-        ${action('Defer', 'resolve_issue', { space, issue: issue.id, status: 'deferred' })}
-        ${action('Dismiss', 'resolve_issue', { space, issue: issue.id, status: 'dismissed' })}
-      </div></li>`).join('')}</ul>` : '<p class="quiet">No open issues</p>'}
+      ${issues.length ? reviewIssues(issues, space) : '<p class="quiet">No open issues</p>'}
     </section>
     ${overview.broken.length ? `<section class="panel panel-body stack"><h2>Unresolved links</h2>
       <ul class="review-list">${overview.broken.map((item) => `<li>

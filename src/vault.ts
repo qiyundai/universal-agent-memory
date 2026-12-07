@@ -33,6 +33,7 @@ type RecordRow = {
   status: string
   markdown: string
   sources: string
+  tags: string
   revision: number
   created_at: string
   updated_at: string
@@ -105,10 +106,12 @@ export function requireSpace(principal: Principal, spaceId: string, write = fals
 }
 
 function toRecord(row: RecordRow) {
-  const { sources, linked_paths: _linkedPaths, import_fingerprint: _fingerprint, import_origin,
+  const { sources, tags, linked_paths: _linkedPaths, import_fingerprint: _fingerprint, import_origin,
     connected_source_id: _source, connected_note_id: _note, connected_origin, ...rest } = row
+  const origin = connected_origin ? publicOrigin(connected_origin) : undefined
   return { ...rest, sources: JSON.parse(sources) as SourceReference[],
-    ...(connected_origin ? { connected_from: publicOrigin(connected_origin) } : {}),
+    tags: origin?.tags ?? JSON.parse(tags) as string[],
+    ...(origin ? { connected_from: origin } : {}),
     ...(import_origin ? { imported_from: JSON.parse(import_origin) as ImportOrigin } : {}) }
 }
 
@@ -179,7 +182,7 @@ export class Vault {
     const historical = await this.db.prepare(`
       SELECT r.id, r.space_id, v.path, v.title, v.type, v.status, v.markdown, v.sources,
              v.revision, r.created_at, v.committed_at AS updated_at, v.writer_id, c.label AS writer, r.import_origin,
-             v.connected_origin
+             v.connected_origin, v.tags
       FROM revisions v
       JOIN records r ON r.id = v.record_id
       JOIN connections c ON c.id = v.writer_id
@@ -192,8 +195,8 @@ export class Vault {
   private insertRecord(input: z.infer<typeof createRecord>, now: string, imported?: ReviewedImport) {
     const statement = this.db.prepare(`
       INSERT INTO records (id, space_id, path, title, type, status, markdown, sources,
-                           revision, created_at, updated_at, writer_id, linked_paths, import_fingerprint, import_origin)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?
+                           revision, created_at, updated_at, writer_id, linked_paths, import_fingerprint, import_origin, tags)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?
       ${imported ? `WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.space_id = ? AND ${importMatch})` : ''}
       ON CONFLICT DO NOTHING
       RETURNING *
@@ -201,7 +204,7 @@ export class Vault {
     return statement.bind(crypto.randomUUID(), input.space_id, input.path, input.title, input.type,
       input.type === 'decision' ? 'proposed' : 'active', input.markdown, JSON.stringify(input.sources),
       now, now, this.principal.id, JSON.stringify(linkedPaths(input.markdown, input.path)),
-      imported?.fingerprint ?? null, imported ? JSON.stringify({ ...imported.origin, imported_at: now }) : null,
+      imported?.fingerprint ?? null, imported ? JSON.stringify({ ...imported.origin, imported_at: now }) : null, JSON.stringify(input.tags),
       ...(imported ? [input.space_id, imported.fingerprint, comparableMarkdown(input.markdown)] : []))
   }
 
@@ -251,13 +254,14 @@ export class Vault {
     const markdown = patch.markdown ?? current.markdown
     const next = await this.db.prepare(`
       UPDATE records
-      SET path = ?, title = ?, markdown = ?, sources = ?, revision = revision + 1,
+      SET path = ?, title = ?, markdown = ?, sources = ?, tags = ?, revision = revision + 1,
           updated_at = ?, writer_id = ?, linked_paths = ?
       WHERE id = ? AND space_id = ? AND revision = ?
         AND NOT EXISTS (SELECT 1 FROM records WHERE space_id = ? AND path = ? AND id <> ?)
       RETURNING *
     `).bind(path, patch.title ?? current.title, markdown,
-      JSON.stringify(patch.sources ?? current.sources), new Date().toISOString(), this.principal.id,
+      JSON.stringify(patch.sources ?? current.sources), JSON.stringify(patch.tags ?? current.tags),
+      new Date().toISOString(), this.principal.id,
       JSON.stringify(linkedPaths(markdown, path)),
       id, current.space_id, expectedRevision, current.space_id, path, id).first<RecordRow>()
     if (!next) {

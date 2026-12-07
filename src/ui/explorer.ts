@@ -27,6 +27,7 @@ import dmSans from './fonts/dm-sans.woff2'
 const sessionCookie = 'uam_trial'
 const csp = "default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 const allowedStatus = z.enum(['all', 'active', 'proposed', 'approved', 'superseded', 'archived'])
+const recentDays = z.union([z.literal(0), z.literal(7), z.literal(30), z.literal(90)])
 const projectName = z.string().trim().min(1, 'Enter a project name.').max(80, 'Use 80 characters or fewer.')
 const connectionScope = z.enum(['memory', 'profile']).default('memory')
 
@@ -185,6 +186,10 @@ async function saveImport(request: Request, owner: OwnerVault, local: boolean) {
   return workspacePage(owner, space, { view: 'import', title: 'Import finished', content: importResult(space, records, skipped) }, local)
 }
 
+function formTags(fields: URLSearchParams) {
+  return fields.get('tags')?.split(',').map((tag) => tag.trim()).filter(Boolean)
+}
+
 async function ownerAction(request: Request, owner: OwnerVault, local: boolean) {
   const { vault } = owner
   const fields = new URLSearchParams(await readBody(request, 200_000))
@@ -207,6 +212,7 @@ async function ownerAction(request: Request, owner: OwnerVault, local: boolean) 
     const created = await vault.create(createRecord.parse({
       space_id: space, type: fields.get('type'), path: fields.get('path'), title: fields.get('title'),
       markdown: fields.get('markdown') ?? '',
+      tags: formTags(fields),
     }))
     return redirect(vaultUrl({ space, record: created.id }))
   }
@@ -252,8 +258,11 @@ async function ownerAction(request: Request, owner: OwnerVault, local: boolean) 
     return redirect(vaultUrl({ space, view: 'review' }))
   }
   if (intent === 'resolve_issue') {
+    const record = fields.get('record') ? await vault.read(recordId.parse(fields.get('record'))) : undefined
+    if (record && record.space_id !== space) throw new VaultError('not_found', 'This file is unavailable in the space.')
     await owner.resolveIssue(space, recordId.parse(fields.get('issue')), issueStatus.parse(fields.get('status')))
-    return redirect(vaultUrl({ space, view: 'review' }))
+    return redirect(record ? vaultUrl({ space, record: record.id, view: 'history' }) + '#record-issues'
+      : vaultUrl({ space, view: 'review' }))
   }
   const id = recordId.parse(fields.get('record'))
   const record = await vault.read(id)
@@ -269,6 +278,7 @@ async function ownerAction(request: Request, owner: OwnerVault, local: boolean) 
     case 'save':
       await vault.update(id, revision, recordPatch.parse({
         path: fields.get('path'), title: fields.get('title'), markdown: fields.get('markdown') ?? '',
+        tags: formTags(fields),
       }), true)
       break
     case 'approve':
@@ -319,7 +329,8 @@ async function ownerView(url: URL, owner: OwnerVault, local: boolean) {
   if (view === 'connections') {
     return connectionView(owner, space.id, connectionScope.parse(params.get('scope') ?? undefined), local)
   }
-  const folder = (params.get('folder') ?? '').slice(0, 240)
+  const folderSource = params.get('folder_space')
+  const folder = folderSource && folderSource !== space.id ? '' : (params.get('folder') ?? '').slice(0, 240)
   if (view === 'new') return workspacePage(owner, space.id, { view: 'files', title: 'New note', folder,
     content: editor(space.id, space.title, folder) }, local)
   const recordIdParam = params.get('record')
@@ -333,23 +344,29 @@ async function ownerView(url: URL, owner: OwnerVault, local: boolean) {
         content: editor(space.id, space.title, recordFolder, record) }, local)
     }
     const previous = params.get('previous')
-    const [graph, history, old] = await Promise.all([
+    const [graph, history, old, issues] = await Promise.all([
       recordRelationships(vault, record.id),
       owner.history(record.id),
       previous && view === 'history' ? vault.read(record.id, revisionNumber.parse(Number(previous))) : undefined,
+      owner.issues(space.id, record.id),
     ])
     return workspacePage(owner, space.id, { view: 'files', title: record.title, folder: recordFolder, record: record.id,
-      content: detail(space.title, record, graph, history, view === 'history' && !previous, old) }, local)
+      content: detail(space.title, record, graph, history, issues, view === 'history' && !previous, old) }, local)
   }
-  const query = (params.get('q') ?? '').trim().slice(0, 200)
-  const status = allowedStatus.catch('all').parse(params.get('status'))
+  const filters = {
+    query: (params.get('q') ?? '').trim().slice(0, 200),
+    status: allowedStatus.catch('all').parse(params.get('status')),
+    tag: (params.get('tag') ?? '').trim().slice(0, 160),
+    days: recentDays.catch(0).parse(Number(params.get('days'))),
+    pending: params.get('pending') === 'yes',
+  }
   const pageNumber = z.int().min(0).max(10_000).catch(0).parse(Number(params.get('page')))
-  const listing = await owner.listing(space.id, folder, query, status, pageNumber)
+  const listing = await owner.listing(space.id, folder, filters, pageNumber)
   const sourceNames = folder === 'connected' || folder.startsWith('connected/')
     ? new Map((await new NoteSources(vault).list(space.id)).map((source) => ['connected/' + source.id, source.label]))
     : undefined
   return workspacePage(owner, space.id, { view: 'files', title: space.title, folder, content: recordList({
-    ...listing, space: space.id, name: space.title, folder, query, status, page: pageNumber, sourceNames,
+    ...listing, space: space.id, name: space.title, folder, filters, page: pageNumber, sourceNames, spaces: vault.principal.spaces,
   }) }, local)
 }
 

@@ -1,4 +1,5 @@
 import { zipSync, strToU8 } from 'fflate'
+import { affectedRevisionsSql, type AffectedRevision } from './checkups'
 import { VaultError } from './contracts'
 import { newConnectionKey, requireSpace, type ConnectionScope, type Vault } from './vault'
 import { linkedPaths } from './markdown'
@@ -15,6 +16,7 @@ export type Listing = {
   revision: number
   updated_at: string
   writer: string
+  pending_review: number
 }
 
 export type TreeFile = Pick<Listing, 'id' | 'path' | 'title' | 'type'> & {
@@ -22,8 +24,16 @@ export type TreeFile = Pick<Listing, 'id' | 'path' | 'title' | 'type'> & {
   source_label: string | null
 }
 
-type OwnerEntry = Listing & { markdown: string; sources: string }
+type OwnerEntry = Omit<Listing, 'pending_review'> & { markdown: string; sources: string; tags: string }
 type Revision = { revision: number; title: string; status: string; committed_at: string; writer: string }
+
+export type LibraryFilters = { query: string; status: string; tag: string; days: number; pending: boolean }
+
+const recordTagsSql = "COALESCE(json_extract(r.connected_origin, '$.tags'), r.tags)"
+const pendingReviewSql = `EXISTS (
+  SELECT 1 FROM issue_record_revisions affected JOIN issues e ON e.id = affected.issue_id
+  WHERE affected.record_id = r.id AND e.space_id = r.space_id AND e.status IN ('open', 'deferred')
+)`
 
 export class OwnerVault {
   constructor(readonly vault: Vault) {
@@ -41,32 +51,45 @@ export class OwnerVault {
     return results
   }
 
-  async listing(spaceId: string, folder: string, query: string, status: string, page: number) {
+  async listing(spaceId: string, folder: string, filters: LibraryFilters, page: number) {
     requireSpace(this.vault.principal, spaceId)
+    const { query, status, tag, days, pending } = filters
+    const cutoff = days ? new Date(Date.now() - days * 86_400_000).toISOString() : ''
     const prefix = folder ? `${folder}/` : ''
     const terms = (query.match(/[\p{L}\p{N}]+/gu) ?? []).slice(0, 12)
     const match = terms.length
       ? `space_id:"${spaceId}" AND {title path markdown}:(${terms.map((term) => `"${term}"`).join(' AND ')})`
       : ''
     const from = match ? 'records r JOIN memory_fts ON memory_fts.rowid = r.rowid' : 'records r'
-    const [list, folders] = await this.vault.db.batch<Listing & { folder?: string }>([
+    const [list, folders, tags] = await this.vault.db.batch<Listing & { folder?: string; tag?: string }>([
       this.vault.db.prepare(`
-        SELECT r.id, r.path, r.title, r.type, r.status, r.revision, r.updated_at, c.label AS writer
+        SELECT r.id, r.path, r.title, r.type, r.status, r.revision, r.updated_at,
+               COALESCE(s.label, json_extract(r.import_origin, '$.name'), c.label) AS writer,
+               ${pendingReviewSql} AS pending_review
         FROM ${from} JOIN connections c ON c.id = r.writer_id
+        LEFT JOIN note_sources s ON s.id = r.connected_source_id AND s.space_id = r.space_id
         WHERE r.space_id = ? AND substr(r.path, 1, length(?)) = ? AND (? = 'all' OR r.status = ?)
+          AND (? = '' OR EXISTS (SELECT 1 FROM json_each(${recordTagsSql}) WHERE value = ? COLLATE NOCASE))
+          AND r.updated_at >= ? AND (? = 0 OR ${pendingReviewSql})
         ${match ? 'AND memory_fts MATCH ?' : ''}
         ORDER BY r.path COLLATE NOCASE, r.id LIMIT 26 OFFSET ?
-      `).bind(spaceId, prefix, prefix, status, status, ...(match ? [match] : []), page * 25),
+      `).bind(spaceId, prefix, prefix, status, status, tag, tag, cutoff, pending ? 1 : 0,
+        ...(match ? [match] : []), page * 25),
       this.vault.db.prepare(`
         SELECT DISTINCT substr(substr(path, length(?1) + 1), 1, instr(substr(path, length(?1) + 1), '/') - 1) AS folder
         FROM records WHERE space_id = ?2 AND substr(path, 1, length(?1)) = ?1
           AND instr(substr(path, length(?1) + 1), '/') > 0
         ORDER BY folder COLLATE NOCASE LIMIT 100
       `).bind(prefix, spaceId),
+      this.vault.db.prepare(`
+        SELECT MIN(t.value) AS tag FROM records r JOIN json_each(${recordTagsSql}) t
+        WHERE r.space_id = ? GROUP BY t.value COLLATE NOCASE ORDER BY tag COLLATE NOCASE LIMIT 100
+      `).bind(spaceId),
     ])
     return {
       records: list?.results.slice(0, 25) ?? [],
       folders: folders?.results.flatMap((row) => row.folder ? [`${prefix}${row.folder}`] : []) ?? [],
+      tags: tags?.results.flatMap((row) => row.tag ? [row.tag] : []) ?? [],
       next: (list?.results.length ?? 0) > 25,
     }
   }
@@ -97,11 +120,11 @@ export class OwnerVault {
     if (record.connected_from) throw new VaultError('read_only', 'Edit this note in its connected source.')
     const result = await this.vault.db.prepare(`
       UPDATE records
-      SET path = ?, title = ?, markdown = ?, sources = ?, status = ?, revision = revision + 1,
+      SET path = ?, title = ?, markdown = ?, sources = ?, tags = ?, status = ?, revision = revision + 1,
           updated_at = ?, writer_id = ?, linked_paths = ?
       WHERE id = ? AND space_id = ? AND revision = ?
         AND NOT EXISTS (SELECT 1 FROM records WHERE space_id = ? AND path = ? AND id <> ?)
-    `).bind(record.path, record.title, record.markdown, JSON.stringify(record.sources), record.status,
+    `).bind(record.path, record.title, record.markdown, JSON.stringify(record.sources), JSON.stringify(record.tags), record.status,
       new Date().toISOString(), this.vault.principal.id, JSON.stringify(linkedPaths(record.markdown, record.path)),
       record.id, record.space_id, expected, record.space_id, record.path, record.id).run()
     if (!result.meta.changes) throw new VaultError('revision_conflict', 'Reload the file. Its revision or path changed.')
@@ -140,13 +163,21 @@ export class OwnerVault {
     }
   }
 
-  async issues(spaceId: string) {
+  async issues(spaceId: string, recordId?: string) {
     requireSpace(this.vault.principal, spaceId)
-    return (await this.vault.db.prepare(`
-      SELECT id, kind, reason, status, reported_at
-      FROM issues WHERE space_id = ? AND status IN ('open', 'deferred')
+    const { results } = await this.vault.db.prepare(`
+      SELECT e.id, e.kind, e.reason, e.status, e.reported_at, ${affectedRevisionsSql} AS affected_revisions
+      FROM issues e WHERE space_id = ?1 AND status IN ('open', 'deferred')
+        AND (?2 IS NULL OR EXISTS (
+          SELECT 1 FROM issue_record_revisions affected WHERE affected.issue_id = e.id AND affected.record_id = ?2
+        ))
       ORDER BY reported_at DESC, id LIMIT 50
-    `).bind(spaceId).all<{ id: string; kind: string; reason: string; status: string; reported_at: string }>()).results
+    `).bind(spaceId, recordId ?? null).all<{
+      id: string; kind: string; reason: string; status: string; reported_at: string; affected_revisions: string
+    }>()
+    return results.map(({ affected_revisions, ...item }) => ({
+      ...item, affected_revisions: JSON.parse(affected_revisions) as AffectedRevision[],
+    }))
   }
 
   async reviewOverview(spaceId: string) {
@@ -262,7 +293,7 @@ export class OwnerVault {
     const scopes = JSON.stringify(spaceIds)
     const [records, noteLinks, typed, fields] = await this.vault.db.batch<Record<string, unknown>>([
       this.vault.db.prepare(`
-        SELECT r.id, r.space_id, r.path, r.title, r.type, r.status, r.markdown, r.sources, r.revision,
+        SELECT r.id, r.space_id, r.path, r.title, r.type, r.status, r.markdown, r.sources, r.revision, ${recordTagsSql} AS tags,
                r.created_at, r.updated_at, s.title AS space, c.label AS writer, r.import_origin, r.connected_origin
         FROM records r JOIN spaces s ON s.id = r.space_id JOIN connections c ON c.id = r.writer_id
         WHERE r.space_id IN (SELECT value FROM json_each(?))
@@ -284,10 +315,10 @@ export class OwnerVault {
     const entries: Record<string, Uint8Array> = {}
     const catalog = ((records?.results ?? []) as (OwnerEntry & { space_id: string; space: string;
       import_origin: string | null; connected_origin: string | null })[])
-      .map(({ markdown, sources, import_origin, connected_origin, ...item }) => {
+      .map(({ markdown, sources, tags, import_origin, connected_origin, ...item }) => {
         const filename = `spaces/${item.space_id}/${item.path}`
         entries[filename] = strToU8(markdown)
-        return { ...item, filename, sources: JSON.parse(sources) as unknown,
+        return { ...item, filename, sources: JSON.parse(sources) as unknown, tags: JSON.parse(tags) as string[],
           ...(connected_origin ? { connected_from: publicOrigin(connected_origin) } : {}),
           ...(import_origin ? { imported_from: JSON.parse(import_origin) as ImportOrigin } : {}) }
       })

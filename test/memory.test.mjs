@@ -530,6 +530,7 @@ test('rejects concurrent stale edits and enforces read-only and revocation', asy
 })
 
 test('acknowledges exact examined revisions and carries concurrent changes and deferred issues forward', async () => {
+  const state = await call('codex', 'read_memory', { record_id: fixture.stateId })
   const report = { space_id: fixture.space, kind: 'ambiguous', record_ids: [fixture.stateId], reason: 'Which display was tested?' }
   const open = await call('codex', 'flag_issue', report)
   assert.equal((await call('codex', 'flag_issue', report)).issue_id, open.issue_id)
@@ -537,6 +538,8 @@ test('acknowledges exact examined revisions and carries concurrent changes and d
   assert.equal((await call('claude', 'get_checkup', { session_id: session.id })).code, 'not_found')
   const page = await call('codex', 'get_checkup', { session_id: session.id, limit: 1 })
   assert.equal(page.changes.length, 1)
+  assert.deepEqual(page.issues.find((issue) => issue.id === open.issue_id).affected_revisions,
+    [{ id: state.id, title: state.title, revision: state.revision }])
   assert.equal(page.next_after, page.changes[0].sequence)
   const later = await call('claude', 'create_memory', {
     space_id: fixture.space, path: 'notes/new-during-review.md', title: 'Later note', type: 'note',

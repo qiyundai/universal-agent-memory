@@ -16,10 +16,21 @@ type Issue = {
   id: string
   kind: string
   record_ids: string
+  affected_revisions: string
   reason: string
   status: string
   reported_at: string
 }
+
+export type AffectedRevision = { id: string; title: string; revision: number }
+
+export const affectedRevisionsSql = `(
+  SELECT json_group_array(json_object('id', v.record_id, 'title', v.title, 'revision', v.revision))
+  FROM issue_record_revisions affected JOIN revisions v
+    ON v.record_id = affected.record_id AND v.revision = affected.revision
+  JOIN records r ON r.id = v.record_id AND r.space_id = e.space_id
+  WHERE affected.issue_id = e.id
+)`
 
 export class Checkups {
   constructor(readonly vault: Vault) {}
@@ -72,10 +83,10 @@ export class Checkups {
         LIMIT ?
       `).bind(session.space_id, after, session.through_sequence, limit + 1),
       db.prepare(`
-        SELECT id, kind, record_ids, reason, status, reported_at
-        FROM issues
-        WHERE space_id = ? AND status IN ('open', 'deferred')
-        ORDER BY reported_at, id
+        SELECT e.id, e.kind, e.record_ids, e.reason, e.status, e.reported_at, ${affectedRevisionsSql} AS affected_revisions
+        FROM issues e
+        WHERE e.space_id = ? AND e.status IN ('open', 'deferred')
+        ORDER BY e.reported_at, e.id
         LIMIT 20
       `).bind(session.space_id),
     ])
@@ -90,6 +101,7 @@ export class Checkups {
       issues: ((issuePage?.results ?? []) as Issue[]).map((issue) => ({
         ...issue,
         record_ids: JSON.parse(issue.record_ids) as string[],
+        affected_revisions: JSON.parse(issue.affected_revisions) as AffectedRevision[],
       })),
     }
   }
