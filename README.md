@@ -24,6 +24,8 @@ codex -c 'mcp_servers.uam.url="http://127.0.0.1:8787/mcp"' -c 'mcp_servers.uam.b
 
 Ask Codex to find Harbor Sketch and read its project state. In the explorer, open Memory Checkup, choose Codex, and start a checkup. Copy the resulting prompt into that session. The service records the exact reviewed revisions.
 
+The one-time project setup lets Codex recall and save memory during ordinary work. [Connect Codex once per project](docs/codex-setup.md)
+
 ## Work in the vault
 
 - Create and edit Markdown, approve decisions, rename or move files, inspect history, restore an older revision, and export a portable ZIP. Source links, writer, and revision are visible on each file.

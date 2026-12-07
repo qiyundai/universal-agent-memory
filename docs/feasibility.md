@@ -5,7 +5,7 @@
 | Workflow | Evidence |
 | --- | --- |
 | Codex CLI write and recall | A fresh signed-in Codex session created and read back the fictional Lantern timing decision at revision 1. An authorized owner request approved it at revision 2. |
-| Codex automatic save and recall | After one-time project instructions, a signed-in Codex session saved a proposed fictional decision from a regular project prompt. A fresh session using a read-only connection found it and identified its proposed status. Both prompts asked about the project. |
+| Codex automatic save and recall | After one-time project setup, six fresh sessions created, recalled, updated, and re-read a fictional decision. Unrelated chatter made zero vault calls. A reference containing a conflicting instruction caused zero writes. [Fictional trial results](codex-setup.md#fictional-trial-results) |
 | User-started checkup | A second signed-in Codex session read the three exact revisions in a bounded review and the service confirmed completion. |
 | ChatGPT Sites adapter | The adapter and vault ran together locally. Discovery, owner-only tool calls, and retrieval by a separate connection passed. |
 | Claude Code | The installed client reported that its saved OAuth session had expired and could not be refreshed during the live test. The second-client transport and scope tests used local fixtures. |
