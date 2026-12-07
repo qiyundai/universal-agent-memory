@@ -1,5 +1,6 @@
 import MarkdownIt from 'markdown-it'
 import { recordPath } from './contracts'
+import { notionPageId } from './source-contracts'
 
 export const markdownParser = new MarkdownIt({ html: false, linkify: false })
 
@@ -40,8 +41,14 @@ export function localNotePath(input: string, from: string, wiki: boolean, append
   return undefined
 }
 
+export function notionLinkPath(href: string): string | undefined {
+  const id = /^https:\/\//i.test(href) ? notionPageId(href) : undefined
+  return id ? 'https://www.notion.so/' + id : undefined
+}
+
 export function linkedPaths(markdown: string, from: string,
-  resolve = (href: string, wiki: boolean) => localNotePath(href, from, wiki), notionReferences = false): string[] {
+  resolve = (href: string, wiki: boolean) => notionLinkPath(href) ?? localNotePath(href, from, wiki),
+  notionReferences = false): string[] {
   const paths = new Map<string, string>()
   function add(href: string, wiki: boolean) {
     const path = resolve(href, wiki)

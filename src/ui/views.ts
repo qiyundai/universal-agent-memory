@@ -327,6 +327,13 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
     ${action('Accept link', 'review_link', { space, record: id, relationship: item.id, status: 'accepted' })}
     ${action('Dismiss', 'review_link', { space, record: id, relationship: item.id, status: 'dismissed' })}
   </div></li>`).join('')
+  const supersessions = graph.supersessions.map((item) => {
+    const previous = item.replacement_id === id
+    const otherId = previous ? item.previous_id : item.replacement_id
+    const otherTitle = previous ? item.previous_title : item.replacement_title
+    return `<li><span class="quiet">${previous ? 'Replaces' : 'Replaced by'}</span>
+      ${link(otherTitle, vaultUrl({ space, record: otherId }))}</li>`
+  }).join('')
   return `<div class="reading-layout">
     <article class="note stack">
       <a class="mobile-back" href="${html(vaultUrl({ space, folder }))}">${icon('back')}<span>Back to files</span></a>
@@ -355,6 +362,8 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
         </div>
       </div>
       ${group('outgoing', 'Related notes')}${group('incoming', 'Backlinks')}
+      ${supersessions ? `<section class="detail-section stack-tight"><h3>Supersession history</h3>
+        <ul class="linked-notes" role="list">${supersessions}</ul></section>` : ''}
       ${graph.broken.length ? `<section class="detail-section stack-tight"><h3>Unresolved links</h3><ul>${graph.broken.map((path) => `<li class="identifier">${html(path)}</li>`).join('')}</ul></section>` : ''}
       ${proposed ? `<section class="detail-section stack-tight"><h3>Proposed links</h3><ul class="review-list" role="list">${proposed}</ul></section>` : ''}
       ${sourceList ? `<section class="detail-section stack-tight"><h3>Sources</h3><ul class="linked-notes" role="list">${sourceList}</ul></section>` : ''}
@@ -421,6 +430,11 @@ export function reviewPage(space: string, issues: Awaited<ReturnType<OwnerVault[
         ${action('Dismiss', 'resolve_issue', { space, issue: issue.id, status: 'dismissed' })}
       </div></li>`).join('')}</ul>` : '<p class="quiet">No open issues</p>'}
     </section>
+    ${overview.broken.length ? `<section class="panel panel-body stack"><h2>Unresolved links</h2>
+      <ul class="review-list">${overview.broken.map((item) => `<li>
+        ${link(item.title, vaultUrl({ space, record: item.id, view: 'history' }))}
+        <div class="identifier">${html(item.target_path)}</div>
+      </li>`).join('')}</ul></section>` : ''}
     <section class="panel panel-body stack"><h2>Recent outcomes</h2>
       ${overview.history.length ? `<ul class="review-list">${overview.history.map((entry) =>
         `<li><p>${html(entry.summary)}</p><span class="quiet">${html(entry.examined)} revisions reviewed · ${when(String(entry.completed_at))}</span></li>`).join('')}</ul>` :

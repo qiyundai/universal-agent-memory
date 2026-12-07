@@ -1,7 +1,7 @@
 import type { z } from 'zod'
 import { VaultError } from './contracts'
 import type { createRecord, recordPatch, sourceReference } from './contracts'
-import { relatedRecords } from './graph'
+import { currentRecordsSql, relatedRecords } from './graph'
 import type { ImportOrigin, ImportPreview, ReviewedImport } from './imports'
 import { linkedPaths } from './markdown'
 import { publicOrigin, requireNativePath } from './source-contracts'
@@ -131,30 +131,40 @@ export class Vault {
   async search(spaceId: string, query: string, limit: number, includeRelated = true) {
     requireSpace(this.principal, spaceId)
     const terms = (query.match(/[\p{L}\p{N}]+/gu) ?? []).slice(0, 12)
-    if (!terms.length) {
-      const { results } = await this.db.prepare(`
-        SELECT id, path, title, type, status, revision, updated_at, substr(markdown, 1, 240) AS excerpt
-        FROM records
-        WHERE space_id = ? AND status NOT IN ('archived', 'superseded')
-        ORDER BY updated_at DESC, id
-        LIMIT ?
-      `).bind(spaceId, limit).all()
-      return { records: results, related: [] }
-    }
     const match = `space_id:"${spaceId}" AND {title path markdown}:(${terms.map((term) => `"${term}"`).join(' AND ')})`
-    const { results } = await this.db.prepare(`
-      SELECT r.id, r.path, r.title, r.type, r.status, r.revision, r.updated_at,
+    const matched = terms.length ? `
+      SELECT r.id, r.updated_at, lower(r.title) = lower(?2) AS exact_title,
              snippet(memory_fts, 3, '', '', ' … ', 24) AS excerpt
-      FROM memory_fts
-      JOIN records r ON r.rowid = memory_fts.rowid
-      WHERE memory_fts MATCH ? AND r.space_id = ? AND r.status NOT IN ('archived', 'superseded')
-      ORDER BY (lower(r.title) = lower(?)) DESC, r.updated_at DESC, r.id
-      LIMIT ?
-    `).bind(match, spaceId, query, limit).all<{ id: string }>()
-    const related = includeRelated
-      ? await relatedRecords(this.db, spaceId, results.slice(0, 5).map((record) => record.id))
+      FROM memory_fts JOIN records r ON r.rowid = memory_fts.rowid
+      WHERE memory_fts MATCH ?3 AND r.space_id = ?1 AND r.status NOT IN ('archived', 'superseded')
+    ` : `
+      SELECT id, updated_at, 0 AS exact_title, substr(markdown, 1, 240) AS excerpt
+      FROM records WHERE space_id = ?1 AND status NOT IN ('archived', 'superseded')
+    `
+    const { results } = await this.db.prepare(`
+      WITH RECURSIVE matches AS MATERIALIZED (${matched} ORDER BY exact_title DESC, updated_at DESC, id LIMIT ?4),
+      tracked AS (SELECT id FROM matches),
+      ${currentRecordsSql},
+      ranked AS (
+        SELECT r.id, r.path, r.title, r.type, r.status, r.revision, r.updated_at, m.exact_title,
+               m.updated_at AS matched_at, m.id AS matched_record_id,
+               CASE WHEN r.id = m.id THEN m.excerpt ELSE substr(r.markdown, 1, 240) END AS excerpt,
+               ROW_NUMBER() OVER (PARTITION BY r.id ORDER BY m.exact_title DESC, m.updated_at DESC, m.id) AS choice
+        FROM matches m JOIN resolved latest ON latest.original_id = m.id
+        JOIN records r ON r.id = latest.current_id AND r.space_id = ?1
+        WHERE r.status NOT IN ('archived', 'superseded')
+      )
+      SELECT id, path, title, type, status, revision, updated_at, excerpt, matched_record_id
+      FROM ranked WHERE choice = 1
+      ORDER BY exact_title DESC, matched_at DESC, matched_record_id
+      LIMIT ?5
+    `).bind(spaceId, query, match, limit * 4, limit).all<{ id: string; matched_record_id: string }>()
+    const records = results.map(({ matched_record_id, ...record }) =>
+      matched_record_id === record.id ? record : { ...record, matched_record_id })
+    const related = includeRelated && terms.length
+      ? await relatedRecords(this.db, spaceId, records.slice(0, 5).map((record) => record.id))
       : []
-    return { records: results, related }
+    return { records, related }
   }
 
   async read(id: string, revision?: number) {

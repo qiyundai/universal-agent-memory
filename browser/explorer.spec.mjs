@@ -290,3 +290,18 @@ test('manages a read-only note source on a phone viewport', async ({ page }) => 
   await expect(page.getByText(/Disconnected/)).toBeVisible()
   await expect(page.getByRole('link', { name: 'Browse notes' })).toHaveCount(0)
 })
+
+test('opens unresolved project links from the checkup queue', async ({ page }) => {
+  await ownerLogin(page)
+  await page.getByRole('link', { name: 'New note' }).click()
+  await page.getByLabel('Title').fill('Sound check')
+  await page.getByLabel('Markdown path').fill('sound-check.md')
+  await page.getByLabel('Markdown', { exact: true }).fill('Review [the audio notes](missing-audio.md).')
+  await page.getByRole('button', { name: 'Save note' }).click()
+  await openVaultTool(page, 'Memory Checkup')
+  await expect(page.getByRole('heading', { name: 'Unresolved links' })).toBeVisible()
+  await expect(page.getByText('missing-audio.md', { exact: true })).toBeVisible()
+  await page.getByRole('main').getByRole('link', { name: 'Sound check', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Sound check', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Unresolved links' })).toBeVisible()
+})

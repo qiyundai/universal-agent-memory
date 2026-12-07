@@ -1,6 +1,6 @@
 import { recordId, VaultError } from './contracts'
 import { json, readBody } from './http'
-import { linkedPaths, localNotePath } from './markdown'
+import { linkedPaths, localNotePath, notionLinkPath } from './markdown'
 import {
   maxSourceNotes, maxSourceUpload, notionPageId, sourceRefresh,
   type SourceKind, type SourceRefresh, type StoredOrigin,
@@ -244,9 +244,9 @@ async function updateSource(db: D1Database, source: SourceRow, input: SourceRefr
     const { origin } = note
     const old = previous.get(origin.upstream_id)
     const paths = linkedPaths(note.markdown, note.path, (href, wiki) => {
+      const notionPath = notionLinkPath(href)
+      if (notionPath) return notionPageId(notionPath) === origin.upstream_id ? undefined : notionPath
       if (origin.path) return resolveObsidian(href, wiki, origin.path, prefix)
-      const id = notionPageId(href)
-      if (id && id !== origin.upstream_id && notionIds.has(id)) return prefix + id + '.md'
       return localNotePath(href, note.path, wiki)
     }, origin.kind === 'notion')
     const refs = origin.url ? [{ label: 'Notion', url: origin.url }] : []

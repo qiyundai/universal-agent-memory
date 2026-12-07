@@ -152,7 +152,7 @@ export class OwnerVault {
   async reviewOverview(spaceId: string) {
     requireSpace(this.vault.principal, spaceId)
     const { db } = this.vault
-    const [counts, settings, history] = await db.batch<Record<string, unknown>>([
+    const [counts, settings, history, broken] = await db.batch<Record<string, unknown>>([
       db.prepare(`
         SELECT
           (SELECT COUNT(*) FROM changes j LEFT JOIN reviewed_changes r ON r.sequence = j.sequence
@@ -165,6 +165,12 @@ export class OwnerVault {
         FROM checkup_outcomes o JOIN checkups c ON c.id = o.checkup_id
         WHERE c.space_id = ? ORDER BY o.completed_at DESC LIMIT 10
       `).bind(spaceId),
+      db.prepare(`
+        SELECT r.id, r.title, l.target_path
+        FROM note_links l JOIN records r ON r.id = l.source_id AND r.space_id = l.space_id
+        WHERE l.space_id = ? AND l.target_id IS NULL AND r.status NOT IN ('archived', 'superseded')
+        ORDER BY r.updated_at DESC, r.id, l.target_path LIMIT 20
+      `).bind(spaceId),
     ])
     const pending = Number(counts?.results[0]?.pending ?? 0)
     const lastReview = counts?.results[0]?.last_review
@@ -174,7 +180,8 @@ export class OwnerVault {
     const since = String(lastReview ?? preference?.configured_at ?? '')
     const due = (weekly && Date.now() - Date.parse(since) >= 7 * 86_400_000) ||
       (threshold > 0 && pending >= threshold)
-    return { weekly, threshold, pending, due, history: history?.results ?? [] }
+    return { weekly, threshold, pending, due, history: history?.results ?? [],
+      broken: (broken?.results ?? []) as { id: string; title: string; target_path: string }[] }
   }
 
   async setReviewPreferences(spaceId: string, weekly: boolean, threshold: number) {

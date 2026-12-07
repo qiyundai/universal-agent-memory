@@ -94,7 +94,10 @@ after(async () => {
 })
 
 const jsonHeaders = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }
-const auth = (client) => ({ Authorization: `Bearer ${fixture.clients[client].token}` })
+const auth = (client) => ({
+  Authorization: `Bearer ${fixture.clients[client].token}`,
+  'CF-Connecting-IP': '192.0.2.' + (Object.keys(fixture.clients).indexOf(client) + 1),
+})
 
 async function wire(reply, id) {
   const data = reply.headers.get('Content-Type')?.includes('text/event-stream')
@@ -713,6 +716,14 @@ test('refreshes only selected Notion pages, preserves provenance, and removes wi
   assert.equal((await request(sourceUrl, { method: 'POST', headers: sourceHeaders, body: JSON.stringify(accidental) })).status, 400)
   accidental.notes[0] = { ...accidental.notes[0], id: evidence, url: 'https://unrelated.example.invalid/' + evidence }
   assert.equal((await request(sourceUrl, { method: 'POST', headers: sourceHeaders, body: JSON.stringify(accidental) })).status, 400)
+  const native = await mcp('create_memory', { space_id: hostedFixture.space, type: 'note',
+    path: 'project-setup.md', title: 'Project setup',
+    markdown: 'nativecontextanchor [Project outline](' + url(overview) + ')' })
+  const outsideNote = await mcp('create_memory', { space_id: hostedFixture.privateSpace, type: 'note',
+    path: 'isolated-setup.md', title: 'Isolated setup',
+    markdown: 'outsidecontextanchor [Project outline](' + url(overview) + ')' }, hostedFixture.clients.outsider.token)
+  const node = (record_id, token) => mcp('get_related_memory', { record_id }, token)
+  assert.deepEqual((await node(native.id)).broken, ['https://www.notion.so/' + overview])
   assert.deepEqual(await sync(), { status: 'partial', notes: 2 })
   assert.deepEqual(requests, [[overview, undefined], [overview, 'markdown'], [evidence, undefined], [evidence, 'markdown'], [denied, undefined]])
   const search = await mcp('search_memory', { space_id: hostedFixture.space, query: 'notioncentralkeyword' })
@@ -720,6 +731,16 @@ test('refreshes only selected Notion pages, preserves provenance, and removes wi
   const rootId = search.records[0].id
   const relatedId = search.related[0].id
   assert.equal(search.related[0].title, 'Timing evidence')
+  assert.equal(search.related[0].connected_from.upstream_id, evidence)
+  const nativeSearch = { space_id: hostedFixture.space, query: 'nativecontextanchor' }
+  const textOnly = await mcp('search_memory', { ...nativeSearch, include_related: false })
+  assert.deepEqual(textOnly.records.map((record) => record.id), [native.id])
+  const linked = await mcp('search_memory', nativeSearch)
+  assert.deepEqual(linked.related.map((record) => record.id), [rootId])
+  assert.equal(linked.related[0].connected_from.upstream_id, overview)
+  assert.deepEqual((await node(native.id)).broken, [])
+  assert.ok((await node(rootId)).related.some((record) => record.id === native.id && record.direction === 'incoming'))
+  assert.deepEqual((await node(outsideNote.id, hostedFixture.clients.outsider.token)).related, [])
   const read = await mcp('read_memory', { record_id: relatedId })
   assert.equal(read.connected_from.upstream_id, evidence)
   assert.equal(read.connected_from.upstream_updated_at, latest)
@@ -732,12 +753,13 @@ test('refreshes only selected Notion pages, preserves provenance, and removes wi
   assert.equal(moved.title, 'Renamed project outline')
   assert.equal(moved.path, search.records[0].path)
   assert.equal(moved.connected_from.url, url(overview, 'New-location'))
+  assert.equal((await mcp('search_memory', nativeSearch)).related[0].title, moved.title)
   assert.equal((await mcp('read_memory', { record_id: rootId, revision: 1 })).connected_from.url, url(overview, 'Project outline'))
   providerMode = 'mixed'
   assert.deepEqual(await sync(), { status: 'error' })
   assert.equal((await mcp('read_memory', { record_id: relatedId, revision: 1 })).code, 'not_found')
   assert.deepEqual((await mcp('search_memory', { space_id: hostedFixture.space, query: 'pausedflywheel' })).records, [])
-  assert.deepEqual((await mcp('get_related_memory', { record_id: rootId })).related, [])
+  assert.ok((await node(rootId)).related.every((record) => record.id !== relatedId))
   assert.equal((await mcp('read_memory', { record_id: rootId })).revision, moved.revision)
   assert.match(await (await request(ownerDomain + '/vault?view=sources')).text(), /Refresh failed/)
   const replacement = await issueSource(post, { source: issued.source }, 'replace_source_key')
@@ -745,6 +767,8 @@ test('refreshes only selected Notion pages, preserves provenance, and removes wi
   providerMode = 'revoked'
   assert.deepEqual(await sync(replacement), { status: 'revoked', notes: 0 })
   assert.equal((await mcp('read_memory', { record_id: rootId, revision: 1 })).code, 'not_found')
+  assert.deepEqual((await mcp('search_memory', nativeSearch)).related, [])
+  assert.deepEqual((await node(native.id)).broken, ['https://www.notion.so/' + overview])
   assert.match(await (await request(ownerDomain + '/vault?view=sources')).text(), /Notion access revoked/)
 })
 
@@ -814,4 +838,49 @@ test('reads one Obsidian folder, keeps linked identities through moves, and remo
   assert.equal((await call('codex', 'read_memory', { record_id: indexId })).code, 'not_found')
   assert.deepEqual((await call('codex', 'get_related_memory', { record_id: native.id })).related, [])
   assert.equal(await readFile(indexPath, 'utf8'), index)
+})
+
+test('prefers reviewed replacements in search and graph traversal and keeps the historical revisions', async () => {
+  const space_id = fixture.space
+  const decision = (path, title, markdown) => call('codex', 'create_memory', { space_id, path, title, markdown, type: 'decision' })
+  const approve = (record) => owner('approvals', { record_id: record.id, expected_revision: record.revision })
+  const propose = (replacement, previous) => call('codex', 'propose_relationship', {
+    space_id, source_id: replacement.id, target_id: previous.id, source_revision: replacement.revision,
+    target_revision: previous.revision, kind: 'supersedes', evidence: 'A later fixture review updated the measurement.',
+  })
+  const review = (link) => owner('relationships', { relationship_id: link.id, status: 'accepted' })
+  const rejected = (link) => memory.fetch('https://memory.test/trial/relationships', {
+    method: 'POST', headers: { ...jsonHeaders, ...auth('owner') },
+    body: JSON.stringify({ relationship_id: link.id, status: 'accepted' }),
+  })
+  const original = await approve(await decision('decisions/initial-period.md', 'Initial period', 'Measured using oldperiodmarker.'))
+  const secondDraft = await decision('decisions/revised-period.md', 'Revised period', 'Synchronized to five seconds.')
+  const newest = await approve(await decision('decisions/final-period.md', 'Final period', 'Synchronized to six seconds.'))
+  const brief = await call('codex', 'create_memory', { space_id, path: 'period-brief.md', title: 'Fixture period brief',
+    type: 'note', markdown: 'Read [the first review](decisions/initial-period.md) for context.' })
+  const search = () => call('codex', 'search_memory', { space_id, query: 'oldperiodmarker', include_related: false })
+  assert.equal((await search()).records[0].id, original.id)
+  assert.equal((await rejected(await propose(secondDraft, original))).status, 403)
+  const second = await approve(secondDraft)
+  await review(await propose(second, original))
+  assert.equal((await search()).records[0].id, second.id)
+  await review(await propose(newest, second))
+  const hit = (await search()).records[0]
+  assert.equal(hit.id, newest.id)
+  assert.equal(hit.matched_record_id, original.id)
+  assert.equal(hit.excerpt, 'Synchronized to six seconds.')
+  const links = await call('codex', 'get_related_memory', { record_id: brief.id })
+  assert.equal(links.related[0].id, newest.id)
+  assert.equal(links.related[0].linked_record_id, original.id)
+  const past = await call('codex', 'get_related_memory', { record_id: original.id })
+  assert.equal(past.supersessions[0].replacement_id, second.id)
+  assert.equal(past.supersessions[0].target_revision, original.revision)
+  assert.match((await call('codex', 'read_memory', { record_id: original.id, revision: original.revision })).markdown, /oldperiodmarker/)
+  assert.equal((await rejected(await propose(original, newest))).status, 403)
+  assert.equal((await call('outsider', 'get_related_memory', { record_id: brief.id })).code, 'not_found')
+  const local = 'http://127.0.0.1:8787'
+  const post = sourceOwner(local, fixture.space, (url, init) => memory.fetch(url, init),
+    { Cookie: 'uam_trial=' + fixture.clients.owner.token })
+  assert.equal((await post('archive', { record: newest.id, revision: newest.revision })).status, 303)
+  assert.equal((await search()).records[0].id, second.id)
 })
