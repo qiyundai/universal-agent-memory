@@ -6,14 +6,16 @@ import {
 } from '../contracts'
 import { recordRelationships, reviewRelationship } from '../graph'
 import { json, readBody, RequestTooLarge } from '../http'
+import { previewImports, readImportForm, reviewedImports } from '../imports'
 import { markdownParser } from '../markdown'
 import { OwnerVault } from '../owner'
 import type { OAuthEnv } from '../oauth'
 import { authenticate, authenticateOwner, provisionOAuthOwner, requireSpace, signupLimit, Vault } from '../vault'
 import { copyTextPath, copyTextScript } from './connect-setup'
+import { importResult, importReview, importUpload } from './imports'
 import { connectPage, signupPage } from './onboarding'
 import {
-  connectionsPage, detail, document, editor, html, loginPage, recordList, renameProjectPage, reviewPage, shell,
+  connectionsPage, detail, document, editor, exportPage, html, loginPage, projectInstructionsPage, recordList, renameProjectPage, reviewPage, revisionPage, shell,
   vaultUrl, type SignOut, type VaultPage,
 } from './views'
 import tokensCss from './tokens.css'
@@ -113,6 +115,26 @@ async function workspacePage(owner: OwnerVault, space: string, view: VaultPage, 
     status, new Headers(), interactiveCsp)
 }
 
+async function uploadImport(request: Request, owner: OwnerVault, signOut: SignOut) {
+  const fields = await readImportForm(request, 'upload')
+  const space = recordId.parse(fields.get('space'))
+  requireSpace(owner.vault.principal, space, true)
+  const entries = await previewImports(fields.getAll('files'))
+  const matches = await owner.vault.importMatches(space, entries)
+  const name = owner.vault.principal.spaces.find((item) => item.id === space)?.title ?? 'this space'
+  return workspacePage(owner, space, { view: 'import', title: 'Review import',
+    content: importReview(space, name, entries, matches) }, signOut)
+}
+
+async function saveImport(request: Request, owner: OwnerVault, signOut: SignOut) {
+  const fields = await readImportForm(request, 'review')
+  const space = recordId.parse(fields.get('space'))
+  requireSpace(owner.vault.principal, space, true)
+  const { records, skipped } = await owner.vault.importRecords(space, reviewedImports(space, fields))
+  return workspacePage(owner, space, { view: 'import', title: 'Import finished',
+    content: importResult(space, records, skipped) }, signOut)
+}
+
 async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut, oauth: boolean) {
   const { vault } = owner
   const fields = new URLSearchParams(await readBody(request, 200_000))
@@ -186,6 +208,9 @@ async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut
     case 'archive':
       await owner.archive(id, revision)
       break
+    case 'set_review_date':
+      await owner.setReviewDate(space, id, revision, z.iso.date().or(z.literal('')).parse(fields.get('review_on')))
+      return redirect(vaultUrl({ space, record: record.id, view: 'history' }))
     case 'restore':
       await owner.restore(id, revision, revisionNumber.parse(Number(fields.get('previous'))))
       break
@@ -206,6 +231,18 @@ async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, endpoint
   const space = vault.principal.spaces.find((grant) => grant.id === spaceId)
   if (!space) return notice('Choose a space available to this owner.', 404)
   const view = params.get('view') ?? 'files'
+  if (view === 'import') {
+    return workspacePage(owner, space.id, { view: 'import', title: 'Import memories',
+      content: importUpload(space.id, vault.principal.spaces) }, signOut)
+  }
+  if (view === 'instructions') {
+    return workspacePage(owner, space.id, { view: 'instructions', title: 'Project memory instructions',
+      content: projectInstructionsPage(space.id, space.title) }, signOut)
+  }
+  if (view === 'export') {
+    return workspacePage(owner, space.id, { view: 'export', title: 'Export options',
+      content: exportPage(space.id, space.title) }, signOut)
+  }
   if (view === 'rename') {
     return workspacePage(owner, space.id, { view: 'rename', title: 'Rename project',
       content: renameProjectPage(space.id, space.title) }, signOut)
@@ -241,14 +278,20 @@ async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, endpoint
       return workspacePage(owner, space.id, { view: 'files', title: record.title, folder: recordFolder, record: record.id,
         content: editor(space.id, space.title, recordFolder, record) }, signOut)
     }
+    if (view === 'revision') {
+      const historical = await vault.read(record.id, revisionNumber.parse(Number(params.get('revision'))))
+      return workspacePage(owner, space.id, { view: 'files', title: historical.title, folder: recordFolder, record: record.id,
+        content: revisionPage(space.title, historical) }, signOut)
+    }
     const previous = params.get('previous')
-    const [graph, history, old] = await Promise.all([
+    const [graph, history, reviewOn, old] = await Promise.all([
       recordRelationships(vault, record.id),
       owner.history(record.id),
+      owner.reviewDate(space.id, record.id),
       previous && view === 'history' ? vault.read(record.id, revisionNumber.parse(Number(previous))) : undefined,
     ])
     return workspacePage(owner, space.id, { view: 'files', title: record.title, folder: recordFolder, record: record.id,
-      content: detail(space.title, record, graph, history, view === 'history' && !previous, old) }, signOut)
+      content: detail(space.title, record, graph, history, view === 'history' && !previous, reviewOn, old) }, signOut)
   }
   const query = (params.get('q') ?? '').trim().slice(0, 200)
   const status = allowedStatus.catch('all').parse(params.get('status'))
@@ -299,10 +342,12 @@ export async function explorer(request: Request, env: OAuthEnv, ctx: ExecutionCo
     if (principal?.role !== 'owner') return page(loginPage(local), 401)
     const owner = new OwnerVault(new Vault(env.DB, principal))
     if (request.method === 'POST' && url.pathname === '/vault/action') return await ownerAction(request, owner, signOut, Boolean(endpoint))
+    if (request.method === 'POST' && url.pathname === '/vault/import/preview') return await uploadImport(request, owner, signOut)
+    if (request.method === 'POST' && url.pathname === '/vault/import/save') return await saveImport(request, owner, signOut)
     if (request.method === 'GET' && url.pathname === '/vault/export') {
-      const requestedSpace = url.searchParams.get('space')
+      const requestedSpace = url.searchParams.get('scope') === 'all' ? null : url.searchParams.get('space')
       const spaces = requestedSpace ? [recordId.parse(requestedSpace)] : principal.spaces.map((space) => space.id)
-      return new Response(await owner.export(spaces), {
+      return new Response(await owner.export(spaces, url.searchParams.get('history') === '1'), {
         headers: {
           'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename="memory-vault.zip"',
           'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
@@ -322,7 +367,8 @@ export async function explorer(request: Request, env: OAuthEnv, ctx: ExecutionCo
       return notice(error.message, status)
     }
     if (error instanceof z.ZodError) return notice(error.issues[0]?.message ?? 'Check the submitted fields.', 400)
-    if (error instanceof RequestTooLarge) return notice('This form is too large. Shorten the note and try again.', 413)
+    if (error instanceof RequestTooLarge) return notice(url.pathname.startsWith('/vault/import/')
+      ? 'This import is too large. Try fewer or smaller files.' : 'This form is too large. Shorten the note and try again.', 413)
     console.error({ event: 'explorer_request_failed', error: error instanceof Error ? error.name : 'UnknownError' })
     return notice('The vault is temporarily unavailable.', 503)
   }
