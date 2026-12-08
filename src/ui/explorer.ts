@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { Checkups } from '../checkups'
 import { emailAuthEnabled, emailIdentity, emailLoginLocation } from '../email-auth'
 import {
-  createRecord, issueStatus, recordId, recordPatch, revisionNumber, VaultError,
+  createRecord, issueStatus, projectTitleLimit, recordId, recordPatch, revisionNumber, VaultError,
 } from '../contracts'
 import { recordRelationships, reviewRelationship } from '../graph'
 import { json, readBody, RequestTooLarge } from '../http'
@@ -13,7 +13,7 @@ import { authenticate, authenticateOwner, provisionOAuthOwner, requireSpace, sig
 import { copyTextPath, copyTextScript } from './connect-setup'
 import { connectPage, signupPage } from './onboarding'
 import {
-  connectionsPage, detail, document, editor, html, loginPage, recordList, reviewPage, shell,
+  connectionsPage, detail, document, editor, html, loginPage, recordList, renameProjectPage, reviewPage, shell,
   vaultUrl, type SignOut, type VaultPage,
 } from './views'
 import tokensCss from './tokens.css'
@@ -108,9 +108,9 @@ async function ownerSession(request: Request, url: URL, env: Env, local: boolean
   return redirect('/vault', sessionValue(token, 3600, url.protocol === 'https:'))
 }
 
-async function workspacePage(owner: OwnerVault, space: string, view: VaultPage, signOut: SignOut) {
+async function workspacePage(owner: OwnerVault, space: string, view: VaultPage, signOut: SignOut, status = 200) {
   return page(shell(owner.vault.principal, space, await owner.fileTree(space), view, signOut),
-    200, new Headers(), interactiveCsp)
+    status, new Headers(), interactiveCsp)
 }
 
 async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut, oauth: boolean) {
@@ -120,6 +120,19 @@ async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut
   requireSpace(vault.principal, space, true)
   const spaceName = vault.principal.spaces.find((grant) => grant.id === space)?.title ?? 'Project'
   const intent = fields.get('intent')
+  if (intent === 'rename_project') {
+    const value = fields.get('title') ?? ''
+    try {
+      await owner.renameProject(space, value)
+    } catch (error) {
+      if (!(error instanceof z.ZodError)) throw error
+      return workspacePage(owner, space, { view: 'rename', title: 'Rename project',
+        content: renameProjectPage(space, spaceName, {
+          value: value.slice(0, projectTitleLimit), message: error.issues[0]?.message ?? 'Check the project name.',
+        }) }, signOut, 400)
+    }
+    return redirect(vaultUrl({ space }))
+  }
   if (intent === 'create') {
     const created = await vault.create(createRecord.parse({
       space_id: space, type: fields.get('type'), path: fields.get('path'), title: fields.get('title'),
@@ -193,6 +206,10 @@ async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, endpoint
   const space = vault.principal.spaces.find((grant) => grant.id === spaceId)
   if (!space) return notice('Choose a space available to this owner.', 404)
   const view = params.get('view') ?? 'files'
+  if (view === 'rename') {
+    return workspacePage(owner, space.id, { view: 'rename', title: 'Rename project',
+      content: renameProjectPage(space.id, space.title) }, signOut)
+  }
   if (view === 'review') {
     const sessionId = params.get('session')
     const [issues, connections, overview, session] = await Promise.all([

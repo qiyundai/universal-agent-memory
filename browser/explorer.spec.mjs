@@ -198,3 +198,44 @@ test('starts an owner-scoped checkup and configures a deterministic reminder', a
   await start.click()
   await expect(page.getByLabel('Copy into your agent')).toHaveValue(/Session [0-9a-f-]{36}/)
 })
+
+test('renames the same project through the vault menu and preserves assistant access', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await ownerLogin(page)
+  await page.getByLabel('Spaces and vault tools').click()
+  await page.getByRole('link', { name: 'Rename project' }).click()
+  await expect(page.getByRole('heading', { name: 'Rename project' })).toBeVisible()
+  const name = page.getByRole('textbox', { name: 'Project name' })
+  await expect(name).toHaveValue('Harbor Sketch')
+
+  const denied = await page.request.post(new URL('/vault/action', base).href, {
+    headers: { Origin: base.origin },
+    form: { intent: 'rename_project', space: fixture.otherSpace, title: 'Another account' },
+  })
+  expect(denied.status()).toBe(404)
+
+  await name.fill('   ')
+  await page.getByRole('button', { name: 'Save name' }).click()
+  await expect(name).toHaveAccessibleDescription('Enter a project name.')
+  await expect(name).toBeFocused()
+  const accessibility = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa']).analyze()
+  expect(accessibility.violations.map(({ id }) => id)).toEqual([])
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+
+  await name.fill('  Harbor Archive  ')
+  await page.getByRole('button', { name: 'Save name' }).click()
+  await expect(page).toHaveURL(new URL(`/vault?space=${fixture.space}`, base).href)
+  await expect(page.getByRole('heading', { name: 'Harbor Archive', exact: true })).toBeVisible()
+  await expect(page.getByRole('main').getByRole('link', { name: /Harbor Sketch state/ })).toBeVisible()
+
+  const discovery = await page.request.post(new URL('/mcp', base).href, {
+    headers: { Authorization: `Bearer ${fixture.clients.codex.token}`, Accept: 'application/json, text/event-stream' },
+    data: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_spaces', arguments: {} } },
+  })
+  const body = await discovery.text()
+  expect(discovery.status(), body).toBe(200)
+  const result = discovery.headers()['content-type']?.includes('text/event-stream')
+    ? JSON.parse(body.split('\n').find((line) => line.startsWith('data: ')).slice(6))
+    : JSON.parse(body)
+  expect(result.result.structuredContent.spaces).toEqual([{ id: fixture.space, title: 'Harbor Archive', access: 'write' }])
+})

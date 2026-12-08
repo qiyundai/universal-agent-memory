@@ -1,4 +1,5 @@
 import { markdownParser } from '../markdown'
+import { projectTitleLimit } from '../contracts'
 import type { OwnerVault, Listing, TreeFile } from '../owner'
 import type { Principal, Vault } from '../vault'
 import type { recordRelationships } from '../graph'
@@ -157,7 +158,7 @@ function fileMenu(space: string, files: TreeFile[], selectedPath = '', selectedR
 }
 
 export type VaultPage = {
-  view: 'files' | 'review' | 'connections'
+  view: 'files' | 'review' | 'connections' | 'rename'
   title: string
   content: string
   folder?: string
@@ -168,7 +169,7 @@ export function shell(principal: Principal, spaceId: string, files: TreeFile[], 
   const { view, title, content, folder, record } = current
   const spaceName = principal.spaces.find((space) => space.id === spaceId)?.title ?? 'Space'
   const spaces = principal.spaces.map((space) => `<li><a class="nav-link" href="${html(vaultUrl({ space: space.id }))}"${space.id === spaceId ? ' aria-current="page"' : ''}>${html(space.title)}</a></li>`).join('')
-  const tools = [['review', 'Memory Checkup'], ['connections', 'Connections']].map(([key, label]) =>
+  const tools = [['review', 'Memory Checkup'], ['connections', 'Connections'], ['rename', 'Rename project']].map(([key, label]) =>
     `<a class="nav-link" href="${html(vaultUrl({ space: spaceId, view: key }))}"${view === key ? ' aria-current="page"' : ''}>${label}</a>`).join('')
   const leading = `<button class="button button-icon tree-toggle" type="button" id="tree-toggle" aria-controls="file-tree" aria-label="Hide file tree" aria-expanded="true" title="Hide file tree" hidden>${icon('tree')}</button>`
   const trailing = `<div class="row masthead-actions">
@@ -266,6 +267,22 @@ export function editor(space: string, name: string, folder: string, record?: Vie
       <div class="field"><label for="markdown">Markdown</label><textarea class="input editor" id="markdown" name="markdown" rows="14" maxlength="24000">${html(record?.markdown)}</textarea></div>
       <div class="row"><button class="button button-primary" type="submit">${record?.status === 'approved' ? 'Save and approve' : 'Save note'}</button>
         ${link('Cancel', vaultUrl({ space, folder, record: record?.id }), 'button')}</div>
+    </form></div>`
+}
+
+export function renameProjectPage(space: string, name: string, error?: { value: string; message: string }) {
+  return `<div class="library stack">${breadcrumbs(space, name, '')}
+    <h1 class="view-title" id="rename-title">Rename project</h1>
+    <form class="panel panel-body stack" method="post" action="/vault/action" aria-labelledby="rename-title">
+      ${input('intent', 'rename_project')}${input('space', space)}
+      <div class="field">
+        <label for="project-name">Project name</label>
+        <input class="input" id="project-name" name="title" type="text" required maxlength="${projectTitleLimit}"
+          value="${html(error?.value ?? name)}"${error ? ' aria-invalid="true" aria-describedby="project-name-error" autofocus' : ''}>
+        ${error ? `<p class="notice" id="project-name-error" role="alert">${html(error.message)}</p>` : ''}
+      </div>
+      <div class="row"><button class="button button-primary" type="submit">Save name</button>
+        ${link('Cancel', vaultUrl({ space }), 'button')}</div>
     </form></div>`
 }
 
