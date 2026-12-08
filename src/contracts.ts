@@ -16,23 +16,11 @@ export const sourceReference = z.object({
 })
 export const sources = z.array(sourceReference).max(12)
 export const title = z.string().trim().min(1).max(160)
-export const recordTags = z.array(z.string().trim().min(1).max(40).regex(/^[^,\x00-\x1f]+$/)).max(12)
-  .transform((values) => [...new Map(values.map((tag) => [tag.toLowerCase(), tag])).values()])
-const reviewScalar = z.union([z.string().max(400), z.number(), z.boolean(), z.null()])
-export const reviewMetadata = z.strictObject({
-  review_on: z.iso.date().optional(),
-  subject_key: z.string().trim().regex(/^[a-z\d][a-z\d._/-]{0,119}$/i).toLowerCase().optional(),
-  structured_value: z.union([
-    reviewScalar,
-    z.record(z.string().min(1).max(60), reviewScalar).refine((value) => Object.keys(value).length <= 12),
-  ]).optional(),
-  effective_from: z.iso.date().optional(),
-  effective_until: z.iso.date().optional(),
-}).refine((value) => Boolean(value.subject_key) === (value.structured_value !== undefined),
-  { message: 'Supply a subject key and structured value together.', path: ['subject_key'] })
-  .refine((value) => !value.effective_from || !value.effective_until || value.effective_from <= value.effective_until,
-    { message: 'The effective end date must follow or match the start date.', path: ['effective_until'] })
-export type ReviewMetadata = z.infer<typeof reviewMetadata>
+export const projectTitleLimit = 160
+export const projectTitle = z.string().trim()
+  .min(1, 'Enter a project name.')
+  .max(projectTitleLimit, `Use ${projectTitleLimit} characters or fewer.`)
+  .refine((name) => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(name), 'Use a single line for the project name.')
 export const markdown = z.string().max(24_000)
 export const shortText = z.string().trim().min(1).max(400)
 
@@ -43,8 +31,6 @@ export const createRecord = z.object({
   type: recordType,
   markdown,
   sources: sources.default([]),
-  tags: recordTags.default([]),
-  review: reviewMetadata.optional(),
 })
 
 export const recordPatch = z.object({
@@ -52,8 +38,6 @@ export const recordPatch = z.object({
   title: title.optional(),
   markdown: markdown.optional(),
   sources: sources.optional(),
-  tags: recordTags.optional(),
-  review: reviewMetadata.optional(),
 }).refine((patch) => Object.values(patch).some((value) => value !== undefined),
   'Provide at least one field to update.')
 

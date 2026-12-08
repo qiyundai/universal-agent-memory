@@ -10,6 +10,7 @@ function preference(key, value) {
 const tree = document.getElementById('file-tree')
 const treeToggle = document.getElementById('tree-toggle')
 if (tree && treeToggle) {
+  treeToggle.hidden = false
   function setTree(open) {
     tree.hidden = !open
     treeToggle.setAttribute('aria-expanded', String(open))
@@ -81,4 +82,21 @@ if (search instanceof HTMLDialogElement && searchToggle) {
     event.preventDefault()
     search.showModal()
   })
+}
+
+if (!('closedBy' in HTMLDialogElement.prototype)) {
+  for (const dialog of document.querySelectorAll('.record-details, .search-dialog')) {
+    let pressedOutside = false
+    const outside = ({ clientX, clientY }) => {
+      const bounds = dialog.getBoundingClientRect()
+      return clientX < bounds.left || clientX > bounds.right || clientY < bounds.top || clientY > bounds.bottom
+    }
+    dialog.addEventListener('pointerdown', (event) => {
+      pressedOutside = outside(event)
+    })
+    dialog.addEventListener('pointerup', (event) => {
+      if (dialog.matches(':modal') && pressedOutside && outside(event)) dialog.close()
+      pressedOutside = false
+    })
+  }
 }

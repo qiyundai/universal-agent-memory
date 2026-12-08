@@ -1,20 +1,14 @@
-import type { z } from 'zod'
-import { VaultError } from './contracts'
-import type { createRecord, recordPatch, ReviewMetadata, sourceReference } from './contracts'
-import { encodeReviewMetadata, recordRejectedRevision } from './findings'
-import { currentRecordsSql, relatedRecords } from './graph'
-import type { ImportOrigin, ImportPreview, ReviewedImport } from './imports'
+import { z } from 'zod'
+import { recordId, recordPath, VaultError } from './contracts'
+import type { createRecord, recordPatch, sourceReference } from './contracts'
+import { relatedRecords } from './graph'
 import { linkedPaths } from './markdown'
-import { publicOrigin, requireNativePath } from './source-contracts'
-
-export type ConnectionScope = 'memory' | 'profile'
 
 type Connection = {
   id: string
   vault_id: string
   label: string
   role: 'agent' | 'owner'
-  scope: ConnectionScope
 }
 
 type SpaceGrant = {
@@ -25,6 +19,20 @@ type SpaceGrant = {
 
 export type Principal = Connection & { spaces: SpaceGrant[] }
 
+export const oauthScopes = ['mcp:read', 'mcp:write', 'offline_access'] as const
+const [oauthRead, oauthWrite] = oauthScopes
+const oauthOwnerEmail = z.email().max(254)
+
+const oauthGrant = z.object({
+  connectionId: recordId,
+  ownerId: recordId,
+  ownerEmail: oauthOwnerEmail,
+  vaultId: recordId,
+  spaceId: recordId,
+})
+
+export type OAuthGrant = z.infer<typeof oauthGrant>
+
 type RecordRow = {
   id: string
   space_id: string
@@ -34,19 +42,12 @@ type RecordRow = {
   status: string
   markdown: string
   sources: string
-  tags: string
-  review_metadata: string
   revision: number
   created_at: string
   updated_at: string
   writer_id: string
   writer?: string
   linked_paths?: string
-  import_fingerprint?: string | null
-  import_origin?: string | null
-  connected_source_id?: string | null
-  connected_note_id?: string | null
-  connected_origin?: string | null
 }
 
 type SourceReference = z.infer<typeof sourceReference>
@@ -57,19 +58,11 @@ export async function hashToken(token: string): Promise<string> {
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
-export async function newConnectionKey(prefix: 'uam' | 'uas' = 'uam') {
-  const bytes = crypto.getRandomValues(new Uint8Array(32))
-  const token = prefix + '_' + btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
-  const tokenHash = await hashToken(token)
-  const expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString()
-  return { token, tokenHash, expiresAt }
-}
-
 export async function authenticate(db: D1Database, authorization: string | null): Promise<Principal | null> {
   const token = authorization?.match(/^Bearer (uam_[a-zA-Z0-9_-]{43})$/i)?.[1]
   if (!token) return null
   const connection = await db.prepare(`
-    SELECT id, vault_id, label, role, scope
+    SELECT id, vault_id, label, role
     FROM connections
     WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?
   `).bind(await hashToken(token), new Date().toISOString()).first<Connection>()
@@ -79,13 +72,143 @@ export async function authenticate(db: D1Database, authorization: string | null)
 
 export async function authenticateOwner(db: D1Database, email: string): Promise<Principal | null> {
   const connection = await db.prepare(`
-    SELECT c.id, c.vault_id, c.label, c.role, c.scope
+    SELECT c.id, c.vault_id, c.label, c.role
     FROM vaults v JOIN connections c ON c.vault_id = v.id
     WHERE lower(v.owner_email) = ? AND c.role = 'owner' AND c.revoked_at IS NULL
     ORDER BY c.id LIMIT 1
   `).bind(email.trim().toLowerCase()).first<Connection>()
   if (!connection) return null
   return grantSpaces(db, connection)
+}
+
+export function signupLimit(value: string | undefined): number | null {
+  if (value === undefined) return null
+  return /^\d{1,4}$/.test(value) ? Number(value) : 0
+}
+
+export async function canSignInWithEmail(db: D1Database, address: string): Promise<boolean> {
+  const email = oauthOwnerEmail.safeParse(address.trim().toLowerCase())
+  if (!email.success) return false
+  const available = await db.prepare(`
+    SELECT 1 WHERE EXISTS (
+      SELECT 1 FROM vaults v JOIN connections c ON c.vault_id = v.id
+      WHERE lower(v.owner_email) = ? AND c.role = 'owner' AND c.revoked_at IS NULL
+    ) OR (
+      NOT EXISTS (SELECT 1 FROM vaults WHERE lower(trim(owner_email)) = ?)
+      AND EXISTS (
+        SELECT 1 FROM signup_invites WHERE email = ? AND redeemed_at IS NULL AND julianday(expires_at) > julianday(?)
+      )
+    )
+  `).bind(email.data, email.data, email.data, new Date().toISOString()).first()
+  return available !== null
+}
+
+export async function provisionOAuthOwner(db: D1Database, ownerEmail: string, limit: number | null = null,
+  requireInvite = false): Promise<{ owner: Principal; projectId: string } | null> {
+  const email = oauthOwnerEmail.safeParse(ownerEmail.trim().toLowerCase())
+  if (!email.success || limit === 0) return null
+  const vaultId = crypto.randomUUID()
+  const spaceId = crypto.randomUUID()
+  const ownerId = crypto.randomUUID()
+  const now = new Date().toISOString()
+  const inviteFilter = requireInvite ? `AND EXISTS (
+    SELECT 1 FROM signup_invites WHERE email = ? AND redeemed_at IS NULL AND julianday(expires_at) > julianday(?)
+  )` : ''
+  const inviteBindings = requireInvite ? [email.data, now] : []
+  const statements = [
+    db.prepare(`
+      INSERT INTO vaults (id, owner_email)
+      SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM vaults WHERE lower(trim(owner_email)) = ?)
+        AND (? IS NULL OR (SELECT COUNT(*) FROM vaults) < ?)
+        ${inviteFilter}
+      ON CONFLICT (owner_email) DO NOTHING
+    `).bind(vaultId, email.data, email.data, limit, limit, ...inviteBindings),
+    db.prepare(`
+      INSERT INTO spaces (id, vault_id, title)
+      SELECT ?, id, 'My Project' FROM vaults WHERE id = ?
+    `).bind(spaceId, vaultId),
+    db.prepare(`
+      INSERT INTO connections (id, vault_id, label, role, token_hash, expires_at)
+      SELECT ?, id, 'Vault owner', 'owner', ?, ? FROM vaults WHERE id = ?
+    `).bind(ownerId, `oauth-owner:${ownerId}`, now, vaultId),
+    db.prepare(`
+      INSERT INTO connection_spaces (vault_id, connection_id, space_id, access)
+      SELECT vault_id, id, ?, 'write' FROM connections WHERE id = ? AND vault_id = ?
+    `).bind(spaceId, ownerId, vaultId),
+  ]
+  if (requireInvite) {
+    statements.push(db.prepare(`
+      UPDATE signup_invites SET redeemed_at = ? WHERE email = ?
+        AND EXISTS (SELECT 1 FROM vaults WHERE id = ? AND owner_email = ?)
+    `).bind(now, email.data, vaultId, email.data))
+  }
+  const [created] = await db.batch(statements)
+  if (created?.meta.changes !== 1) return null
+  const owner = await authenticateOwner(db, email.data)
+  return owner?.id === ownerId ? { owner, projectId: spaceId } : null
+}
+
+export async function createOAuthConnection(db: D1Database, owner: Principal, ownerEmail: string,
+  spaceId: string, label: string, access: 'read' | 'write'): Promise<OAuthGrant> {
+  if (owner.role !== 'owner') throw new VaultError('owner_required', 'The vault owner must approve the connection.')
+  requireSpace(owner, spaceId, access === 'write')
+  const grant = oauthGrant.parse({
+    connectionId: crypto.randomUUID(), ownerId: owner.id, ownerEmail: ownerEmail.trim().toLowerCase(),
+    vaultId: owner.vault_id, spaceId,
+  })
+  const clientLabel = label.trim().replace(/\s+/g, ' ').slice(0, 72) || 'MCP client'
+  const expires = new Date(Date.now() + 30 * 86_400_000).toISOString()
+  const [connection, space] = await db.batch([
+    db.prepare(`
+      INSERT INTO connections (id, vault_id, label, role, token_hash, expires_at)
+      SELECT ?, c.vault_id, ?, 'agent', ?, ?
+      FROM connections c
+      JOIN vaults v ON v.id = c.vault_id
+      JOIN connection_spaces cs ON cs.connection_id = c.id AND cs.vault_id = c.vault_id
+      WHERE c.id = ? AND c.vault_id = ? AND c.role = 'owner' AND c.revoked_at IS NULL
+        AND lower(v.owner_email) = ? AND cs.space_id = ? AND (? = 'read' OR cs.access = 'write')
+    `).bind(grant.connectionId, `OAuth · ${clientLabel}`, `oauth:${grant.connectionId}`, expires,
+      grant.ownerId, grant.vaultId, grant.ownerEmail, grant.spaceId, access),
+    db.prepare(`
+      INSERT INTO connection_spaces (vault_id, connection_id, space_id, access)
+      SELECT vault_id, id, ?, ? FROM connections WHERE id = ? AND token_hash = 'oauth:' || id
+    `).bind(grant.spaceId, access, grant.connectionId),
+  ])
+  if (connection?.meta.changes !== 1 || space?.meta.changes !== 1) {
+    throw new VaultError('not_found', 'The selected project is unavailable for connection.')
+  }
+  return grant
+}
+
+export async function authenticateOAuthConnection(db: D1Database, props: unknown,
+  scopes: readonly string[]): Promise<Principal | null> {
+  const parsed = oauthGrant.safeParse(props)
+  const canWrite = scopes.includes(oauthWrite)
+  if (!parsed.success || (!canWrite && !scopes.includes(oauthRead))) return null
+  const grant = parsed.data
+  const row = await db.prepare(`
+    SELECT c.id, c.vault_id, c.label, c.role, s.id AS space_id, s.title,
+      CASE WHEN cs.access = 'write' AND os.access = 'write' THEN 'write' ELSE 'read' END AS access
+    FROM connections c
+    JOIN vaults v ON v.id = c.vault_id
+    JOIN connections o ON o.vault_id = c.vault_id AND o.id = ? AND o.role = 'owner' AND o.revoked_at IS NULL
+    JOIN connection_spaces cs ON cs.connection_id = c.id AND cs.vault_id = c.vault_id
+    JOIN connection_spaces os ON os.connection_id = o.id AND os.vault_id = o.vault_id AND os.space_id = cs.space_id
+    JOIN spaces s ON s.id = cs.space_id AND s.vault_id = cs.vault_id
+    WHERE c.id = ? AND c.vault_id = ? AND c.role = 'agent' AND c.token_hash = 'oauth:' || c.id
+      AND c.revoked_at IS NULL AND c.expires_at > ? AND lower(v.owner_email) = ? AND s.id = ?
+  `).bind(grant.ownerId, grant.connectionId, grant.vaultId, new Date().toISOString(), grant.ownerEmail, grant.spaceId)
+    .first<Connection & { space_id: string; title: string; access: SpaceGrant['access'] }>()
+  if (!row) return null
+  const { space_id: id, title, access, ...connection } = row
+  return { ...connection, spaces: [{ id, title, access: canWrite ? access : 'read' }] }
+}
+
+export async function revokeOAuthConnection(db: D1Database, grant: OAuthGrant): Promise<void> {
+  await db.prepare(`
+    UPDATE connections SET revoked_at = ?
+    WHERE id = ? AND vault_id = ? AND role = 'agent' AND token_hash = 'oauth:' || id AND revoked_at IS NULL
+  `).bind(new Date().toISOString(), grant.connectionId, grant.vaultId).run()
 }
 
 async function grantSpaces(db: D1Database, connection: Connection): Promise<Principal> {
@@ -108,14 +231,8 @@ export function requireSpace(principal: Principal, spaceId: string, write = fals
 }
 
 function toRecord(row: RecordRow) {
-  const { sources, tags, review_metadata, linked_paths: _linkedPaths, import_fingerprint: _fingerprint, import_origin,
-    connected_source_id: _source, connected_note_id: _note, connected_origin, ...rest } = row
-  const origin = connected_origin ? publicOrigin(connected_origin) : undefined
-  return { ...rest, sources: JSON.parse(sources) as SourceReference[],
-    tags: origin?.tags ?? JSON.parse(tags) as string[],
-    ...(review_metadata !== '{}' ? { review: JSON.parse(review_metadata) as ReviewMetadata } : {}),
-    ...(origin ? { connected_from: origin } : {}),
-    ...(import_origin ? { imported_from: JSON.parse(import_origin) as ImportOrigin } : {}) }
+  const { sources, linked_paths: _linkedPaths, ...rest } = row
+  return { ...rest, sources: JSON.parse(sources) as SourceReference[] }
 }
 
 function revisionConflict(currentRevision: number): VaultError {
@@ -124,53 +241,59 @@ function revisionConflict(currentRevision: number): VaultError {
   })
 }
 
-export function comparableMarkdown(value: string) {
-  return value.replace(/\r\n?/g, '\n').replace(/\n+$/g, '')
-}
-
-const importMatch = `(r.import_fingerprint = ? OR
-  rtrim(replace(replace(r.markdown, char(13, 10), char(10)), char(13), char(10)), char(10)) = ?)`
-
 export class Vault {
   constructor(readonly db: D1Database, readonly principal: Principal) {}
+
+  async listFiles(spaceId: string, after: string | null, limit: number) {
+    requireSpace(this.principal, spaceId)
+    const { results } = await this.db.prepare(`
+      SELECT id, path, title, revision FROM records
+      WHERE space_id = ? AND status NOT IN ('archived', 'superseded')
+        AND (? IS NULL OR path COLLATE NOCASE > ?)
+      ORDER BY path COLLATE NOCASE
+      LIMIT ?
+    `).bind(spaceId, after, after, limit + 1).all<Pick<RecordRow, 'id' | 'path' | 'title' | 'revision'>>()
+    const files = results.slice(0, limit)
+    return { files, next_after: results.length > limit ? files.at(-1)?.path ?? null : null }
+  }
+
+  async readFile(spaceId: string, path: string) {
+    requireSpace(this.principal, spaceId)
+    const file = await this.db.prepare(`
+      SELECT id, revision FROM records
+      WHERE space_id = ? AND path = ? COLLATE NOCASE AND status NOT IN ('archived', 'superseded')
+    `).bind(spaceId, recordPath.parse(path)).first<Pick<RecordRow, 'id' | 'revision'>>()
+    if (!file) throw new VaultError('not_found', 'Space or record unavailable.')
+    return this.read(file.id, file.revision)
+  }
 
   async search(spaceId: string, query: string, limit: number, includeRelated = true) {
     requireSpace(this.principal, spaceId)
     const terms = (query.match(/[\p{L}\p{N}]+/gu) ?? []).slice(0, 12)
+    if (!terms.length) {
+      const { results } = await this.db.prepare(`
+        SELECT id, path, title, type, status, revision, updated_at, substr(markdown, 1, 240) AS excerpt
+        FROM records
+        WHERE space_id = ? AND status NOT IN ('archived', 'superseded')
+        ORDER BY updated_at DESC, id
+        LIMIT ?
+      `).bind(spaceId, limit).all()
+      return { records: results, related: [] }
+    }
     const match = `space_id:"${spaceId}" AND {title path markdown}:(${terms.map((term) => `"${term}"`).join(' AND ')})`
-    const matched = terms.length ? `
-      SELECT r.id, r.updated_at, lower(r.title) = lower(?2) AS exact_title,
-             snippet(memory_fts, 3, '', '', ' … ', 24) AS excerpt
-      FROM memory_fts JOIN records r ON r.rowid = memory_fts.rowid
-      WHERE memory_fts MATCH ?3 AND r.space_id = ?1 AND r.status NOT IN ('archived', 'superseded')
-    ` : `
-      SELECT id, updated_at, 0 AS exact_title, substr(markdown, 1, 240) AS excerpt
-      FROM records WHERE space_id = ?1 AND status NOT IN ('archived', 'superseded')
-    `
     const { results } = await this.db.prepare(`
-      WITH RECURSIVE matches AS MATERIALIZED (${matched} ORDER BY exact_title DESC, updated_at DESC, id LIMIT ?4),
-      tracked AS (SELECT id FROM matches),
-      ${currentRecordsSql},
-      ranked AS (
-        SELECT r.id, r.path, r.title, r.type, r.status, r.revision, r.updated_at, m.exact_title,
-               m.updated_at AS matched_at, m.id AS matched_record_id,
-               CASE WHEN r.id = m.id THEN m.excerpt ELSE substr(r.markdown, 1, 240) END AS excerpt,
-               ROW_NUMBER() OVER (PARTITION BY r.id ORDER BY m.exact_title DESC, m.updated_at DESC, m.id) AS choice
-        FROM matches m JOIN resolved latest ON latest.original_id = m.id
-        JOIN records r ON r.id = latest.current_id AND r.space_id = ?1
-        WHERE r.status NOT IN ('archived', 'superseded')
-      )
-      SELECT id, path, title, type, status, revision, updated_at, excerpt, matched_record_id
-      FROM ranked WHERE choice = 1
-      ORDER BY exact_title DESC, matched_at DESC, matched_record_id
-      LIMIT ?5
-    `).bind(spaceId, query, match, limit * 4, limit).all<{ id: string; matched_record_id: string }>()
-    const records = results.map(({ matched_record_id, ...record }) =>
-      matched_record_id === record.id ? record : { ...record, matched_record_id })
-    const related = includeRelated && terms.length
-      ? await relatedRecords(this.db, spaceId, records.slice(0, 5).map((record) => record.id))
+      SELECT r.id, r.path, r.title, r.type, r.status, r.revision, r.updated_at,
+             snippet(memory_fts, 3, '', '', ' … ', 24) AS excerpt
+      FROM memory_fts
+      JOIN records r ON r.rowid = memory_fts.rowid
+      WHERE memory_fts MATCH ? AND r.space_id = ? AND r.status NOT IN ('archived', 'superseded')
+      ORDER BY (lower(r.title) = lower(?)) DESC, r.updated_at DESC, r.id
+      LIMIT ?
+    `).bind(match, spaceId, query, limit).all<{ id: string }>()
+    const related = includeRelated
+      ? await relatedRecords(this.db, spaceId, results.slice(0, 5).map((record) => record.id))
       : []
-    return { records, related }
+    return { records: results, related }
   }
 
   async read(id: string, revision?: number) {
@@ -184,8 +307,7 @@ export class Vault {
     if (revision === undefined || revision === current.revision) return toRecord(current)
     const historical = await this.db.prepare(`
       SELECT r.id, r.space_id, v.path, v.title, v.type, v.status, v.markdown, v.sources,
-             v.revision, r.created_at, v.committed_at AS updated_at, v.writer_id, c.label AS writer, r.import_origin,
-             v.connected_origin, v.tags, v.review_metadata
+             v.revision, r.created_at, v.committed_at AS updated_at, v.writer_id, c.label AS writer
       FROM revisions v
       JOIN records r ON r.id = v.record_id
       JOIN connections c ON c.id = v.writer_id
@@ -195,67 +317,26 @@ export class Vault {
     return toRecord(historical)
   }
 
-  private insertRecord(input: z.infer<typeof createRecord>, now: string, imported?: ReviewedImport) {
-    const statement = this.db.prepare(`
-      INSERT INTO records (id, space_id, path, title, type, status, markdown, sources,
-                           revision, created_at, updated_at, writer_id, linked_paths, import_fingerprint, import_origin,
-                           tags, review_metadata)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?
-      ${imported ? `WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.space_id = ? AND ${importMatch})` : ''}
-      ON CONFLICT DO NOTHING
-      RETURNING *
-    `)
-    return statement.bind(crypto.randomUUID(), input.space_id, input.path, input.title, input.type,
-      input.type === 'decision' ? 'proposed' : 'active', input.markdown, JSON.stringify(input.sources),
-      now, now, this.principal.id, JSON.stringify(linkedPaths(input.markdown, input.path)),
-      imported?.fingerprint ?? null, imported ? JSON.stringify({ ...imported.origin, imported_at: now }) : null, JSON.stringify(input.tags),
-      encodeReviewMetadata(input.review),
-      ...(imported ? [input.space_id, imported.fingerprint, comparableMarkdown(input.markdown)] : []))
-  }
-
   async create(input: z.infer<typeof createRecord>) {
     requireSpace(this.principal, input.space_id, true)
-    requireNativePath(input.path)
-    const row = await this.insertRecord(input, new Date().toISOString()).first<RecordRow>()
+    const now = new Date().toISOString()
+    const row = await this.db.prepare(`
+      INSERT INTO records (id, space_id, path, title, type, status, markdown, sources,
+                           revision, created_at, updated_at, writer_id, linked_paths)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+      ON CONFLICT (space_id, path) DO NOTHING
+      RETURNING *
+    `).bind(crypto.randomUUID(), input.space_id, input.path, input.title, input.type,
+      input.type === 'decision' ? 'proposed' : 'active', input.markdown, JSON.stringify(input.sources),
+      now, now, this.principal.id, JSON.stringify(linkedPaths(input.markdown, input.path))).first<RecordRow>()
     if (!row) throw new VaultError('path_taken', 'A record already uses this path in the space.')
     return toRecord({ ...row, writer: this.principal.label })
-  }
-
-  private requireImportSpace(spaceId: string) {
-    if (this.principal.role !== 'owner') throw new VaultError('owner_required', 'The owner reviews each import.')
-    requireSpace(this.principal, spaceId, true)
-  }
-
-  async importMatches(spaceId: string, entries: ImportPreview[]) {
-    this.requireImportSpace(spaceId)
-    const rows = await this.db.batch<{ id: string; title: string }>(entries.map((entry) => this.db.prepare(`
-      SELECT r.id, r.title FROM records r WHERE r.space_id = ? AND ${importMatch}
-      ORDER BY r.created_at, r.id LIMIT 1
-    `).bind(spaceId, entry.fingerprint, comparableMarkdown(entry.markdown))))
-    return rows.map(({ results }) => results[0])
-  }
-
-  async importRecords(spaceId: string, entries: ReviewedImport[]) {
-    this.requireImportSpace(spaceId)
-    for (const { record } of entries) requireNativePath(record.path)
-    const now = new Date().toISOString()
-    const rows = await this.db.batch<RecordRow>(entries.map((entry) =>
-      this.insertRecord({ ...entry.record, space_id: spaceId }, now, entry)))
-    const records = rows.flatMap(({ results }) => results.map(toRecord))
-    return { records, skipped: entries.length - records.length }
   }
 
   async update(id: string, expectedRevision: number, patch: z.infer<typeof recordPatch>, ownerEdit = false) {
     const current = await this.read(id)
     requireSpace(this.principal, current.space_id, true)
-    if (current.connected_from) throw new VaultError('read_only', 'Edit this note in its connected source.')
-    if (patch.path && patch.path !== current.path) requireNativePath(patch.path)
-    if (current.revision !== expectedRevision) {
-      if (expectedRevision < current.revision) {
-        await recordRejectedRevision(this.db, current.space_id, id, expectedRevision, this.principal.id)
-      }
-      throw revisionConflict(current.revision)
-    }
+    if (current.revision !== expectedRevision) throw revisionConflict(current.revision)
     const ownerApproval = ownerEdit && this.principal.role === 'owner' && current.status === 'approved'
     if (current.status !== 'active' && current.status !== 'proposed' && !ownerApproval) {
       throw new VaultError('protected_status', 'Create a proposal for the owner to review.')
@@ -264,22 +345,18 @@ export class Vault {
     const markdown = patch.markdown ?? current.markdown
     const next = await this.db.prepare(`
       UPDATE records
-      SET path = ?, title = ?, markdown = ?, sources = ?, tags = ?, review_metadata = ?, revision = revision + 1,
+      SET path = ?, title = ?, markdown = ?, sources = ?, revision = revision + 1,
           updated_at = ?, writer_id = ?, linked_paths = ?
       WHERE id = ? AND space_id = ? AND revision = ?
         AND NOT EXISTS (SELECT 1 FROM records WHERE space_id = ? AND path = ? AND id <> ?)
       RETURNING *
     `).bind(path, patch.title ?? current.title, markdown,
-      JSON.stringify(patch.sources ?? current.sources), JSON.stringify(patch.tags ?? current.tags),
-      encodeReviewMetadata(patch.review ?? current.review), new Date().toISOString(), this.principal.id,
+      JSON.stringify(patch.sources ?? current.sources), new Date().toISOString(), this.principal.id,
       JSON.stringify(linkedPaths(markdown, path)),
       id, current.space_id, expectedRevision, current.space_id, path, id).first<RecordRow>()
     if (!next) {
       const latest = await this.read(id)
-      if (latest.revision !== expectedRevision) {
-        await recordRejectedRevision(this.db, latest.space_id, id, expectedRevision, this.principal.id)
-        throw revisionConflict(latest.revision)
-      }
+      if (latest.revision !== expectedRevision) throw revisionConflict(latest.revision)
       throw new VaultError('path_taken', 'A record already uses this path in the space.')
     }
     return toRecord({ ...next, writer: this.principal.label })

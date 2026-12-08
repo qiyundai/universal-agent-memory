@@ -6,13 +6,13 @@
 
 Keep raw visual values in the token file. The stylesheet uses native values where their behavior carries meaning, including `inherit`, `currentColor`, and `0`. Grid tracks and responsive breakpoints express layout.
 
-The explorer loads the approved DM Sans variable font from the Worker. [Font license](../src/ui/fonts/dm-sans-OFL.txt)
-
 ## Shared components
 
 The explorer uses the shared templates in `src/ui/views.ts` for navigation, buttons, fields, rows, status labels, and panels. Keep labels visible or accessible. Keep status labels legible without color, use native form controls, and preserve visible keyboard focus.
 
-The file tree and note share the desktop workspace. On narrow screens, the library and note use their own pages. The same Details content opens as a dialog or pins beside the note, and preferences last for the current browser tab. The library, editor, checkups, and connections share the toolbar, type scale, and controls.
+UAM uses the self-hosted DM Sans variable font. The desktop file tree stays beside the note. On smaller screens, the library and note use separate views. The same Details content opens in a dialog or pins beside the note. [Font license](../src/ui/fonts/dm-sans-OFL.txt)
+
+The sign-in and setup pages share the explorer’s typography, colors, and controls. Their preview shows the same file tree and note structure using example content. Each step tells people what happens when they continue.
 
 ## Changes
 

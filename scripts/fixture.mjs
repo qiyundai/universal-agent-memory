@@ -37,16 +37,14 @@ export function makeFixture() {
   }
 }
 
-export function quote(value) {
+function quote(value) {
   return `'${value.replaceAll("'", "''")}'`
 }
 
 export function fixtureSql(fixture) {
-  const { vault, otherVault, space, privateSpace, otherSpace, now, clients, hosted } = fixture
-  const ownerEmail = hosted ? quote(hosted.ownerEmail) : 'NULL'
+  const { vault, otherVault, space, privateSpace, otherSpace, now, clients } = fixture
   const statements = [
-    `INSERT INTO vaults (id, owner_email) VALUES (${quote(vault)}, ${ownerEmail}), (${quote(otherVault)}, NULL)
-      ON CONFLICT (id) DO NOTHING`,
+    `INSERT INTO vaults (id) VALUES (${quote(vault)}), (${quote(otherVault)}) ON CONFLICT (id) DO NOTHING`,
     `INSERT INTO spaces (id, vault_id, title) VALUES
       (${quote(space)}, ${quote(vault)}, 'Harbor Sketch'),
       (${quote(privateSpace)}, ${quote(vault)}, 'Unrelated Observatory'),
@@ -54,9 +52,8 @@ export function fixtureSql(fixture) {
   ]
   for (const client of Object.values(clients)) {
     const hash = createHash('sha256').update(client.token).digest('hex')
-    const expires = hosted && client.role === 'owner' ? now : client.expires
     statements.push(`INSERT INTO connections (id, vault_id, label, role, token_hash, expires_at)
-      VALUES (${[client.id, client.tenant, client.label, client.role, hash, expires].map(quote).join(', ')})
+      VALUES (${[client.id, client.tenant, client.label, client.role, hash, client.expires].map(quote).join(', ')})
       ON CONFLICT (id) DO NOTHING`)
     statements.push(`INSERT INTO connection_spaces (vault_id, connection_id, space_id, access)
       VALUES (${[client.tenant, client.id, client.scope, client.access].map(quote).join(', ')})
