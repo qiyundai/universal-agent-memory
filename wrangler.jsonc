@@ -3,11 +3,12 @@
   "name": "universal-agent-memory",
   "main": "src/worker.ts",
   "compatibility_date": "2026-12-01",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "send_metrics": false,
   "preview_urls": false,
   "rules": [
-    { "type": "Text", "globs": ["**/*.css"], "fallthrough": true }
+    { "type": "Text", "globs": ["**/*.css", "**/*.client.js"], "fallthrough": true },
+    { "type": "Data", "globs": ["**/*.woff2"], "fallthrough": true }
   ],
   "observability": {
     "enabled": false

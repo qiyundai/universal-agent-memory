@@ -1,17 +1,25 @@
 @layer tokens, base, layout, components, utilities;
 
+@font-face {
+  font-family: "DM Sans";
+  src: url("/vault/fonts/dm-sans.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+}
+
 @layer tokens {
   :root {
     --white: #fff;
-    --gray-50: #f6f8fa;
-    --gray-100: #edf1f5;
-    --gray-300: #d0d9e2;
+    --gray-50: #f6f7f9;
+    --gray-100: #f0f2f5;
+    --gray-300: #e6e9ee;
     --gray-500: #768698;
-    --gray-600: #4d5c6f;
-    --gray-900: #152338;
-    --blue-50: #e9f2fc;
-    --blue-700: #1c5390;
-    --blue-800: #163f71;
+    --gray-600: #5a6472;
+    --gray-900: #1a212b;
+    --blue-50: #eff4ff;
+    --blue-700: #3157ae;
+    --blue-800: #23418a;
     --green-50: #e5f4e9;
     --green-800: #1b5734;
     --amber-50: #fff2d7;
@@ -27,28 +35,45 @@
     --space-8: 2rem;
     --space-10: 2.5rem;
     --space-12: 3rem;
-    --font-ui: system-ui, "Segoe UI", sans-serif;
+    --space-16: 4rem;
+    --font-ui: "DM Sans", "Segoe UI", system-ui, sans-serif;
     --font-code: ui-monospace, "Cascadia Code", Consolas, monospace;
     --text-small: .875rem;
     --text-base: 1rem;
     --text-lead: 1.125rem;
     --text-heading: 1.625rem;
+    --text-title: clamp(2.625rem, 1.8rem + 2.2vw, 3.75rem);
+    --text-note: 1.0625rem;
     --weight-medium: 550;
     --weight-strong: 650;
     --leading-ui: 1.45;
+    --leading-title: 1.05;
     --leading-copy: 1.65;
+    --tracking-title: -.055em;
     --radius-small: .375rem;
     --radius-medium: .625rem;
+    --radius-large: 1rem;
+    --radius-pill: 999px;
     --border-thin: 1px;
     --ring-width: 2px;
     --control-height: 2.75rem;
-    --aside-width: 15rem;
-    --detail-width: 17rem;
-    --shell-width: 96rem;
-    --reading-width: 72ch;
+    --aside-width: 13rem;
+    --detail-width: 18.5rem;
+    --dialog-width: 22rem;
+    --menu-width: 14rem;
+    --shell-width: 84rem;
+    --reading-width: 40rem;
+    --library-width: 46rem;
+    --search-width: 19rem;
     --login-width: 30rem;
     --code-height: 28rem;
-    --canvas: var(--gray-50);
+    --workspace-gutter: clamp(var(--space-4), 3.3vw, var(--space-12));
+    --workspace-top: clamp(var(--space-6), 5.5vw, 5.5rem);
+    --workspace-gap: clamp(var(--space-5), 6.65vw, 6rem);
+    --icon-size: 1.125rem;
+    --status-dot: .4375rem;
+    --toolbar-height: 4.875rem;
+    --canvas: var(--white);
     --surface: var(--white);
     --surface-muted: var(--gray-100);
     --surface-selected: var(--blue-50);
@@ -66,5 +91,7 @@
     --pending-surface: var(--amber-50);
     --danger-text: var(--red-800);
     --danger-surface: var(--red-50);
+    --overlay: rgb(24 33 49 / 22%);
+    --floating-shadow: 0 1.5rem 5rem rgb(24 33 49 / 14%);
   }
 }

@@ -21,6 +21,7 @@
     "check": "npm run typecheck && npm run lint:css && npm test && npm run test:ui"
   },
   "dependencies": {
+    "@cloudflare/workers-oauth-provider": "1.4.0",
     "@modelcontextprotocol/server": "2.4.0",
     "fflate": "0.8.3",
     "markdown-it": "15.0.3",

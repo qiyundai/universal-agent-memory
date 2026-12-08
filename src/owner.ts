@@ -14,12 +14,23 @@ export type Listing = {
   writer: string
 }
 
+export type TreeFile = Pick<Listing, 'id' | 'path' | 'title' | 'type'>
+
 type OwnerEntry = Listing & { markdown: string; sources: string }
 type Revision = { revision: number; title: string; status: string; committed_at: string; writer: string }
 
 export class OwnerVault {
   constructor(readonly vault: Vault) {
     if (vault.principal.role !== 'owner') throw new VaultError('owner_required', 'The vault owner must sign in.')
+  }
+
+  async fileTree(spaceId: string) {
+    requireSpace(this.vault.principal, spaceId)
+    const { results } = await this.vault.db.prepare(`
+      SELECT id, path, title, type FROM records WHERE space_id = ?
+      ORDER BY path COLLATE NOCASE, id LIMIT 500
+    `).bind(spaceId).all<TreeFile>()
+    return results
   }
 
   async listing(spaceId: string, folder: string, query: string, status: string, page: number) {
@@ -206,13 +217,19 @@ export class OwnerVault {
   }
 
   async revokeConnection(spaceId: string, id: string) {
-    requireSpace(this.vault.principal, spaceId, true)
-    const result = await this.vault.db.prepare(`
+    const { db, principal } = this.vault
+    requireSpace(principal, spaceId)
+    const canWrite = principal.spaces.some((space) => space.id === spaceId && space.access === 'write')
+    const result = await db.prepare(`
       UPDATE connections SET revoked_at = ?
       WHERE id = ? AND vault_id = ? AND role = 'agent' AND revoked_at IS NULL
+        AND (? OR token_hash = 'oauth:' || connections.id)
         AND EXISTS (SELECT 1 FROM connection_spaces WHERE connection_id = ? AND space_id = ?)
-    `).bind(new Date().toISOString(), id, this.vault.principal.vault_id, id, spaceId).run()
-    if (!result.meta.changes) throw new VaultError('not_found', 'The connection has already been revoked or is unavailable.')
+    `).bind(new Date().toISOString(), id, principal.vault_id, canWrite, id, spaceId).run()
+    if (!result.meta.changes) {
+      requireSpace(principal, spaceId, true)
+      throw new VaultError('not_found', 'The connection has already been revoked or is unavailable.')
+    }
   }
 
   async export(spaceIds: string[]) {

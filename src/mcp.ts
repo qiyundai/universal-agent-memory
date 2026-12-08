@@ -2,10 +2,12 @@ import { createMcpHandler, McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 import { Checkups } from './checkups'
 import {
-  completeReview, createRecord, issueInput, recordId, recordPatch, revisionNumber, shortText, VaultError,
+  completeReview, createRecord, issueInput, recordId, recordPatch, recordPath, revisionNumber, shortText, VaultError,
 } from './contracts'
 import { proposeRelationship, recordRelationships } from './graph'
-import { requireSpace, type Vault } from './vault'
+import { oauthScopes, requireSpace, type Vault } from './vault'
+
+const [readScope, writeScope] = oauthScopes
 
 const instructions = [
   'Find the relevant space and search for existing records before meaningful work.',
@@ -30,17 +32,37 @@ async function runTool(action: () => Promise<Record<string, unknown>>) {
   }
 }
 
-export function memoryMcp(vault: Vault) {
+export function memoryMcp(vault: Vault, oauth = false) {
   const checkups = new Checkups(vault)
+  const security = (scope: typeof readScope | typeof writeScope) => oauth
+    ? { securitySchemes: [{ type: 'oauth2', scopes: [scope] }] }
+    : undefined
   return createMcpHandler(() => {
-    const server = new McpServer({ name: 'Universal Agent Memory', version: '0.1.0' }, { instructions })
+    const server = new McpServer({ name: 'UAM', version: '0.1.0' }, { instructions })
 
     server.registerTool('list_spaces', {
       title: 'List memory spaces',
       description: 'Find the personal or project space authorized for this connection.',
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true },
+      _meta: security(readScope),
     }, async () => response({ spaces: vault.principal.spaces }))
+
+    server.registerTool('list_files', {
+      title: 'List Markdown files',
+      description: 'List current Markdown files by path in a project. Use next_after to continue listing files.',
+      inputSchema: z.object({ space_id: recordId, after: recordPath.optional(), limit: z.int().min(1).max(100).default(30) }),
+      annotations: { readOnlyHint: true },
+      _meta: security(readScope),
+    }, async ({ space_id, after, limit }) => runTool(() => vault.listFiles(space_id, after ?? null, limit)))
+
+    server.registerTool('read_file', {
+      title: 'Read Markdown file',
+      description: 'Open a Markdown file by its path in a project. Includes the record ID and revision for edits.',
+      inputSchema: z.object({ space_id: recordId, path: recordPath }),
+      annotations: { readOnlyHint: true },
+      _meta: security(readScope),
+    }, async ({ space_id, path }) => runTool(() => vault.readFile(space_id, path)))
 
     server.registerTool('search_memory', {
       title: 'Search memory',
@@ -52,6 +74,7 @@ export function memoryMcp(vault: Vault) {
         include_related: z.boolean().default(true),
       }),
       annotations: { readOnlyHint: true },
+      _meta: security(readScope),
     }, async ({ space_id, query, limit, include_related }) =>
       runTool(() => vault.search(space_id, query, limit, include_related)))
 
@@ -60,6 +83,7 @@ export function memoryMcp(vault: Vault) {
       description: 'Read Markdown, sources, and the current revision, or a specific historical revision for a checkup.',
       inputSchema: z.object({ record_id: recordId, revision: revisionNumber.optional() }),
       annotations: { readOnlyHint: true },
+      _meta: security(readScope),
     }, async ({ record_id, revision }) => runTool(() => vault.read(record_id, revision)))
 
     server.registerTool('get_related_memory', {
@@ -67,6 +91,7 @@ export function memoryMcp(vault: Vault) {
       description: 'Find directly linked records and backlinks in the shared space, with evidence and unresolved paths.',
       inputSchema: z.object({ record_id: recordId }),
       annotations: { readOnlyHint: true },
+      _meta: security(readScope),
     }, async ({ record_id }) => runTool(() => recordRelationships(vault, record_id)))
 
     server.registerTool('propose_relationship', {
@@ -82,6 +107,7 @@ export function memoryMcp(vault: Vault) {
         evidence: shortText,
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      _meta: security(writeScope),
     }, async (input) => runTool(async () => {
       requireSpace(vault.principal, input.space_id, true)
       return proposeRelationship(vault.db, { ...input, proposed_by: vault.principal.id })
@@ -92,6 +118,7 @@ export function memoryMcp(vault: Vault) {
       description: 'Save a durable note or a proposed decision with provenance. Search for an existing record first.',
       inputSchema: createRecord,
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      _meta: security(writeScope),
     }, async (input) => runTool(() => vault.create(input)))
 
     server.registerTool('update_memory', {
@@ -99,6 +126,7 @@ export function memoryMcp(vault: Vault) {
       description: 'Edit an active note or proposed decision. Supply its latest revision and the fields to change.',
       inputSchema: z.object({ record_id: recordId, expected_revision: revisionNumber, patch: recordPatch }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      _meta: security(writeScope),
     }, async ({ record_id, expected_revision, patch }) => runTool(() => vault.update(record_id, expected_revision, patch)))
 
     server.registerTool('flag_issue', {
@@ -106,6 +134,7 @@ export function memoryMcp(vault: Vault) {
       description: 'Report a suspected stale fact, ambiguity, duplicate, revision conflict, or broken link with evidence.',
       inputSchema: issueInput,
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      _meta: security(writeScope),
     }, async (input) => runTool(() => checkups.flag(input)))
 
     server.registerTool('get_checkup', {
@@ -117,6 +146,7 @@ export function memoryMcp(vault: Vault) {
         limit: z.int().min(1).max(20).default(10),
       }),
       annotations: { readOnlyHint: true },
+      _meta: security(readScope),
     }, async ({ session_id, after, limit }) => runTool(() => checkups.read(session_id, after, limit)))
 
     server.registerTool('complete_checkup', {
@@ -124,6 +154,7 @@ export function memoryMcp(vault: Vault) {
       description: 'Record the exact reviewed sequences and revisions, any issue outcomes, and a concise summary.',
       inputSchema: completeReview,
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      _meta: security(writeScope),
     }, async (input) => runTool(() => checkups.complete(input)))
 
     return server

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { Checkups } from '../checkups'
+import { emailAuthEnabled, emailIdentity, emailLoginLocation } from '../email-auth'
 import {
   createRecord, issueStatus, recordId, recordPatch, revisionNumber, VaultError,
 } from '../contracts'
@@ -7,22 +8,33 @@ import { recordRelationships, reviewRelationship } from '../graph'
 import { json, readBody, RequestTooLarge } from '../http'
 import { markdownParser } from '../markdown'
 import { OwnerVault } from '../owner'
-import { authenticate, authenticateOwner, requireSpace, Vault } from '../vault'
+import type { OAuthEnv } from '../oauth'
+import { authenticate, authenticateOwner, provisionOAuthOwner, requireSpace, signupLimit, Vault } from '../vault'
+import { copyTextPath, copyTextScript } from './connect-setup'
+import { connectPage, signupPage } from './onboarding'
 import {
-  connectionsPage, detail, document, editor, html, loginPage, recordList, reviewPage, shell, vaultUrl,
+  connectionsPage, detail, document, editor, html, loginPage, recordList, reviewPage, shell,
+  vaultUrl, type SignOut, type VaultPage,
 } from './views'
 import tokensCss from './tokens.css'
 import explorerCss from './explorer.css'
+import onboardingCss from './onboarding.css'
+import explorerScript from './explorer.client.js'
+import dmSans from './fonts/dm-sans.woff2'
 
 const sessionCookie = 'uam_trial'
-const csp = "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+const signupCookie = '__Host-uam_signup'
+const connectUrl = '/vault?view=connect'
+const signupNonce = z.uuid()
+const csp = "default-src 'none'; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+const interactiveCsp = `${csp}; script-src 'self'`
 const allowedStatus = z.enum(['all', 'active', 'proposed', 'approved', 'superseded', 'archived'])
 
 markdownParser.renderer.rules.image = (tokens, index) => html(tokens[index]?.content)
 
-function page(body: string, status = 200, headers = new Headers()) {
+function page(body: string, status = 200, headers = new Headers(), policy = csp) {
   headers.set('Content-Type', 'text/html; charset=utf-8')
-  headers.set('Content-Security-Policy', csp)
+  headers.set('Content-Security-Policy', policy)
   headers.set('Cache-Control', 'no-store')
   headers.set('X-Content-Type-Options', 'nosniff')
   headers.set('Referrer-Policy', 'same-origin')
@@ -35,9 +47,9 @@ function redirect(location: string, cookie?: string) {
   return new Response(null, { status: 303, headers })
 }
 
-function style(content: string) {
+function asset(content: string | ArrayBuffer, type = 'text/css; charset=utf-8') {
   return new Response(content, {
-    headers: { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'max-age=300', 'X-Content-Type-Options': 'nosniff' },
+    headers: { 'Content-Type': type, 'Cache-Control': 'max-age=300', 'X-Content-Type-Options': 'nosniff' },
   })
 }
 
@@ -45,12 +57,32 @@ function localTrial(url: URL, env: Env) {
   return env.TRIAL_MODE === 'enabled' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
 }
 
-function cookieToken(request: Request) {
+function cookieValue(request: Request, key: string) {
   for (const cookie of request.headers.get('Cookie')?.split(';') ?? []) {
     const [name, value] = cookie.trim().split('=')
-    if (name === sessionCookie && value) return value
+    if (name === key && value) return value
   }
   return null
+}
+
+function signupCookieValue(token: string, lifetime: number) {
+  return `${signupCookie}=${token}; Path=/; Max-Age=${lifetime}; Secure; HttpOnly; SameSite=Strict`
+}
+
+async function createOwnerFromSignup(request: Request, env: Env, email: string, limit: number, existing: boolean,
+  requireInvite: boolean) {
+  if (request.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/x-www-form-urlencoded') {
+    return notice('Submit the signup form to create a vault.', 415)
+  }
+  const fields = new URLSearchParams(await readBody(request, 1024))
+  const csrf = cookieValue(request, signupCookie)
+  if (!csrf || fields.get('csrf') !== csrf || !signupNonce.safeParse(csrf).success) {
+    return notice('Open the signup page again before creating a vault.', 403)
+  }
+  if (!existing && !(await provisionOAuthOwner(env.DB, email, limit, requireInvite)) && !(await authenticateOwner(env.DB, email))) {
+    return notice('Signup is unavailable for this account.', 403)
+  }
+  return redirect(connectUrl, signupCookieValue('', 0))
 }
 
 function sessionValue(token: string, lifetime: number, secure: boolean) {
@@ -74,7 +106,12 @@ async function ownerSession(request: Request, url: URL, env: Env, local: boolean
   return redirect('/vault', sessionValue(token, 3600, url.protocol === 'https:'))
 }
 
-async function ownerAction(request: Request, owner: OwnerVault, local: boolean) {
+async function workspacePage(owner: OwnerVault, space: string, view: VaultPage, signOut: SignOut) {
+  return page(shell(owner.vault.principal, space, await owner.fileTree(space), view, signOut),
+    200, new Headers(), interactiveCsp)
+}
+
+async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut) {
   const { vault } = owner
   const fields = new URLSearchParams(await readBody(request, 200_000))
   const space = recordId.parse(fields.get('space'))
@@ -92,8 +129,8 @@ async function ownerAction(request: Request, owner: OwnerVault, local: boolean) 
     const label = z.string().trim().min(1).max(80).parse(fields.get('label'))
     const access = z.enum(['read', 'write']).parse(fields.get('access'))
     const token = await owner.createConnection(space, label, access)
-    return page(shell(vault.principal, space, 'connections', 'Connections',
-      connectionsPage(space, await owner.connections(space), token), local))
+    return workspacePage(owner, space, { view: 'connections', title: 'Connections',
+      content: connectionsPage(space, await owner.connections(space), token) }, signOut)
   }
   if (intent === 'revoke_connection') {
     await owner.revokeConnection(space, recordId.parse(fields.get('connection')))
@@ -147,7 +184,7 @@ async function ownerAction(request: Request, owner: OwnerVault, local: boolean) 
   return redirect(location)
 }
 
-async function ownerView(url: URL, owner: OwnerVault, local: boolean) {
+async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, endpoint: string | null) {
   const { vault } = owner
   const params = url.searchParams
   const spaceId = params.get('space') ?? vault.principal.spaces[0]?.id ?? ''
@@ -164,47 +201,60 @@ async function ownerView(url: URL, owner: OwnerVault, local: boolean) {
     ])
     if (session && session.space_id !== space.id) return notice('This checkup belongs to a different space.', 404)
     const prompt = session
-      ? `Run a Universal Agent Memory checkup for ${space.title}. Session ${session.id}. Read each exact revision you examine, check related evidence, and acknowledge only the changes you actually reviewed.`
+      ? `Run a UAM checkup for ${space.title}. Session ${session.id}. Read each exact revision you examine, check related evidence, and acknowledge only the changes you actually reviewed.`
       : undefined
-    return page(shell(vault.principal, space.id, 'review', 'Memory Checkup',
-      reviewPage(space.id, issues, connections, overview, prompt), local))
+    return workspacePage(owner, space.id, { view: 'review', title: 'Memory Checkup',
+      content: reviewPage(space.id, issues, connections, overview, prompt) }, signOut)
   }
   if (view === 'connections') {
-    return page(shell(vault.principal, space.id, 'connections', 'Connections',
-      connectionsPage(space.id, await owner.connections(space.id)), local))
+    return workspacePage(owner, space.id, { view: 'connections', title: 'Connections',
+      content: connectionsPage(space.id, await owner.connections(space.id), undefined, Boolean(endpoint)) }, signOut)
   }
   const folder = (params.get('folder') ?? '').slice(0, 240)
-  if (view === 'new') return page(shell(vault.principal, space.id, 'files', 'New note', editor(space.id, space.title, folder), local))
+  if (view === 'new') return workspacePage(owner, space.id, { view: 'files', title: 'New note', folder,
+    content: editor(space.id, space.title, folder) }, signOut)
   const recordIdParam = params.get('record')
   if (recordIdParam) {
     const record = await vault.read(recordId.parse(recordIdParam))
     if (record.space_id !== space.id) return notice('This file is unavailable in the space.', 404)
+    const recordFolder = record.path.split('/').slice(0, -1).join('/')
     if (view === 'edit') {
-      return page(shell(vault.principal, space.id, 'files', record.title,
-        editor(space.id, space.title, record.path.split('/').slice(0, -1).join('/'), record), local))
+      return workspacePage(owner, space.id, { view: 'files', title: record.title, folder: recordFolder, record: record.id,
+        content: editor(space.id, space.title, recordFolder, record) }, signOut)
     }
     const previous = params.get('previous')
     const [graph, history, old] = await Promise.all([
       recordRelationships(vault, record.id),
-      view === 'history' ? owner.history(record.id) : undefined,
+      owner.history(record.id),
       previous && view === 'history' ? vault.read(record.id, revisionNumber.parse(Number(previous))) : undefined,
     ])
-    return page(shell(vault.principal, space.id, 'files', record.title, detail(space.title, record, graph, history, old), local))
+    return workspacePage(owner, space.id, { view: 'files', title: record.title, folder: recordFolder, record: record.id,
+      content: detail(space.title, record, graph, history, view === 'history' && !previous, old) }, signOut)
   }
   const query = (params.get('q') ?? '').trim().slice(0, 200)
   const status = allowedStatus.catch('all').parse(params.get('status'))
   const pageNumber = z.int().min(0).max(10_000).catch(0).parse(Number(params.get('page')))
   const listing = await owner.listing(space.id, folder, query, status, pageNumber)
-  return page(shell(vault.principal, space.id, 'files', space.title, recordList({
+  return workspacePage(owner, space.id, { view: 'files', title: space.title, folder, content: recordList({
     ...listing, space: space.id, name: space.title, folder, query, status, page: pageNumber,
-  }), local))
+  }) }, signOut)
 }
 
-export async function explorer(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+export async function explorer(request: Request, env: OAuthEnv, ctx: ExecutionContext, connectOrigin: string): Promise<Response> {
   const url = new URL(request.url)
-  if (request.method === 'GET' && url.pathname === '/vault/tokens.css') return style(tokensCss)
-  if (request.method === 'GET' && url.pathname === '/vault/explorer.css') return style(explorerCss)
-  const local = localTrial(url, env)
+  if (request.method === 'GET' && url.pathname === '/vault/tokens.css') return asset(tokensCss)
+  if (request.method === 'GET' && url.pathname === '/vault/explorer.css') return asset(explorerCss)
+  if (request.method === 'GET' && url.pathname === '/vault/onboarding.css') return asset(onboardingCss)
+  if (request.method === 'GET' && url.pathname === '/vault/explorer.js') return asset(explorerScript, 'text/javascript; charset=utf-8')
+  if (request.method === 'GET' && url.pathname === '/vault/fonts/dm-sans.woff2') return asset(dmSans, 'font/woff2')
+  if (request.method === 'GET' && url.pathname === copyTextPath) return asset(copyTextScript, 'text/javascript; charset=utf-8')
+  const endpoint = env.OAUTH_KV && url.origin === env.OAUTH_ISSUER ? new URL('/mcp', connectOrigin).href : null
+  const emailMode = emailAuthEnabled(env)
+  if (emailMode && !endpoint) return json({ code: 'not_found' }, 404)
+  const limit = endpoint ? signupLimit(env.UAM_SIGNUP_LIMIT) ?? (emailMode ? 0 : null) : null
+  if (url.pathname === '/') return limit === null ? json({ code: 'not_found' }, 404) : redirect(connectUrl)
+  const local = !emailMode && localTrial(url, env)
+  const signOut = emailMode ? 'email' : local ? 'trial' : false
   try {
     if (!(await env.REQUEST_LIMIT.limit({ key: `vault:${request.headers.get('CF-Connecting-IP') ?? 'local'}` })).success) {
       return notice('Too many requests. Try again in a minute.', 429)
@@ -213,13 +263,23 @@ export async function explorer(request: Request, env: Env, ctx: ExecutionContext
       return notice('Open the vault before submitting this form.', 403)
     }
     if (url.pathname === '/vault/session' && request.method === 'POST') return await ownerSession(request, url, env, local)
-    const identity = await ctx.access?.getIdentity()
-    const token = local ? cookieToken(request) : null
-    const principal = identity?.email ? await authenticateOwner(env.DB, identity.email) :
+    const email = emailMode ? await emailIdentity(request, env) : (await ctx.access?.getIdentity())?.email?.trim()
+    if (emailMode && !email && request.method === 'GET') return redirect(emailLoginLocation(url))
+    const token = local ? cookieValue(request, sessionCookie) : null
+    const principal = email ? await authenticateOwner(env.DB, email) :
       token ? await authenticate(env.DB, `Bearer ${token}`) : null
+    if (url.pathname === '/vault/signup' && request.method === 'POST' && limit !== null && email) {
+      return await createOwnerFromSignup(request, env, email, limit, principal?.role === 'owner', emailMode)
+    }
+    if (!principal && request.method === 'GET' && url.pathname === '/vault' && email && limit !== null) {
+      if (limit === 0) return notice('UAM signups are closed.', 403)
+      const csrf = signupNonce.safeParse(cookieValue(request, signupCookie)).data ?? crypto.randomUUID()
+      const headers = new Headers({ 'Set-Cookie': signupCookieValue(csrf, 900) })
+      return page(signupPage(email, csrf, signOut), 200, headers)
+    }
     if (principal?.role !== 'owner') return page(loginPage(local), 401)
     const owner = new OwnerVault(new Vault(env.DB, principal))
-    if (request.method === 'POST' && url.pathname === '/vault/action') return await ownerAction(request, owner, local)
+    if (request.method === 'POST' && url.pathname === '/vault/action') return await ownerAction(request, owner, signOut)
     if (request.method === 'GET' && url.pathname === '/vault/export') {
       const requestedSpace = url.searchParams.get('space')
       const spaces = requestedSpace ? [recordId.parse(requestedSpace)] : principal.spaces.map((space) => space.id)
@@ -230,7 +290,12 @@ export async function explorer(request: Request, env: Env, ctx: ExecutionContext
         },
       })
     }
-    if (request.method === 'GET' && url.pathname === '/vault') return await ownerView(url, owner, local)
+    if (request.method === 'GET' && url.pathname === '/vault') {
+      if (endpoint && url.searchParams.get('view') === 'connect') {
+        return page(connectPage(endpoint, signOut), 200, new Headers(), interactiveCsp)
+      }
+      return await ownerView(url, owner, signOut, endpoint)
+    }
     return notice('This page is unavailable.', 404)
   } catch (error) {
     if (error instanceof VaultError) {
