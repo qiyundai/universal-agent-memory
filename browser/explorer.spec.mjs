@@ -229,11 +229,13 @@ test('renames the same project through the vault menu and preserves assistant ac
   await expect(page.getByRole('main').getByRole('link', { name: /Harbor Sketch state/ })).toBeVisible()
 
   const discovery = await page.request.post(new URL('/mcp', base).href, {
-    headers: { Authorization: `Bearer ${fixture.clients.codex.token}`, Accept: 'application/json, text/event-stream',
-      'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'tools/call' },
+    headers: { Authorization: `Bearer ${fixture.clients.codex.token}`, Accept: 'application/json, text/event-stream' },
     data: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_spaces', arguments: {} } },
   })
-  expect(discovery.ok()).toBe(true)
-  const result = await discovery.json()
+  const body = await discovery.text()
+  expect(discovery.status(), body).toBe(200)
+  const result = discovery.headers()['content-type']?.includes('text/event-stream')
+    ? JSON.parse(body.split('\n').find((line) => line.startsWith('data: ')).slice(6))
+    : JSON.parse(body)
   expect(result.result.structuredContent.spaces).toEqual([{ id: fixture.space, title: 'Harbor Archive', access: 'write' }])
 })
