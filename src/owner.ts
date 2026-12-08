@@ -1,5 +1,5 @@
 import { zipSync, strToU8 } from 'fflate'
-import { VaultError } from './contracts'
+import { projectTitle, VaultError } from './contracts'
 import { hashToken, requireSpace, type Vault } from './vault'
 import { linkedPaths } from './markdown'
 
@@ -22,6 +22,14 @@ type Revision = { revision: number; title: string; status: string; committed_at:
 export class OwnerVault {
   constructor(readonly vault: Vault) {
     if (vault.principal.role !== 'owner') throw new VaultError('owner_required', 'The vault owner must sign in.')
+  }
+
+  async renameProject(spaceId: string, title: string) {
+    const { db, principal } = this.vault
+    requireSpace(principal, spaceId, true)
+    const result = await db.prepare('UPDATE spaces SET title = ? WHERE id = ? AND vault_id = ?')
+      .bind(projectTitle.parse(title), spaceId, principal.vault_id).run()
+    if (!result.meta.changes) throw new VaultError('not_found', 'This project is unavailable.')
   }
 
   async fileTree(spaceId: string) {
