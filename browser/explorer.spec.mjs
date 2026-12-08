@@ -37,8 +37,9 @@ test.beforeAll(async () => {
   await database.prepare(`
     INSERT INTO records (id, space_id, path, title, type, status, markdown, sources,
                          revision, created_at, updated_at, writer_id, linked_paths)
-    VALUES (?, ?, 'notes/glow-test.md', 'Glow test notes', 'note', 'active', ?, '[]', 1, ?, ?, ?, '["state.md"]')
+    VALUES (?, ?, 'notes/glow-test.md', 'Glow test notes', 'note', 'active', ?, ?, 1, ?, ?, ?, '["state.md"]')
   `).bind(crypto.randomUUID(), fixture.space, 'Check the [project state](../state.md) before running the test.',
+    JSON.stringify([{ label: 'Fictional timing log', url: 'https://example.invalid/glow-test' }]),
     fixture.now, fixture.now, fixture.clients.codex.id).run()
 })
 
@@ -57,19 +58,83 @@ for (const [name, width, height] of [['desktop', 1440, 900], ['phone', 390, 844]
   test(`renders accessible file details on ${name}`, async ({ page }) => {
     await page.setViewportSize({ width, height })
     await ownerLogin(page)
-    await page.getByRole('link', { name: 'Harbor Sketch state' }).click()
-    await expect(page.getByRole('heading', { name: 'Backlinks' })).toBeVisible()
-    await expect(page.getByRole('link', { name: 'Glow test notes' })).toBeVisible()
+    await page.getByRole('main').getByRole('link', { name: /Harbor Sketch state/ }).click()
+    const details = page.getByRole('dialog', { name: 'Details' })
+    await expect(details).toBeHidden()
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
     const accessibility = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa']).analyze()
     expect(accessibility.violations.map(({ id, nodes }) => [id, nodes.map((node) => node.target)])).toEqual([])
-    await expect(page).toHaveScreenshot(`vault-${name}.png`, {
-      fullPage: true,
-      mask: [page.locator('time'), page.locator('dd.identifier')],
-      maskColor: '#f6f8fa',
-    })
+    await expect(page).toHaveScreenshot(`vault-${name}.png`, { fullPage: true })
+
+    const trigger = page.getByRole('button', { name: 'Details', exact: true })
+    await trigger.click()
+    await expect(page.locator('#record-details:modal')).toBeVisible()
+    await expect(details.getByRole('heading', { name: 'Backlinks' })).toBeVisible()
+    await expect(details.getByRole('link', { name: 'Glow test notes' })).toBeVisible()
+    if (name === 'phone') await expect(details.getByRole('button', { name: 'Pin', exact: true })).toBeHidden()
+    const dialogAccess = await new AxeBuilder({ page }).include('#record-details').analyze()
+    expect(dialogAccess.violations.map(({ id, nodes }) => [id, nodes.map((node) => node.target)])).toEqual([])
+    await page.keyboard.press('Escape')
+    await expect(details).toBeHidden()
+    await expect(trigger).toBeFocused()
+
+    if (name === 'phone') {
+      await page.setViewportSize({ width: 320, height: 720 })
+      await expect(page.getByRole('navigation', { name: 'File tree' })).toBeHidden()
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
+      await page.getByRole('link', { name: 'Back to files' }).click()
+      await expect(page.getByRole('heading', { name: 'Harbor Sketch' })).toBeVisible()
+      await expect(page.getByRole('main').getByRole('link', { name: /Harbor Sketch state/ })).toBeVisible()
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
+    }
   })
 }
+
+test('uses the desktop file tree and keeps pinned details in sync while switching files', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await ownerLogin(page)
+  const tree = page.getByRole('navigation', { name: 'File tree' })
+  const folder = tree.locator('summary').filter({ hasText: /^notes$/ })
+  const glowNote = tree.getByRole('link', { name: 'Glow test notes' })
+  await folder.press('Space')
+  await expect(glowNote).toBeHidden()
+  await folder.press('Space')
+  await expect(glowNote).toBeVisible()
+  await page.getByRole('button', { name: 'Hide file tree' }).click()
+  await expect(tree).toBeHidden()
+  await page.getByRole('button', { name: 'Show file tree' }).click()
+  const stateNote = tree.getByRole('link', { name: 'Harbor Sketch state' })
+  await stateNote.click()
+  await expect(stateNote).toHaveAttribute('aria-current', 'page')
+
+  await page.getByRole('button', { name: 'Details', exact: true }).click()
+  const details = page.getByRole('dialog', { name: 'Details' })
+  await details.getByRole('button', { name: 'Pin', exact: true }).click()
+  await expect(details.getByRole('button', { name: 'Unpin' })).toHaveAttribute('aria-pressed', 'true')
+  await glowNote.click()
+  await expect(page.getByRole('heading', { name: 'Glow test notes' })).toBeVisible()
+  await expect(glowNote).toHaveAttribute('aria-current', 'page')
+  await expect(details.getByRole('link', { name: 'Harbor Sketch state' })).toBeVisible()
+  await expect(details.getByRole('link', { name: 'Fictional timing log' })).toHaveAttribute('href', 'https://example.invalid/glow-test')
+  await expect(page.locator('dialog:modal')).toHaveCount(0)
+  await details.getByRole('button', { name: 'Close details' }).click()
+  await expect(details).toBeHidden()
+  await page.reload()
+  await expect(details).toBeHidden()
+})
+
+test('searches the current space from a keyboard shortcut', async ({ page }) => {
+  await ownerLogin(page)
+  await page.keyboard.press('Control+k')
+  const search = page.getByRole('dialog', { name: 'Find a file' })
+  const query = search.getByLabel('Search Harbor Sketch')
+  await expect(query).toBeFocused()
+  await query.fill('Glow test')
+  await search.getByRole('button', { name: 'Search files' }).click()
+  const library = page.getByRole('main')
+  await expect(library.getByRole('link', { name: /Glow test notes/ })).toBeVisible()
+  await expect(library.getByRole('link', { name: /Harbor Sketch state/ })).toHaveCount(0)
+})
 
 test('edits, restores, exports, and deletes the same canonical Markdown', async ({ page }) => {
   await ownerLogin(page)
@@ -82,12 +147,15 @@ test('edits, restores, exports, and deletes the same canonical Markdown', async 
   await page.getByLabel('Markdown', { exact: true }).fill('Fictional corrected content.')
   await page.getByRole('button', { name: 'Save note' }).click()
   await expect(page.getByText('Fictional corrected content.', { exact: true })).toBeVisible()
-  await page.getByRole('link', { name: 'History' }).click()
-  await page.getByRole('link', { name: 'Revision 1' }).click()
+  const detailsButton = page.getByRole('button', { name: 'Details', exact: true })
+  const details = page.getByRole('dialog', { name: 'Details' })
+  await detailsButton.click()
+  await details.getByRole('link', { name: 'Revision 1', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Changes since revision 1' })).toBeVisible()
   await page.getByRole('button', { name: 'Restore this revision' }).click()
   await expect(page.getByText('Fictional initial content.', { exact: true })).toBeVisible()
-  await expect(page.getByText('Revision 3', { exact: true })).toBeVisible()
+  await detailsButton.click()
+  await expect(details.getByRole('link', { name: 'Revision 3', exact: true })).toBeVisible()
   const response = await page.request.get(new URL('/vault/export', base).href)
   expect(response.ok()).toEqual(true)
   const zip = unzipSync(await response.body())
@@ -95,14 +163,16 @@ test('edits, restores, exports, and deletes the same canonical Markdown', async 
   const record = manifest.records.find((item) => item.title === 'Browser validation')
   expect(strFromU8(zip[record.filename])).toBe('Fictional initial content.')
   expect(manifest.relationships).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'links_to' })]))
-  await page.getByText('Delete', { exact: true }).click()
-  await page.getByLabel('Delete this file and its live revisions').check()
-  await page.getByRole('button', { name: 'Confirm deletion' }).click()
+  await details.getByText('Manage file', { exact: true }).click()
+  await details.getByText('Delete', { exact: true }).click()
+  await details.getByLabel('Delete this file and its live revisions').check()
+  await details.getByRole('button', { name: 'Confirm deletion' }).click()
   await expect(page.getByRole('link', { name: 'Browser validation' })).toHaveCount(0)
 })
 
 test('starts an owner-scoped checkup and configures a deterministic reminder', async ({ page }) => {
   await ownerLogin(page)
+  await page.getByLabel('Spaces and vault tools').click()
   await page.getByRole('link', { name: 'Memory Checkup' }).click()
   await page.getByLabel('Unreviewed changes before a reminder').fill('1')
   await page.getByRole('button', { name: 'Save reminders' }).click()

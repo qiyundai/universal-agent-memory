@@ -3,12 +3,12 @@ import { resolve } from 'node:path'
 
 export function memoryBundle() {
   const directory = resolve('.generated/build')
-  const css = readdirSync(directory).filter((name) => name.endsWith('.css'))
+  const assets = readdirSync(directory).filter((name) => /\.(css|client\.js|woff2)$/.test(name))
   return {
     modulesRoot: directory,
     modules: [
       { type: 'ESModule', path: resolve(directory, 'worker.js') },
-      ...css.map((name) => ({ type: 'Text', path: resolve(directory, name) })),
+      ...assets.map((name) => ({ type: name.endsWith('.woff2') ? 'Data' : 'Text', path: resolve(directory, name) })),
     ],
   }
 }
