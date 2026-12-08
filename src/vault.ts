@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { recordId, recordPath, VaultError } from './contracts'
 import type { createRecord, recordPatch, sourceReference } from './contracts'
 import { relatedRecords } from './graph'
+import type { ImportOrigin, ImportPreview, ReviewedImport } from './imports'
 import { linkedPaths } from './markdown'
 
 type Connection = {
@@ -48,6 +49,8 @@ type RecordRow = {
   writer_id: string
   writer?: string
   linked_paths?: string
+  import_fingerprint?: string | null
+  import_origin?: string | null
 }
 
 type SourceReference = z.infer<typeof sourceReference>
@@ -231,8 +234,9 @@ export function requireSpace(principal: Principal, spaceId: string, write = fals
 }
 
 function toRecord(row: RecordRow) {
-  const { sources, linked_paths: _linkedPaths, ...rest } = row
-  return { ...rest, sources: JSON.parse(sources) as SourceReference[] }
+  const { sources, linked_paths: _linkedPaths, import_fingerprint: _importFingerprint, import_origin, ...rest } = row
+  return { ...rest, sources: JSON.parse(sources) as SourceReference[],
+    ...(import_origin ? { imported_from: JSON.parse(import_origin) as ImportOrigin } : {}) }
 }
 
 function revisionConflict(currentRevision: number): VaultError {
@@ -240,6 +244,13 @@ function revisionConflict(currentRevision: number): VaultError {
     current_revision: currentRevision,
   })
 }
+
+export function comparableMarkdown(value: string) {
+  return value.replace(/\r\n?/g, '\n').replace(/\n+$/g, '')
+}
+
+const importMatch = `(r.import_fingerprint = ? OR
+  rtrim(replace(replace(r.markdown, char(13, 10), char(10)), char(13), char(10)), char(10)) = ?)`
 
 export class Vault {
   constructor(readonly db: D1Database, readonly principal: Principal) {}
@@ -307,7 +318,7 @@ export class Vault {
     if (revision === undefined || revision === current.revision) return toRecord(current)
     const historical = await this.db.prepare(`
       SELECT r.id, r.space_id, v.path, v.title, v.type, v.status, v.markdown, v.sources,
-             v.revision, r.created_at, v.committed_at AS updated_at, v.writer_id, c.label AS writer
+             v.revision, r.created_at, v.committed_at AS updated_at, v.writer_id, c.label AS writer, r.import_origin
       FROM revisions v
       JOIN records r ON r.id = v.record_id
       JOIN connections c ON c.id = v.writer_id
@@ -317,20 +328,49 @@ export class Vault {
     return toRecord(historical)
   }
 
-  async create(input: z.infer<typeof createRecord>) {
-    requireSpace(this.principal, input.space_id, true)
-    const now = new Date().toISOString()
-    const row = await this.db.prepare(`
+  private insertRecord(input: z.infer<typeof createRecord>, now: string, imported?: ReviewedImport) {
+    return this.db.prepare(`
       INSERT INTO records (id, space_id, path, title, type, status, markdown, sources,
-                           revision, created_at, updated_at, writer_id, linked_paths)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-      ON CONFLICT (space_id, path) DO NOTHING
+                           revision, created_at, updated_at, writer_id, linked_paths, import_fingerprint, import_origin)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?
+      ${imported ? `WHERE NOT EXISTS (SELECT 1 FROM records r WHERE r.space_id = ? AND ${importMatch})` : ''}
+      ON CONFLICT DO NOTHING
       RETURNING *
     `).bind(crypto.randomUUID(), input.space_id, input.path, input.title, input.type,
       input.type === 'decision' ? 'proposed' : 'active', input.markdown, JSON.stringify(input.sources),
-      now, now, this.principal.id, JSON.stringify(linkedPaths(input.markdown, input.path))).first<RecordRow>()
+      now, now, this.principal.id, JSON.stringify(linkedPaths(input.markdown, input.path)),
+      imported?.fingerprint ?? null, imported ? JSON.stringify({ ...imported.origin, imported_at: now }) : null,
+      ...(imported ? [input.space_id, imported.fingerprint, comparableMarkdown(input.markdown)] : []))
+  }
+
+  async create(input: z.infer<typeof createRecord>) {
+    requireSpace(this.principal, input.space_id, true)
+    const row = await this.insertRecord(input, new Date().toISOString()).first<RecordRow>()
     if (!row) throw new VaultError('path_taken', 'A record already uses this path in the space.')
     return toRecord({ ...row, writer: this.principal.label })
+  }
+
+  private requireImportSpace(space: string) {
+    if (this.principal.role !== 'owner') throw new VaultError('owner_required', 'The owner reviews each import.')
+    requireSpace(this.principal, space, true)
+  }
+
+  async importMatches(space: string, entries: ImportPreview[]) {
+    this.requireImportSpace(space)
+    const rows = await this.db.batch<{ id: string; title: string }>(entries.map((entry) => this.db.prepare(`
+      SELECT r.id, r.title FROM records r WHERE r.space_id = ? AND ${importMatch}
+      ORDER BY r.created_at, r.id LIMIT 1
+    `).bind(space, entry.fingerprint, comparableMarkdown(entry.markdown))))
+    return rows.map(({ results }) => results[0])
+  }
+
+  async importRecords(space: string, entries: ReviewedImport[]) {
+    this.requireImportSpace(space)
+    const now = new Date().toISOString()
+    const rows = await this.db.batch<RecordRow>(entries.map((entry) =>
+      this.insertRecord({ ...entry.record, space_id: space }, now, entry)))
+    const records = rows.flatMap(({ results }) => results.map(toRecord))
+    return { records, skipped: entries.length - records.length }
   }
 
   async update(id: string, expectedRevision: number, patch: z.infer<typeof recordPatch>, ownerEdit = false) {

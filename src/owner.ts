@@ -1,4 +1,5 @@
 import { zipSync, strToU8 } from 'fflate'
+import { issueColumns, recentOutcomes, reviewIssue, reviewOutcome, type StoredIssue, type StoredOutcome } from './checkup-findings'
 import { projectTitle, VaultError } from './contracts'
 import { hashToken, requireSpace, type Vault } from './vault'
 import { linkedPaths } from './markdown'
@@ -18,6 +19,8 @@ export type TreeFile = Pick<Listing, 'id' | 'path' | 'title' | 'type'>
 
 type OwnerEntry = Listing & { markdown: string; sources: string }
 type Revision = { revision: number; title: string; status: string; committed_at: string; writer: string }
+type ExportedRevision = Revision & { record_id: string; space_id: string; path: string; type: string;
+  markdown: string; sources: string }
 
 export class OwnerVault {
   constructor(readonly vault: Vault) {
@@ -117,19 +120,23 @@ export class OwnerVault {
         FROM records WHERE id = ? AND space_id = ? AND revision = ?
       `).bind(new Date().toISOString(), principal.id, id, record.space_id, expected),
       db.prepare(`
+        DELETE FROM checkup_outcomes
+        WHERE checkup_id IN (SELECT id FROM checkups WHERE space_id = ?1)
+          AND EXISTS (SELECT 1 FROM records WHERE id = ?2 AND space_id = ?1 AND revision = ?3)
+          AND (EXISTS (
+            SELECT 1 FROM changes WHERE record_id = ?2 AND space_id = ?1
+              AND sequence IN (SELECT value FROM json_each(checkup_outcomes.examined_sequences))
+          ) OR EXISTS (
+            SELECT 1 FROM json_each(checkup_outcomes.issue_outcomes) outcome
+            JOIN issues i ON i.id = json_extract(outcome.value, '$.issue_id') AND i.space_id = ?1
+            JOIN json_each(i.record_ids) affected ON affected.value = ?2
+          ))
+      `).bind(record.space_id, id, expected),
+      db.prepare(`
         DELETE FROM issues WHERE space_id = ? AND EXISTS (
           SELECT 1 FROM json_each(issues.record_ids) WHERE value = ?
         ) AND EXISTS (SELECT 1 FROM records WHERE id = ? AND space_id = ? AND revision = ?)
       `).bind(record.space_id, id, id, record.space_id, expected),
-      db.prepare(`
-        DELETE FROM checkup_outcomes
-        WHERE checkup_id IN (SELECT id FROM checkups WHERE space_id = ?)
-          AND EXISTS (SELECT 1 FROM records WHERE id = ? AND space_id = ? AND revision = ?)
-          AND EXISTS (
-            SELECT 1 FROM changes WHERE record_id = ? AND space_id = ?
-              AND sequence IN (SELECT value FROM json_each(checkup_outcomes.examined_sequences))
-          )
-      `).bind(record.space_id, id, record.space_id, expected, id, record.space_id),
       db.prepare('DELETE FROM records WHERE id = ? AND space_id = ? AND revision = ?')
         .bind(id, record.space_id, expected),
     ])
@@ -141,10 +148,9 @@ export class OwnerVault {
   async issues(spaceId: string) {
     requireSpace(this.vault.principal, spaceId)
     return (await this.vault.db.prepare(`
-      SELECT id, kind, reason, status, reported_at
-      FROM issues WHERE space_id = ? AND status IN ('open', 'deferred')
-      ORDER BY reported_at DESC, id LIMIT 50
-    `).bind(spaceId).all<{ id: string; kind: string; reason: string; status: string; reported_at: string }>()).results
+      SELECT ${issueColumns} FROM issues i WHERE i.space_id = ? AND i.status IN ('open', 'deferred')
+      ORDER BY i.reported_at DESC, i.id LIMIT 50
+    `).bind(spaceId).all<StoredIssue>()).results.map(reviewIssue)
   }
 
   async reviewOverview(spaceId: string) {
@@ -158,11 +164,7 @@ export class OwnerVault {
           (SELECT MAX(completed_at) FROM checkups WHERE space_id = ?1) AS last_review
       `).bind(spaceId),
       db.prepare('SELECT weekly, change_threshold, configured_at FROM review_preferences WHERE space_id = ?').bind(spaceId),
-      db.prepare(`
-        SELECT o.summary, o.completed_at, json_array_length(o.examined_sequences) AS examined
-        FROM checkup_outcomes o JOIN checkups c ON c.id = o.checkup_id
-        WHERE c.space_id = ? ORDER BY o.completed_at DESC LIMIT 10
-      `).bind(spaceId),
+      recentOutcomes(db, spaceId),
     ])
     const pending = Number(counts?.results[0]?.pending ?? 0)
     const lastReview = counts?.results[0]?.last_review
@@ -172,7 +174,31 @@ export class OwnerVault {
     const since = String(lastReview ?? preference?.configured_at ?? '')
     const due = (weekly && Date.now() - Date.parse(since) >= 7 * 86_400_000) ||
       (threshold > 0 && pending >= threshold)
-    return { weekly, threshold, pending, due, history: history?.results ?? [] }
+    return { weekly, threshold, pending, due, history: ((history?.results ?? []) as StoredOutcome[]).map(reviewOutcome) }
+  }
+
+  async reviewDate(spaceId: string, recordId: string) {
+    requireSpace(this.vault.principal, spaceId)
+    const row = await this.vault.db.prepare(`
+      SELECT due.review_on FROM record_review_dates due JOIN records r ON r.id = due.record_id
+      WHERE r.space_id = ? AND r.id = ?
+    `).bind(spaceId, recordId).first<{ review_on: string }>()
+    return row?.review_on ?? ''
+  }
+
+  async setReviewDate(spaceId: string, recordId: string, revision: number, date: string) {
+    const { db, principal } = this.vault
+    requireSpace(principal, spaceId, true)
+    const current = 'SELECT id FROM records WHERE space_id = ?1 AND id = ?2 AND revision = ?3'
+    const update = date ? db.prepare(`
+      INSERT INTO record_review_dates (record_id, review_on)
+      SELECT id, ?4 FROM (${current}) WHERE true
+      ON CONFLICT(record_id) DO UPDATE SET review_on = excluded.review_on
+    `).bind(spaceId, recordId, revision, date) : db.prepare(`
+      DELETE FROM record_review_dates WHERE record_id IN (${current})
+    `).bind(spaceId, recordId, revision)
+    const [matched] = await db.batch([db.prepare(current).bind(spaceId, recordId, revision), update])
+    if (!matched?.results.length) throw new VaultError('revision_conflict', 'Reload the note before changing its review date.')
   }
 
   async setReviewPreferences(spaceId: string, weekly: boolean, threshold: number) {
@@ -240,13 +266,13 @@ export class OwnerVault {
     }
   }
 
-  async export(spaceIds: string[]) {
+  async export(spaceIds: string[], includeHistory = false) {
     for (const spaceId of spaceIds) requireSpace(this.vault.principal, spaceId)
     const scopes = JSON.stringify(spaceIds)
-    const [records, noteLinks, typed] = await this.vault.db.batch<Record<string, unknown>>([
+    const [records, noteLinks, typed, revisions] = await this.vault.db.batch<Record<string, unknown>>([
       this.vault.db.prepare(`
         SELECT r.id, r.space_id, r.path, r.title, r.type, r.status, r.markdown, r.sources, r.revision,
-               r.created_at, r.updated_at, s.title AS space, c.label AS writer
+               r.created_at, r.updated_at, s.title AS space, c.label AS writer, r.import_origin
         FROM records r JOIN spaces s ON s.id = r.space_id JOIN connections c ON c.id = r.writer_id
         WHERE r.space_id IN (SELECT value FROM json_each(?))
         ORDER BY r.space_id, r.path
@@ -259,18 +285,33 @@ export class OwnerVault {
         SELECT id, space_id, source_id, target_id, kind, status, source_revision, target_revision, evidence
         FROM relationships WHERE space_id IN (SELECT value FROM json_each(?))
       `).bind(scopes),
+      ...(includeHistory ? [this.vault.db.prepare(`
+        SELECT v.record_id, r.space_id, v.revision, v.path, v.title, v.type, v.status, v.markdown, v.sources,
+               v.committed_at, c.label AS writer
+        FROM revisions v JOIN records r ON r.id = v.record_id JOIN connections c ON c.id = v.writer_id
+        WHERE r.space_id IN (SELECT value FROM json_each(?)) AND v.revision < r.revision
+        ORDER BY r.space_id, v.record_id, v.revision
+      `).bind(scopes)] : []),
     ])
     const entries: Record<string, Uint8Array> = {}
-    const catalog = ((records?.results ?? []) as (OwnerEntry & { space_id: string; space: string })[])
-      .map(({ markdown, sources, ...item }) => {
+    const catalog = ((records?.results ?? []) as (OwnerEntry & { space_id: string; space: string;
+      import_origin: string | null })[])
+      .map(({ markdown, sources, import_origin, ...item }) => {
         const filename = `spaces/${item.space_id}/${item.path}`
         entries[filename] = strToU8(markdown)
-        return { ...item, filename, sources: JSON.parse(sources) as unknown }
+        return { ...item, filename, sources: JSON.parse(sources) as unknown,
+          ...(import_origin ? { imported_from: JSON.parse(import_origin) as unknown } : {}) }
       })
+    const history = ((revisions?.results ?? []) as ExportedRevision[]).map(({ markdown, sources, ...item }) => {
+      const filename = `history/spaces/${item.space_id}/${item.record_id}/revision-${item.revision}.md`
+      entries[filename] = strToU8(markdown)
+      return { ...item, filename, sources: JSON.parse(sources) as unknown }
+    })
     entries['manifest.json'] = strToU8(JSON.stringify({
       format_version: 1,
       records: catalog,
       relationships: [...(noteLinks?.results ?? []), ...(typed?.results ?? [])],
+      ...(includeHistory ? { history: { records: history } } : {}),
     }, null, 2) + '\n')
     return Uint8Array.from(zipSync(entries, { level: 0 })).buffer
   }

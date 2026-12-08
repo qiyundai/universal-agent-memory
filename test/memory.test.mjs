@@ -295,3 +295,109 @@ test('requires owner review to activate a typed relationship between scoped revi
   const after = await call('codex', 'get_related_memory', { record_id: state.id })
   assert.equal(after.related.find((item) => item.id === note.id).kind, 'cites')
 })
+
+test('finds same-project duplicates and due notes and records exact review outcomes', async () => {
+  const body = 'The calibration standard was checked before the measurement.'
+  const first = await call('codex', 'create_memory', {
+    space_id: fixture.space, path: 'notes/calibration-first.md', title: 'Calibration one', type: 'note', markdown: body,
+  })
+  const second = await call('codex', 'create_memory', {
+    space_id: fixture.space, path: 'notes/calibration-second.md', title: 'Calibration two', type: 'note', markdown: `${body}\r\n`,
+  })
+  const privateNote = await call('outsider', 'create_memory', {
+    space_id: fixture.privateSpace, path: 'notes/calibration.md', title: 'Private calibration', type: 'note', markdown: body,
+  })
+  await database.prepare('INSERT INTO record_review_dates (record_id, review_on) VALUES (?, ?), (?, ?)')
+    .bind(first.id, '2000-01-01', privateNote.id, '2000-01-01').run()
+
+  const started = await checkup()
+  const review = await call('codex', 'get_checkup', { session_id: started.id, limit: 20 })
+  const duplicate = review.issues.find(({ origin }) => origin === 'exact_duplicate')
+  const overdue = review.issues.find(({ origin }) => origin === 'overdue_review')
+  assert.deepEqual(duplicate.affected_revisions.map(({ record_id }) => record_id).sort(), [first.id, second.id].sort())
+  assert.ok(duplicate.affected_revisions.every(({ revision }) => revision === 1))
+  assert.deepEqual(overdue.affected_revisions.map(({ record_id, revision }) => [record_id, revision]), [[first.id, 1]])
+
+  const sameFindings = await call('codex', 'get_checkup', { session_id: (await checkup()).id })
+  assert.deepEqual(sameFindings.issues.filter(({ origin }) => origin !== 'reported').map(({ id }) => id).sort(),
+    [duplicate.id, overdue.id].sort())
+
+  const examined = review.changes.filter(({ record_id }) => record_id === first.id).map(changeEntry)
+  const saved = await call('codex', 'complete_checkup', {
+    session_id: started.id, examined, summary: 'Reviewed the first calibration and kept its due note open.',
+    issue_outcomes: [{ issue_id: overdue.id, status: 'deferred' }],
+  })
+  assert.equal(saved.examined, 1)
+  const recorded = await call('codex', 'get_checkup', { session_id: started.id })
+  assert.deepEqual(recorded.outcomes[0].examined_revisions, [
+    { record_id: first.id, title: 'Calibration one', revision: 1, current_revision: 1 },
+  ])
+  assert.equal(recorded.outcomes[0].issue_outcomes[0].issue_id, overdue.id)
+  assert.equal(recorded.outcomes[0].issue_outcomes[0].status, 'deferred')
+
+  await call('codex', 'update_memory', {
+    record_id: second.id, expected_revision: 1, patch: { markdown: 'Recalibrated using a different standard.' },
+  })
+  const afterEdit = await call('codex', 'get_checkup', { session_id: (await checkup()).id })
+  assert.equal(afterEdit.issues.some(({ id }) => id === duplicate.id), false)
+  assert.equal(afterEdit.issues.find(({ id }) => id === overdue.id).status, 'deferred')
+})
+
+test('keeps imports owner-scoped, records provenance, and skips concurrent duplicates', async () => {
+  const origin = 'http://localhost'
+  const post = (path, body, client = 'owner') => memory.fetch(new Request(origin + path, {
+    method: 'POST', headers: { Origin: origin, Cookie: `uam_trial=${fixture.clients[client].token}` }, body,
+  }))
+  const existing = await call('codex', 'read_memory', { record_id: fixture.stateId })
+  const source = { label: 'Fictional maintenance log', url: 'https://example.invalid/maintenance' }
+  const upload = new FormData()
+  upload.set('space', fixture.space)
+  upload.append('files', new File(['# Dock wiring\r\n\r\nUnreviewed wiring draft.'], 'wiring.md'))
+  upload.append('files', new File(['Do not import this note.'], 'excluded.txt'))
+  upload.append('files', new File([JSON.stringify({
+    memories: [{ title: 'Service checklist', markdown: 'Check the spare controller.', sources: [source] }],
+  })], 'memories.json'))
+  upload.append('files', new File([existing.markdown + '\r\n'], 'already-here.md'))
+
+  assert.equal((await post('/vault/import/preview', upload, 'codex')).status, 401)
+  const preview = await post('/vault/import/preview', upload)
+  const page = await preview.text()
+  assert.equal(preview.status, 200, page.match(/role="alert" class="notice">([^<]*)/)?.[1])
+  assert.match(page, /Duplicate/)
+  assert.equal(await database.prepare('SELECT id FROM records WHERE import_fingerprint IS NOT NULL').first(), null)
+
+  const encoded = page.match(/name="entries" value="([^"]+)"/)?.[1]
+  assert.ok(encoded)
+  const manifest = encoded.replaceAll('&quot;', '"').replaceAll('&#39;', "'")
+    .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&')
+  const save = (space) => {
+    const form = new FormData()
+    form.set('space', space)
+    form.set('entries', manifest)
+    for (const [entry, title, markdown] of [
+      ['0', 'Verified dock wiring', 'Use the lower wiring channel.'],
+      ['2', 'Service checklist', 'Check the spare controller.'],
+      ['3', 'Duplicate state', existing.markdown],
+    ]) {
+      form.append('include', entry)
+      form.set(`title_${entry}`, title)
+      form.set(`markdown_${entry}`, markdown)
+    }
+    return post('/vault/import/save', form)
+  }
+  assert.equal((await save(fixture.otherSpace)).status, 404)
+  const results = await Promise.all([save(fixture.space), save(fixture.space)])
+  assert.deepEqual(results.map(({ status }) => status), [200, 200])
+  const receipts = await Promise.all(results.map((result) => result.text()))
+  assert.equal(receipts.filter((receipt) => /Saved 2 notes\. Skipped 1 entry/.test(receipt)).length, 1)
+  assert.equal(receipts.filter((receipt) => /Saved 0 notes\. Skipped 3 entries/.test(receipt)).length, 1)
+
+  const { records } = await call('codex', 'search_memory', { space_id: fixture.space, query: 'Service checklist' })
+  assert.equal(records.length, 1)
+  const imported = await call('codex', 'read_memory', { record_id: records[0].id })
+  assert.equal(imported.title, 'Service checklist')
+  assert.deepEqual(imported.sources, [source])
+  assert.equal(imported.imported_from.name, 'memories.json')
+  assert.equal(imported.imported_from.format, 'memory_export')
+  assert.equal((await call('secondOwner', 'read_memory', { record_id: imported.id })).code, 'not_found')
+})

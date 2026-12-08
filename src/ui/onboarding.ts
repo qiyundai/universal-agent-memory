@@ -1,5 +1,5 @@
 import { copyTextPath, terminalSetup } from './connect-setup'
-import { document, html, type SignOut } from './views'
+import { copyControl, document, html, type SignOut } from './views'
 
 type OnboardingOptions = { signOut?: SignOut; preview?: boolean; headingId?: string; heading?: string }
 
@@ -55,10 +55,6 @@ export function signupPage(email: string, csrf: string, signOut: SignOut) {
     </form>`, { signOut, preview: true, headingId: 'signup-title' })
 }
 
-function copyControl(target: string, label: string) {
-  return `<button class="button" type="button" command="--copy" commandfor="${html(target)}" hidden>${html(label)}</button><span class="copy-status quiet" role="status"></span>`
-}
-
 export function connectPage(endpoint: string, signOut: SignOut) {
   return document('Connect UAM', `<main id="main" class="onboarding-view onboarding-connect" data-enter>
     <header class="onboarding-connect-header">
@@ -107,5 +103,5 @@ export function connectPage(endpoint: string, signOut: SignOut) {
       </section>
     </div>
     <p class="onboarding-connect-footer">Choose a project and approve access when UAM asks.</p>
-  </main><script src="${copyTextPath}" defer></script>`, signOut)
+  </main><script src="${copyTextPath}?v=2" defer></script>`, signOut)
 }

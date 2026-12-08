@@ -46,7 +46,7 @@ async function copyText(button, target) {
   const status = button.nextElementSibling
   status.textContent = ''
   try {
-    const text = target instanceof HTMLInputElement ? target.value : target.textContent
+    const text = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement ? target.value : target.textContent
     await navigator.clipboard.writeText(text)
     status.textContent = 'Copied'
   } catch {

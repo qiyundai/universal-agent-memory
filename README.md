@@ -6,6 +6,8 @@ A private Markdown vault for connected agents. The Worker serves the same record
 
 For an OAuth-enabled deployment, add the same `https://<vault-host>/mcp` URL in Claude, Claude Code, Codex, or ChatGPT. Sign in, select a project, and choose **Read only** or **Read and write**. A first connection creates an empty **My Project** vault after approval. Each connection covers one project and can be revoked under **Connections** in the vault. ChatGPT custom MCP permissions depend on the account plan and workspace. [Claude setup](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) · [Codex setup](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) · [ChatGPT setup](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
 
+Open **Connections → Project memory instructions** to copy the opt-in guidance for this project into its `AGENTS.md` for Codex or `CLAUDE.md` for Claude Code. It asks assistants to recall relevant decisions before working and save durable outcomes afterward. [Codex project instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Claude Code project instructions](https://code.claude.com/docs/en/memory)
+
 To enable OAuth on the Worker, create a Cloudflare KV namespace and bind it as `OAUTH_KV`. Set `OAUTH_ISSUER` to the exact HTTPS origin of the deployment, such as `https://vault.example.com`, and disable `TRIAL_MODE`. Clients use automatic registration (DCR) by default. Set `OAUTH_CIMD` to `enabled` only after verifying the deployed Worker can fetch the target clients’ metadata documents. The `global_fetch_strictly_public` compatibility flag enables that lookup. The same `/mcp` endpoint accepts existing project keys.
 
 When moving to a new domain, keep the old hostname routed to the same Worker. Bind the original OAuth namespace as `OAUTH_LEGACY_KV` and set `OAUTH_LEGACY_ISSUER` to its exact origin. Use a new `OAUTH_KV` namespace for the new issuer. Visitors to the old homepage are sent to the new one. Existing MCP connections continue to use the old issuer, and both hostnames use the same vault database.
@@ -44,9 +46,13 @@ Ask Codex to find Harbor Sketch and read its project state. In the explorer, ope
 
 ## Work in the vault
 
-- Create and edit Markdown, approve decisions, rename or move files, inspect history, restore an older revision, and export a portable ZIP. Source links, writer, and revision are visible on each file.
+- Create and edit Markdown, approve decisions, rename or move files, inspect history, and restore an older revision. **Export options** downloads a project or vault ZIP with optional note history. Source links, writer, and revision are visible on each file.
+- Open **Import memories** to preview, edit, and save selected Markdown, text, or JSON notes. UAM checks for duplicates within the destination project. [Reviewed imports](docs/reviewed-import.md)
 - Link a note using a relative Markdown link or a vault-relative wikilink. For example, a note in `notes/` can link to `[Project state](../state.md)`. Related notes and backlinks appear on the file. Agents can propose a typed relationship for the owner to review.
+- Start a Memory Checkup to find exact duplicates and notes whose review dates have arrived. Findings link to the exact note revisions they describe.
 - Issue a read-only or writable key for the selected space in Connections. The key is shown once. Revoke it from the same screen.
+
+Operators can capture encrypted D1 backups and prepare a restore for an isolated database. [Backup and recovery](docs/recovery.md)
 
 ## Verification
 
