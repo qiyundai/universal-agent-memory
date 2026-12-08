@@ -5,6 +5,7 @@
     margin-inline: auto;
     margin-block: var(--workspace-top) var(--space-16);
     gap: var(--space-8);
+    container: onboarding / inline-size;
   }
 
   .onboarding-content {
@@ -17,28 +18,44 @@
   .onboarding-layout { display: grid; gap: var(--space-8); }
 
   .onboarding-view-paired { max-inline-size: var(--login-width); align-items: center; }
-  .onboarding-connect { max-inline-size: 65rem; }
-  .onboarding-connect-header { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: var(--space-4); }
-  .onboarding-endpoint-field { display: grid; gap: var(--space-3); align-items: start; }
+  .onboarding-connect { max-inline-size: 66rem; }
+  .onboarding-connect-header { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: var(--space-4); }
+  .onboarding-connect-header > * { min-inline-size: 0; }
+  .onboarding-endpoint-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2) var(--space-3); }
+  .onboarding-endpoint-field > .button { justify-self: start; }
+  .onboarding-endpoint-field > .copy-status { grid-column: 1 / -1; }
   .onboarding-workflows { display: grid; gap: var(--space-8); }
   .onboarding-workflows > * { min-inline-size: 0; }
 
-  @media (min-width: 48rem) {
+  @container onboarding (min-width: 30rem) {
     .onboarding-endpoint-field { grid-template-columns: minmax(0, 1fr) auto; }
+  }
+
+  @container onboarding (min-width: 42rem) {
     .onboarding-workflows { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-8) var(--space-12); }
   }
 
   @media (min-width: 54rem) {
+    .bar:has(+ .onboarding-view:is(.onboarding-view-paired, .onboarding-connect)) .masthead { max-inline-size: 66rem; }
+
     .onboarding-view-paired {
       max-inline-size: 66rem;
       margin-block-start: clamp(var(--space-12), 9dvh, 8rem);
     }
     .onboarding-view-paired .onboarding-layout {
       grid-template-columns: minmax(0, 23rem) minmax(0, 1fr);
-      align-items: center;
+      align-items: start;
       gap: var(--workspace-gap);
     }
     .onboarding-view-paired .onboarding-content { justify-self: stretch; }
+  }
+
+  .onboarding-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+  .setup-copy { display: grid; justify-items: start; gap: var(--space-1); }
+  .copy-status { min-block-size: 1lh; }
+
+  @container onboarding (width < 23rem) {
+    .onboarding-actions > .button { flex: 1 1 auto; }
   }
 }
 
@@ -50,9 +67,15 @@
   }
 
   .onboarding-lead { color: var(--text); font-size: var(--text-lead); line-height: var(--leading-copy); }
-  .onboarding-content .quiet { overflow-wrap: anywhere; }
+  .onboarding-content { overflow-wrap: anywhere; }
   .onboarding-content :is(.input, .button) { min-block-size: var(--space-12); }
+  .onboarding-content .input { font-size: var(--text-base); }
+  .onboarding-view .button { text-align: center; }
   .onboarding-content > a { justify-self: start; }
+  .onboarding-text-link { display: inline-flex; align-items: center; min-block-size: var(--control-height); }
+  .onboarding-consent-summary { padding-block-end: var(--space-4); border-block-end: var(--border-thin) solid var(--line); }
+  .onboarding-options { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+  .onboarding-options legend { margin-block-end: var(--space-2); padding: 0; font-weight: var(--weight-strong); }
 
   .onboarding-preview {
     margin: 0;
@@ -81,7 +104,7 @@
   }
 
   .onboarding-preview-top span { color: var(--text-secondary); }
-  .onboarding-preview-workspace { display: grid; grid-template-columns: minmax(0, 31%) minmax(0, 1fr); }
+  .onboarding-preview-workspace { display: grid; grid-template-columns: minmax(6rem, 31%) minmax(0, 1fr); }
 
   .onboarding-preview-files {
     display: grid;

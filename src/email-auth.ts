@@ -171,7 +171,7 @@ function emailPage(flow: Flow & { cookie: string }) {
       <input class="input" id="email" name="email" type="email" autocomplete="username" maxlength="254"
         autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="send" required>
     </div>
-    <div><button class="button button-primary" type="submit">Send code</button></div>
+    <div class="onboarding-actions"><button class="button button-primary" type="submit">Send code</button></div>
   </form>`, 200, [flow.cookie], true, 'One vault for your AI notes.')
 }
 
@@ -189,8 +189,8 @@ function verificationPage(flow: Flow, flowHeader?: string, invalid = false) {
         pattern="[0-9]{6}" maxlength="6" aria-describedby="code-help"${invalidState}
         autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="done" required>
     </div>
-    <div><button class="button button-primary" type="submit">Verify code</button></div>
-  </form><a href="${html(loginLocation(flow.destination))}">Request a new code</a>`, invalid ? 400 : 200,
+    <div class="onboarding-actions"><button class="button button-primary" type="submit">Verify code</button></div>
+  </form><a class="onboarding-text-link" href="${html(loginLocation(flow.destination))}">Request a new code</a>`, invalid ? 400 : 200,
   flowHeader ? [flowHeader] : [], true)
 }
 
