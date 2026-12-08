@@ -11,7 +11,7 @@
     "dev": "wrangler dev --ip 127.0.0.1",
     "db:migrate": "wrangler d1 migrations apply memory --local",
     "trial": "node scripts/trial.mjs",
-    "types": "wrangler types .generated/worker.d.ts",
+    "types": "node -e \"require('node:fs').mkdirSync('.generated', { recursive: true })\" && wrangler types .generated/worker.d.ts",
     "typecheck": "npm run types && tsc --noEmit",
     "lint:css": "stylelint src/ui/*.css",
     "build": "wrangler deploy --dry-run --outdir .generated/build",
