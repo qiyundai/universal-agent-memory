@@ -85,7 +85,7 @@ test('creates a vault and reaches client setup from the onboarding URL', async (
     await expect(page).toHaveURL(`${issuer}/vault`)
     await expect(page.getByRole('heading', { name: 'My Project', exact: true })).toBeVisible()
     await expect(page.getByRole('navigation', { name: 'File tree' })).toBeVisible()
-    await expect(page.getByText('No matching notes.', { exact: true })).toBeVisible()
+    await expect(page.getByText('No notes here yet.', { exact: true })).toBeVisible()
     const project = await database.prepare(`
       SELECT s.title FROM spaces s JOIN vaults v ON v.id = s.vault_id WHERE v.owner_email = ?
     `).bind('browser@example.com').first()

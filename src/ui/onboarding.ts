@@ -49,14 +49,14 @@ export function onboardingLayout(title: string, content: string, {
 export function signupPage(email: string, csrf: string, signOut: SignOut) {
   return onboardingLayout('Create your vault', `<p class="onboarding-lead">Start a private Markdown vault for your project notes and decisions.</p>
     <p class="quiet">Signed in as ${html(email)}</p>
-    <form action="/vault/signup" method="post" aria-labelledby="signup-title">
+    <form class="onboarding-actions" action="/vault/signup" method="post" aria-labelledby="signup-title">
       <input type="hidden" name="csrf" value="${html(csrf)}">
       <button class="button button-primary" type="submit">Create vault</button>
     </form>`, { signOut, preview: true, headingId: 'signup-title' })
 }
 
 function copyControl(target: string, label: string) {
-  return `<button class="button" type="button" command="--copy" commandfor="${html(target)}" hidden>${html(label)}</button><span class="quiet" role="status"></span>`
+  return `<button class="button" type="button" command="--copy" commandfor="${html(target)}" hidden>${html(label)}</button><span class="copy-status quiet" role="status"></span>`
 }
 
 export function connectPage(endpoint: string, signOut: SignOut) {
@@ -66,14 +66,14 @@ export function connectPage(endpoint: string, signOut: SignOut) {
         <h1>Connect UAM</h1>
         <p class="onboarding-lead">Give an assistant access to a project in your private Markdown vault.</p>
       </div>
-      <div><a href="/vault" class="button">Open your vault</a></div>
+      <a href="/vault" class="button">Open your vault</a>
     </header>
     <div class="field onboarding-endpoint">
       <label for="mcp-url">MCP server URL</label>
       <div class="onboarding-endpoint-field">
         <input class="input" id="mcp-url" type="url" value="${html(endpoint)}" readonly
           autocapitalize="none" autocorrect="off" spellcheck="false">
-        <div class="row">${copyControl('mcp-url', 'Copy server URL')}</div>
+        ${copyControl('mcp-url', 'Copy server URL')}
       </div>
     </div>
     <div class="onboarding-workflows">
@@ -93,7 +93,7 @@ export function connectPage(endpoint: string, signOut: SignOut) {
         ${terminalSetup(endpoint).map(({ id, label, command }) => `<div class="setup-command stack-tight">
           <h3 id="${id}-label">${label}</h3>
           <pre class="setup-code" tabindex="0" role="region" aria-labelledby="${id}-label"><code id="${id}-command">${html(command)}</code></pre>
-          <div class="row">${copyControl(`${id}-command`, `Copy ${label} command`)}</div>
+          <div class="setup-copy">${copyControl(`${id}-command`, `Copy ${label} command`)}</div>
         </div>`).join('')}
       </section>
       <section class="onboarding-step stack-tight" aria-labelledby="connect-claude">

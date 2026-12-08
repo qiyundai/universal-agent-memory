@@ -50,11 +50,11 @@ function projectChoice(owner: Principal | null) {
       <option value="">Choose a project</option>
       ${owner.spaces.map((space) => `<option value="${html(space.id)}">${spaceLabel(space)}</option>`).join('')}
     </select></div>`
-  return `<fieldset class="stack-tight"><legend>Project</legend>
-    ${owner.spaces.map((space) => `<div class="row">
-      <input type="radio" id="space-${html(space.id)}" name="space" value="${html(space.id)}" required>
-      <label for="space-${html(space.id)}">${spaceLabel(space)}</label>
-    </div>`).join('')}</fieldset>`
+  return `<fieldset class="onboarding-options stack-tight"><legend>Project</legend>
+    ${owner.spaces.map((space) => `<label class="choice-row">
+      <input type="radio" name="space" value="${html(space.id)}" required>
+      <span>${spaceLabel(space)}</span>
+    </label>`).join('')}</fieldset>`
 }
 
 function mayRequestWrite(scopes: readonly string[]) {
@@ -63,23 +63,23 @@ function mayRequestWrite(scopes: readonly string[]) {
 
 function consentPage(details: ConsentDescription, handle: string, owner: Principal | null, headers: Headers) {
   const canWrite = mayRequestWrite(details.scope) && (!owner || owner.spaces.some((space) => space.access === 'write'))
-  const accessChoice = canWrite ? `<fieldset class="stack-tight"><legend>Access</legend>
-      <div class="row"><input type="radio" id="access-read" name="access" value="read" checked>
-        <label for="access-read">Read only</label></div>
-      <div class="row"><input type="radio" id="access-write" name="access" value="write">
-        <label for="access-write">Read and write</label></div>
+  const accessChoice = canWrite ? `<fieldset class="onboarding-options stack-tight"><legend>Access</legend>
+      <label class="choice-row"><input type="radio" name="access" value="read" checked><span>Read only</span></label>
+      <label class="choice-row"><input type="radio" name="access" value="write"><span>Read and write</span></label>
     </fieldset>` : '<p>Access <strong>Read only</strong></p><input type="hidden" name="access" value="read">'
   return page('Connect to your vault', `
-    <p><strong>${html(details.clientName)}</strong> is requesting access to UAM.</p>
-    ${details.clientDomain ? `<p>Client domain <strong>${html(details.clientDomain)}</strong></p>` : '<p>The client name is self-reported.</p>'}
-    <p>Sign-in returns to <strong>${html(details.redirectHost)}</strong>.</p>
-    ${details.redirectIsLoopback ? '<p>Only connect if you started the app on this device.</p>' : ''}
+    <div class="onboarding-consent-summary stack-tight">
+      <p><strong>${html(details.clientName)}</strong> is requesting access to UAM.</p>
+      ${details.clientDomain ? `<p>Client domain <strong>${html(details.clientDomain)}</strong></p>` : '<p>The client name is self-reported.</p>'}
+      <p>Sign-in returns to <strong>${html(details.redirectHost)}</strong>.</p>
+      ${details.redirectIsLoopback ? '<p>Only connect if you started the app on this device.</p>' : ''}
+    </div>
     <form method="post" action="/authorize" class="stack" aria-labelledby="onboarding-title">
       <input type="hidden" name="handle" value="${html(handle)}">
       ${projectChoice(owner)}
       ${accessChoice}
       <p>You can revoke access anytime in Connections.</p>
-      <div class="row">
+      <div class="onboarding-actions">
         <button class="button button-primary" type="submit" name="decision" value="approve">Connect</button>
         <button class="button" type="submit" name="decision" value="deny" formnovalidate>Cancel</button>
       </div>

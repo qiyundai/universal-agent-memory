@@ -31,6 +31,8 @@ const interactiveCsp = `${csp}; script-src 'self'`
 const allowedStatus = z.enum(['all', 'active', 'proposed', 'approved', 'superseded', 'archived'])
 
 markdownParser.renderer.rules.image = (tokens, index) => html(tokens[index]?.content)
+markdownParser.renderer.rules.table_open = () => '<div class="prose-table" role="region" aria-label="Markdown table" tabindex="0"><table>\n'
+markdownParser.renderer.rules.table_close = () => '</table></div>\n'
 
 function page(body: string, status = 200, headers = new Headers(), policy = csp) {
   headers.set('Content-Type', 'text/html; charset=utf-8')
@@ -111,7 +113,7 @@ async function workspacePage(owner: OwnerVault, space: string, view: VaultPage, 
     200, new Headers(), interactiveCsp)
 }
 
-async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut) {
+async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut, oauth: boolean) {
   const { vault } = owner
   const fields = new URLSearchParams(await readBody(request, 200_000))
   const space = recordId.parse(fields.get('space'))
@@ -130,7 +132,7 @@ async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut
     const access = z.enum(['read', 'write']).parse(fields.get('access'))
     const token = await owner.createConnection(space, label, access)
     return workspacePage(owner, space, { view: 'connections', title: 'Connections',
-      content: connectionsPage(space, await owner.connections(space), token) }, signOut)
+      content: connectionsPage(space, await owner.connections(space), token, oauth) }, signOut)
   }
   if (intent === 'revoke_connection') {
     await owner.revokeConnection(space, recordId.parse(fields.get('connection')))
@@ -279,7 +281,7 @@ export async function explorer(request: Request, env: OAuthEnv, ctx: ExecutionCo
     }
     if (principal?.role !== 'owner') return page(loginPage(local), 401)
     const owner = new OwnerVault(new Vault(env.DB, principal))
-    if (request.method === 'POST' && url.pathname === '/vault/action') return await ownerAction(request, owner, signOut)
+    if (request.method === 'POST' && url.pathname === '/vault/action') return await ownerAction(request, owner, signOut, Boolean(endpoint))
     if (request.method === 'GET' && url.pathname === '/vault/export') {
       const requestedSpace = url.searchParams.get('space')
       const spaces = requestedSpace ? [recordId.parse(requestedSpace)] : principal.spaces.map((space) => space.id)

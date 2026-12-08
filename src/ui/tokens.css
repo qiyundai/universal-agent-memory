@@ -66,6 +66,8 @@
     --library-width: 46rem;
     --search-width: 19rem;
     --login-width: 30rem;
+    --compact-form-width: 30rem;
+    --count-field-width: 8rem;
     --code-height: 28rem;
     --workspace-gutter: clamp(var(--space-4), 3.3vw, var(--space-12));
     --workspace-top: clamp(var(--space-6), 5.5vw, 5.5rem);

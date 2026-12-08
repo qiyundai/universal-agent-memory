@@ -87,9 +87,9 @@ export function document(title: string, content: string, signOut: SignOut = fals
   <meta name="site-kind" content="software">
   <meta name="description" content="A private Markdown vault for notes your AI assistants can use.">
   <title>${html(title)} | UAM</title>
-  <link rel="stylesheet" href="/vault/tokens.css?v=2">
-  <link rel="stylesheet" href="/vault/explorer.css?v=2">
-  <link rel="stylesheet" href="/vault/onboarding.css">
+  <link rel="stylesheet" href="/vault/tokens.css?v=3">
+  <link rel="stylesheet" href="/vault/explorer.css?v=3">
+  <link rel="stylesheet" href="/vault/onboarding.css?v=3">
   ${toolbar ? '<script src="/vault/explorer.js" defer></script>' : ''}
 </head>
 <body>
@@ -173,8 +173,8 @@ export function shell(principal: Principal, spaceId: string, files: TreeFile[], 
   const leading = `<button class="button button-icon tree-toggle" type="button" id="tree-toggle" aria-controls="file-tree" aria-label="Hide file tree" aria-expanded="true" title="Hide file tree" hidden>${icon('tree')}</button>`
   const trailing = `<div class="row masthead-actions">
     <a id="search-toggle" class="button search-trigger" href="${html(vaultUrl({ space: spaceId }))}#query" aria-label="Find a file">
-      ${icon('search')}<span class="toolbar-label">Find a file</span><kbd class="toolbar-key">Ctrl K</kbd></a>
-    <details class="space-menu"><summary class="button" aria-label="Spaces and vault tools">${icon('folder')}<span class="toolbar-label">${html(spaceName)}</span>${icon('chevron')}</summary>
+      ${icon('search')}<span class="toolbar-label">Find a file</span><kbd class="toolbar-key" aria-hidden="true">Ctrl K</kbd></a>
+    <details class="space-menu"><summary class="button" aria-label="${html(spaceName)} · Spaces and vault tools" title="${html(spaceName)}">${icon('folder')}<span class="toolbar-label space-menu-label">${html(spaceName)}</span>${icon('chevron')}</summary>
       <div class="space-menu-items stack-tight">
         <nav aria-label="Spaces"><ul class="nav-links" role="list">${spaces}</ul></nav>
         <nav aria-label="Vault tools">${tools}</nav>
@@ -194,10 +194,10 @@ export function shell(principal: Principal, spaceId: string, files: TreeFile[], 
     <div class="row row-spread"><h2 id="file-search-title">Find a file</h2><form method="dialog">
       <button class="button button-icon" type="submit" aria-label="Close search">${icon('close')}</button>
     </form></div>
-    <form class="stack-tight" action="/vault" method="get">
+    <form class="inline-form" action="/vault" method="get">
       ${input('space', spaceId)}
       <div class="field"><label for="file-search-query">Search ${html(spaceName)}</label><input class="input" type="search" name="q" id="file-search-query" autofocus></div>
-      <div><button class="button button-primary" type="submit">Search files</button></div>
+      <button class="button button-primary" type="submit">Search files</button>
     </form>
   </dialog>`, signOut, { home: vaultUrl({ space: spaceId }), leading, trailing })
 }
@@ -233,20 +233,19 @@ export function recordList(options: {
     ...Object.entries(statuses).filter(([key]) => key !== 'open' && key !== 'deferred').map(([key, label]) =>
       `<option value="${key}"${status === key ? ' selected' : ''}>${label}</option>`)].join('')
   const folderLinks = folders.map((path) => `<li><a class="nav-link folder-link" href="${html(vaultUrl({ space, folder: path }))}">${icon('folder')}${html(path.split('/').at(-1))}</a></li>`).join('')
-  return `<div class="library stack">${breadcrumbs(space, name, folder)}
+  return `<div class="library stack">${folder ? breadcrumbs(space, name, folder) : ''}
     <div class="row row-spread"><h1 class="view-title">${html(folder.split('/').at(-1) || name)}</h1>
       <div class="row">${link('Export project', `/vault/export?space=${encodeURIComponent(space)}`, 'button')}
       ${link('New note', vaultUrl({ space, folder, view: 'new' }), 'button button-primary')}</div>
     </div>
-    <search><form class="row library-filter" action="/vault" method="get">
+    <search><form class="inline-form inline-form-pair" action="/vault" method="get">
       ${input('space', space)}${input('folder', folder)}
-      <label for="query" class="sr-only">Search notes</label>
-      <input class="input" type="search" name="q" id="query" placeholder="Search notes" value="${html(query)}">
-      <label for="status" class="sr-only">Record status</label><select class="input" id="status" name="status">${filters}</select>
+      <label class="field" for="query">Search notes<input class="input" type="search" name="q" id="query" value="${html(query)}"></label>
+      <div class="field"><label for="status">Record status</label><select class="input" id="status" name="status">${filters}</select></div>
       <button class="button" type="submit">Search</button>
     </form></search>
     ${folderLinks ? `<nav aria-label="Folders"><ul class="folder-grid" role="list">${folderLinks}</ul></nav>` : ''}
-    ${rows ? `<ul class="library-files" role="list" aria-label="Files">${rows}</ul>` : '<p class="quiet">No matching notes.</p>'}
+    ${rows ? `<ul class="library-files" role="list" aria-label="Files">${rows}</ul>` : `<p class="quiet">${query || status !== 'all' ? 'No notes match these filters.' : 'No notes here yet.'}</p>`}
     <nav class="row" aria-label="File pages and export">
       ${page > 0 ? link('Previous', vaultUrl({ space, folder, q: query, status, page: page - 1 }), 'button') : ''}
       ${next ? link('Next', vaultUrl({ space, folder, q: query, status, page: page + 1 }), 'button') : ''}
@@ -346,9 +345,9 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
       <details class="detail-section"><summary>Manage file</summary><div class="stack-tight manage-file">
         ${status !== 'archived' ? action('Archive', 'archive', fields) : ''}
         <details><summary class="button button-danger">Delete</summary>
-          <form class="stack-tight" method="post" action="/vault/action">
+          <form class="stack-tight manage-file" method="post" action="/vault/action">
             ${input('intent', 'delete')}${Object.entries(fields).map(([key, value]) => input(key, value)).join('')}
-            <label><input type="checkbox" name="confirmed" required value="yes"> Delete this file and its live revisions</label>
+            <label class="choice-row"><input type="checkbox" name="confirmed" required value="yes"> Delete this file and its live revisions</label>
             <button class="button button-danger" type="submit">Confirm deletion</button>
           </form>
         </details>
@@ -363,28 +362,29 @@ export function reviewPage(space: string, issues: Awaited<ReturnType<OwnerVault[
   const choices = connections.filter((connection) => !connection.revoked_at && connection.expires_at > new Date().toISOString())
   return `<h1 class="view-title">Memory Checkup</h1>
     <section class="panel panel-body stack"><h2>Start a checkup</h2>
-      <p class="row">${overview.due ? '<span class="tag tag-proposed">Checkup due</span>' : ''}<span>${overview.pending} unreviewed changes</span></p>
-      ${choices.length ? `<form class="row" method="post" action="/vault/action">
+      <p class="row quiet"><span>${overview.pending} unreviewed ${overview.pending === 1 ? 'change' : 'changes'}</span>${overview.due ? '<span class="tag tag-proposed">Checkup due</span>' : ''}</p>
+      ${choices.length ? `<form class="inline-form checkup-form" method="post" action="/vault/action">
         ${input('intent', 'start_review')}${input('space', space)}
-        <label class="field" for="delegate">Agent<select id="delegate" class="input" name="delegate">${choices.map((choice) =>
-          `<option value="${html(choice.id)}">${html(choice.label)} (${choice.access})</option>`).join('')}</select></label>
-        <button class="button button-primary" type="submit">Start checkup</button></form>` : '<p>Add an active agent in Connections.</p>'}
+        <div class="field"><label for="delegate">Agent</label><select id="delegate" class="input" name="delegate">${choices.map((choice) =>
+          `<option value="${html(choice.id)}">${html(choice.label)} (${choice.access})</option>`).join('')}</select></div>
+        <button class="button button-primary" type="submit">Start checkup</button></form>` : `<p>Add an active agent in ${link('Connections', vaultUrl({ space, view: 'connections' }))} to start a checkup.</p>`}
       ${prompt ? `<div class="field"><label for="review-prompt">Copy into your agent</label>
         <textarea class="input editor" id="review-prompt" rows="4" readonly>${html(prompt)}</textarea></div>` : ''}
     </section>
     <section class="panel panel-body stack"><h2>Reminders</h2>
-      <form class="stack-tight" method="post" action="/vault/action">
+      <form class="stack checkup-form" method="post" action="/vault/action">
         ${input('intent', 'set_reminders')}${input('space', space)}
-        <label><input type="checkbox" name="weekly" value="yes"${overview.weekly ? ' checked' : ''}> Show a weekly reminder</label>
-        <label class="field" for="threshold">Unreviewed changes before a reminder
-          <input class="input" type="number" id="threshold" name="threshold" min="0" max="10000" value="${overview.threshold}">
-        </label>
-        <p class="quiet">Use 0 to turn off change-count reminders.</p>
+        <label class="choice-row"><input type="checkbox" name="weekly" value="yes"${overview.weekly ? ' checked' : ''}> Show a weekly reminder</label>
+        <div class="field">
+          <label for="threshold">Unreviewed changes before a reminder</label>
+          <input class="input input-count" type="number" id="threshold" name="threshold" min="0" max="10000" value="${overview.threshold}" aria-describedby="threshold-help">
+          <p class="quiet" id="threshold-help">Use 0 to turn off change-count reminders.</p>
+        </div>
         <div><button class="button" type="submit">Save reminders</button></div>
       </form>
     </section>
     <section class="panel panel-body stack"><h2>Review queue</h2>
-      ${issues.length ? `<ul class="review-list">${issues.map((issue) => `<li class="stack-tight">
+      ${issues.length ? `<ul class="review-list" role="list">${issues.map((issue) => `<li class="stack-tight">
         <div class="row">${badge(issue.status)}<span class="quiet">${html(issue.kind.replaceAll('_', ' '))}</span></div>
         <p>${html(issue.reason)}</p><div class="row">
         ${action('Resolve', 'resolve_issue', { space, issue: issue.id, status: 'resolved' })}
@@ -393,7 +393,7 @@ export function reviewPage(space: string, issues: Awaited<ReturnType<OwnerVault[
       </div></li>`).join('')}</ul>` : '<p class="quiet">No open issues</p>'}
     </section>
     <section class="panel panel-body stack"><h2>Recent outcomes</h2>
-      ${overview.history.length ? `<ul class="review-list">${overview.history.map((entry) =>
+      ${overview.history.length ? `<ul class="review-list" role="list">${overview.history.map((entry) =>
         `<li><p>${html(entry.summary)}</p><span class="quiet">${html(entry.examined)} revisions reviewed · ${when(String(entry.completed_at))}</span></li>`).join('')}</ul>` :
         '<p class="quiet">No completed work yet</p>'}
     </section>`
@@ -406,15 +406,15 @@ export function connectionsPage(space: string, connections: Awaited<ReturnType<O
     ${token ? `<section class="panel panel-body stack"><h2>New agent key</h2><p>Copy this key into the agent’s credential settings. It is shown once.</p>
       <label class="field" for="issued-key">Agent key<input class="input editor" id="issued-key" readonly value="${html(token)}" autocomplete="off"></label></section>` : ''}
     <section class="panel panel-body stack"><h2>Add an agent</h2>
-      <form method="post" action="/vault/action" class="row">
+      <form method="post" action="/vault/action" class="inline-form inline-form-pair">
         ${input('intent', 'create_connection')}${input('space', space)}
         <label class="field" for="label">Name<input class="input" id="label" name="label" maxlength="80" required></label>
-        <label class="field" for="access">Access<select class="input" id="access" name="access"><option value="read">Read only</option><option value="write">Read and write</option></select></label>
-        <button class="button button-primary" type="submit">Create key</button>
+        <div class="field"><label for="access">Access</label><select class="input" id="access" name="access"><option value="read">Read only</option><option value="write">Read and write</option></select></div>
+        <button class="button${oauth ? '' : ' button-primary'}" type="submit">Create key</button>
       </form>
     </section>
     <section class="panel panel-body stack"><h2>Agent keys</h2>
-      ${connections.length ? `<ul class="review-list">${connections.map((item) => `<li class="row row-spread"><div>
+      ${connections.length ? `<ul class="review-list" role="list">${connections.map((item) => `<li class="connection-row"><div>
         <strong>${html(item.label)}</strong><p class="quiet">${item.access === 'read' ? 'Read only' : 'Read and write'}
         ${item.revoked_at ? ' · Revoked' : ` · Expires ${when(item.expires_at)}`}</p></div>
         ${item.revoked_at ? '' : action('Revoke', 'revoke_connection', { space, connection: item.id })}</li>`).join('')}</ul>` :
