@@ -4,7 +4,7 @@ import { emailAuthEnabled, emailIdentity, emailLoginLocation } from '../email-au
 import {
   createRecord, issueStatus, projectTitleLimit, recordId, recordPatch, revisionNumber, VaultError,
 } from '../contracts'
-import { recordRelationships, reviewRelationship } from '../graph'
+import { graphMapConnections, graphMapNoteLinks, graphNetwork, recordLinkContext, recordRelationships, reviewRelationship } from '../graph'
 import { json, readBody, RequestTooLarge } from '../http'
 import { previewImports, readImportForm, reviewedImports } from '../imports'
 import { markdownParser } from '../markdown'
@@ -16,13 +16,17 @@ import { importResult, importReview, importUpload } from './imports'
 import { connectPage, signupPage } from './onboarding'
 import { windowsDownload, windowsDownloadPath } from './windows-download'
 import {
-  connectionsPage, detail, document, editor, exportPage, html, loginPage, newSpacePage, recordList, renameProjectPage, reviewPage, revisionPage, shell,
+  connectionsPage, detail, document, editor, exportPage, graphMap, html, loginPage, newSpacePage, recordList, renameProjectPage, reviewPage, revisionPage, shell,
   vaultUrl, type ConnectionSetup, type SignOut, type VaultPage,
 } from './views'
 import tokensCss from './tokens.css'
 import explorerCss from './explorer.css'
 import onboardingCss from './onboarding.css'
+import graphMapCss from './graph-map.css'
 import explorerScript from './explorer.client.js'
+import graphMapScript from './graph-map.client.js'
+import graphLayoutScript from './graph-layout.client.js'
+import graphDepthScript from './graph-depth.client.js'
 import dmSans from './fonts/dm-sans.woff2'
 
 const sessionCookie = 'uam_trial'
@@ -31,6 +35,7 @@ const connectUrl = '/vault?view=connect'
 const signupNonce = z.uuid()
 const csp = "default-src 'none'; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 const interactiveCsp = `${csp}; script-src 'self'`
+const graphCsp = `${interactiveCsp}; connect-src 'self'`
 const allowedStatus = z.enum(['all', 'active', 'proposed', 'approved', 'superseded', 'archived'])
 
 markdownParser.renderer.rules.image = (tokens, index) => html(tokens[index]?.content)
@@ -112,8 +117,9 @@ async function ownerSession(request: Request, url: URL, env: Env, local: boolean
 }
 
 async function workspacePage(owner: OwnerVault, space: string, view: VaultPage, signOut: SignOut, status = 200) {
-  return page(shell(owner.vault.principal, space, await owner.fileTree(space), view, signOut),
-    status, new Headers(), interactiveCsp)
+  const isGraph = view.view === 'graph'
+  return page(shell(owner.vault.principal, space, isGraph ? [] : await owner.fileTree(space), view, signOut),
+    status, new Headers(), isGraph ? graphCsp : interactiveCsp)
 }
 
 async function uploadImport(request: Request, owner: OwnerVault, signOut: SignOut) {
@@ -209,7 +215,7 @@ async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut
   if (intent === 'review_link') {
     await reviewRelationship(vault, recordId.parse(fields.get('relationship')),
       z.enum(['accepted', 'dismissed']).parse(fields.get('status')))
-    return redirect(location)
+    return redirect(fields.get('return_view') === 'graph' ? vaultUrl({ space, record: id, view: 'graph' }) : location)
   }
   const revision = revisionNumber.parse(Number(fields.get('revision')))
   switch (intent) {
@@ -289,9 +295,26 @@ async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, connecti
   if (view === 'new') return workspacePage(owner, space.id, { view: 'files', title: 'New note', folder,
     content: editor(space.id, space.title, folder) }, signOut)
   const recordIdParam = params.get('record')
+  const pageNumber = z.int().min(0).max(10_000).catch(0).parse(Number(params.get('page')))
+  const query = (params.get('q') ?? '').trim().slice(0, 200)
+  if (view === 'graph' && !recordIdParam) {
+    const topology = await graphNetwork(vault, space.id, { query })
+    return workspacePage(owner, space.id, { view, title: `Graph map · ${space.title}`,
+      content: graphMap({ space: space.id, name: space.title, query, topology }) }, signOut)
+  }
   if (recordIdParam) {
     const record = await vault.read(recordId.parse(recordIdParam))
     if (record.space_id !== space.id) return notice('This file is unavailable in the space.', 404)
+    if (view === 'graph') {
+      const [topology, { connections, next }, context, noteLinks] = await Promise.all([
+        graphNetwork(vault, space.id, { recordId: record.id, query }),
+        graphMapConnections(vault, record, pageNumber),
+        recordLinkContext(vault, record),
+        graphMapNoteLinks(vault, record),
+      ])
+      return workspacePage(owner, space.id, { view, title: `Graph map · ${record.title}`, record: record.id,
+        content: graphMap({ space: space.id, name: space.title, query, topology, page: pageNumber, next, record, connections, context, noteLinks }) }, signOut)
+    }
     const recordFolder = record.path.split('/').slice(0, -1).join('/')
     if (view === 'edit') {
       return workspacePage(owner, space.id, { view: 'files', title: record.title, folder: recordFolder, record: record.id,
@@ -312,9 +335,7 @@ async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, connecti
     return workspacePage(owner, space.id, { view: 'files', title: record.title, folder: recordFolder, record: record.id,
       content: detail(space.title, record, graph, history, view === 'history' && !previous, reviewOn, old) }, signOut)
   }
-  const query = (params.get('q') ?? '').trim().slice(0, 200)
   const status = allowedStatus.catch('all').parse(params.get('status'))
-  const pageNumber = z.int().min(0).max(10_000).catch(0).parse(Number(params.get('page')))
   const listing = await owner.listing(space.id, folder, query, status, pageNumber)
   return workspacePage(owner, space.id, { view: 'files', title: space.title, folder, content: recordList({
     ...listing, space: space.id, name: space.title, folder, query, status, page: pageNumber,
@@ -327,6 +348,10 @@ export async function explorer(request: Request, env: OAuthEnv, ctx: ExecutionCo
   if (request.method === 'GET' && url.pathname === '/vault/explorer.css') return asset(explorerCss)
   if (request.method === 'GET' && url.pathname === '/vault/onboarding.css') return asset(onboardingCss)
   if (request.method === 'GET' && url.pathname === '/vault/explorer.js') return asset(explorerScript, 'text/javascript; charset=utf-8')
+  if (request.method === 'GET' && url.pathname === '/vault/graph-map.css') return asset(graphMapCss)
+  if (request.method === 'GET' && url.pathname === '/vault/graph-map.js') return asset(graphMapScript, 'text/javascript; charset=utf-8')
+  if (request.method === 'GET' && url.pathname === '/vault/graph-layout.js') return asset(graphLayoutScript, 'text/javascript; charset=utf-8')
+  if (request.method === 'GET' && url.pathname === '/vault/graph-depth.js') return asset(graphDepthScript, 'text/javascript; charset=utf-8')
   if (request.method === 'GET' && url.pathname === '/vault/fonts/dm-sans.woff2') return asset(dmSans, 'font/woff2')
   if (request.method === 'GET' && url.pathname === copyTextPath) return asset(copyTextScript, 'text/javascript; charset=utf-8')
   if (request.method === 'GET' && url.pathname === windowsDownloadPath) return windowsDownload()

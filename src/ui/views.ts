@@ -1,9 +1,9 @@
-import { markdownParser } from '../markdown'
+import { localNotePath, markdownParser } from '../markdown'
 import { projectTitleLimit } from '../contracts'
 import type { ReviewRevision } from '../checkup-findings'
 import type { OwnerVault, Listing, TreeFile } from '../owner'
 import type { Principal, Vault } from '../vault'
-import type { recordRelationships } from '../graph'
+import type { graphMapConnections, graphNetwork, recordLinkContext, recordRelationships } from '../graph'
 import { copyTextPath } from './connect-setup'
 
 const statuses = {
@@ -23,6 +23,11 @@ const icons = {
   chevron: '<path d="m7 10 5 5 5-5"/>',
   edit: '<path d="m14 6 4 4M5 19l4-1L20 7l-4-4L5 14l-1 5z"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8v.1"/>',
+  graph: '<circle cx="12" cy="11" r="3"/><circle cx="4" cy="17" r="2"/><circle cx="20" cy="17" r="2"/><circle cx="12" cy="3" r="2"/><path d="M12 5v3m-2.4 4.8-4 3m8.8-3 4 3"/>',
+  arrow: '<path d="M5 12h14m-5-5 5 5-5 5"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  minus: '<path d="M5 12h14"/>',
+  reset: '<circle cx="12" cy="12" r="5"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/>',
 } as const
 
 function icon(name: keyof typeof icons) {
@@ -72,7 +77,7 @@ function action(label: string, intent: string, fields: Record<string, unknown>, 
 }
 
 export type SignOut = false | 'trial' | 'email'
-type WorkspaceToolbar = { home: string; leading: string; trailing: string }
+type WorkspaceToolbar = { home: string; leading: string; trailing: string; graph?: boolean }
 
 function signOutForm(signOut: SignOut) {
   if (!signOut) return ''
@@ -90,10 +95,11 @@ export function document(title: string, content: string, signOut: SignOut = fals
   <meta name="site-kind" content="software">
   <meta name="description" content="A private Markdown vault for notes your AI assistants can use.">
   <title>${html(title)} | UAM</title>
-  <link rel="stylesheet" href="/vault/tokens.css?v=3">
+  <link rel="stylesheet" href="/vault/tokens.css?v=6">
   <link rel="stylesheet" href="/vault/explorer.css?v=4">
   <link rel="stylesheet" href="/vault/onboarding.css?v=4">
   ${toolbar ? '<script src="/vault/explorer.js" defer></script>' : ''}
+  ${toolbar?.graph ? '<link rel="stylesheet" href="/vault/graph-map.css?v=8"><script src="/vault/graph-map.js?v=7" type="module"></script>' : ''}
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -160,7 +166,7 @@ function fileMenu(space: string, files: TreeFile[], selectedPath = '', selectedR
 }
 
 export type VaultPage = {
-  view: 'files' | 'review' | 'connections' | 'rename' | 'new-space' | 'export' | 'import'
+  view: 'files' | 'review' | 'connections' | 'rename' | 'new-space' | 'export' | 'import' | 'graph'
   title: string
   content: string
   folder?: string
@@ -169,29 +175,31 @@ export type VaultPage = {
 
 export function shell(principal: Principal, spaceId: string, files: TreeFile[], current: VaultPage, signOut: SignOut) {
   const { view, title, content, folder, record } = current
+  const graph = view === 'graph'
   const spaceName = principal.spaces.find((space) => space.id === spaceId)?.title ?? 'Space'
   const spaces = principal.spaces.map((space) => `<li><a class="nav-link" href="${html(vaultUrl({ space: space.id }))}"${space.id === spaceId ? ' aria-current="page"' : ''}>${html(space.title)}</a></li>`).join('')
   const tools = [['import', 'Import memories'], ['review', 'Memory Checkup'], ['connections', 'Connections'], ['rename', 'Rename memory space'],
     ['export', 'Export options']].map(([key, label]) =>
     `<a class="nav-link" href="${html(vaultUrl({ space: spaceId, view: key }))}"${view === key ? ' aria-current="page"' : ''}>${label}</a>`).join('')
-  const leading = `<button class="button button-icon tree-toggle" type="button" id="tree-toggle" aria-controls="file-tree" aria-label="Hide file tree" aria-expanded="true" title="Hide file tree" hidden>${icon('tree')}</button>`
+  const graphEntry = graph ? '' : link('Graph map (experimental)', graphUrl(spaceId, record), 'nav-link')
+  const leading = graph ? '' : `<button class="button button-icon tree-toggle" type="button" id="tree-toggle" aria-controls="file-tree" aria-label="Hide file tree" aria-expanded="true" title="Hide file tree" hidden>${icon('tree')}</button>`
   const trailing = `<div class="row masthead-actions">
     <a id="search-toggle" class="button search-trigger" href="${html(vaultUrl({ space: spaceId }))}#query" aria-label="Find a file">
       ${icon('search')}<span class="toolbar-label">Find a file</span><kbd class="toolbar-key" aria-hidden="true">Ctrl K</kbd></a>
     <details class="space-menu"><summary class="button" aria-label="${html(spaceName)} · Spaces and vault tools" title="${html(spaceName)}">${icon('folder')}<span class="toolbar-label space-menu-label">${html(spaceName)}</span>${icon('chevron')}</summary>
       <div class="space-menu-items stack-tight">
         <nav aria-label="Memory spaces"><ul class="nav-links" role="list">${spaces}<li><a class="nav-link" href="${html(vaultUrl({ space: spaceId, view: 'new-space' }))}"${view === 'new-space' ? ' aria-current="page"' : ''}>New memory space</a></li></ul></nav>
-        <nav aria-label="Vault tools">${tools}</nav>
+        <nav aria-label="Vault tools">${tools}${graphEntry}</nav>
         ${signOutForm(signOut)}
       </div>
     </details>
   </div>`
-  return document(title, `<div class="shell">
-    <nav class="file-tree stack-tight" id="file-tree" aria-label="File tree">
+  return document(title, `<div class="shell${graph ? ' graph-shell' : ''}">
+    ${graph ? '' : `<nav class="file-tree stack-tight" id="file-tree" aria-label="File tree">
       <a class="tree-project" href="${html(vaultUrl({ space: spaceId }))}"${view === 'files' && !record && !folder ? ' aria-current="page"' : ''}>${icon('folder')}<span>${html(spaceName)}</span></a>
       ${fileMenu(spaceId, files, folder, record)}
       ${files.length === 500 ? link('Browse all files', vaultUrl({ space: spaceId }), 'nav-link') : ''}
-    </nav>
+    </nav>`}
     <main id="main" class="workspace stack" tabindex="-1">${content}</main>
   </div>
   <dialog id="file-search" class="search-dialog" aria-labelledby="file-search-title" closedby="any">
@@ -203,7 +211,7 @@ export function shell(principal: Principal, spaceId: string, files: TreeFile[], 
       <div class="field"><label for="file-search-query">Search ${html(spaceName)}</label><input class="input" type="search" name="q" id="file-search-query" autofocus></div>
       <button class="button button-primary" type="submit">Search files</button>
     </form>
-  </dialog>`, signOut, { home: vaultUrl({ space: spaceId }), leading, trailing })
+  </dialog>`, signOut, { home: vaultUrl({ space: spaceId }), leading, trailing, graph })
 }
 
 function breadcrumbs(spaceId: string, name: string, folder: string) {
@@ -343,6 +351,162 @@ function differences(current: string, old: string) {
 
 function noteContent(markdown: string) {
   return `<div class="prose">${markdownParser.render(markdown) || '<p class="quiet">This note is empty.</p>'}</div>`
+}
+
+type MapConnection = Awaited<ReturnType<typeof graphMapConnections>>['connections'][number]
+type MapContext = Awaited<ReturnType<typeof recordLinkContext>>
+type MapTopology = Awaited<ReturnType<typeof graphNetwork>>
+type MapDirection = 'incoming' | 'outgoing' | 'both'
+type MapOptions = { space: string; name: string; query: string; topology: MapTopology } & (
+  { record?: never } |
+  { record: ViewedRecord; connections: MapConnection[]; context: MapContext; noteLinks: Map<string, string>; page: number; next: boolean }
+)
+
+const graphDirections = { outgoing: 'Outgoing', incoming: 'Incoming', both: 'Both ways' } as const
+
+function graphUrl(space: string, record?: string, page?: number, query?: string) {
+  return vaultUrl({ space, view: 'graph', record, page: page || undefined, q: query })
+}
+
+function graphNeighbors(edges: MapTopology['edges'], selected?: string) {
+  const neighbors = new Map<string, MapDirection>()
+  for (const { source, target } of edges) {
+    if (source !== selected && target !== selected) continue
+    const outgoing = source === selected
+    const id = outgoing ? target : source
+    const direction = outgoing ? 'outgoing' : 'incoming'
+    const previous = neighbors.get(id)
+    neighbors.set(id, !previous || previous === direction ? direction : 'both')
+  }
+  return neighbors
+}
+
+function graphNoteBody(record: ViewedRecord, links: Map<string, string>, query: string) {
+  const env = {}
+  const tokens = markdownParser.parse(record.markdown, env)
+  for (const token of tokens) {
+    for (const part of token.children ?? []) {
+      if (part.type !== 'link_open') continue
+      const href = part.attrGet('href')
+      if (typeof href !== 'string') continue
+      const path = localNotePath(href, record.path, false)
+      if (!path) continue
+      const target = links.get(path.toLowerCase())
+      if (target) {
+        part.attrSet('href', graphUrl(record.space_id, target, undefined, query))
+        part.attrSet('data-graph-travel', '')
+      } else {
+        part.attrs = part.attrs?.filter(([name]) => name !== 'href') ?? null
+      }
+    }
+  }
+  return `<div class="prose">${markdownParser.renderer.render(tokens, markdownParser.options, env) || '<p>This note is empty.</p>'}</div>`
+}
+
+function graphContext(record: ViewedRecord, connections: MapConnection[], context: MapContext,
+  neighbors: Map<string, MapDirection>, query: string, page: number, next: boolean) {
+  const { space_id: space, id, sources } = record
+  const links = connections.map((item) => `<li><a href="${html(graphUrl(space, item.id, undefined, query))}" data-graph-travel>${html(item.title)}</a>
+    <ul>${item.edges.map((edge) => `<li><strong>${graphDirections[edge.direction]} · ${html(edge.kind.replaceAll('_', ' '))}</strong><br>${html(edge.evidence)}</li>`).join('')}</ul>
+    ${neighbors.has(item.id) ? `<button class="button button-quiet" type="button" data-graph-inspect-edge="${html(item.id)}">Inspect link</button>` : ''}</li>`).join('')
+  const broken = context.broken.map((path) => `<li>${html(path)}</li>`).join('')
+  const proposals = context.proposed.map((item) => `<li class="stack-tight">
+    <p><strong>${graphDirections[item.source_id === id ? 'outgoing' : 'incoming']} · ${html(item.kind.replaceAll('_', ' '))}</strong><br>${html(item.evidence)}</p>
+    <div class="row">${action('Accept link', 'review_link', { space, record: id, relationship: item.id, status: 'accepted', return_view: 'graph' })}
+      ${action('Dismiss', 'review_link', { space, record: id, relationship: item.id, status: 'dismissed', return_view: 'graph' })}</div></li>`).join('')
+  const disclosure = (label: string, items: string, footer = '') => items || footer
+    ? `<details class="graph-disclosure"${items ? '' : ' open'}><summary>${label}</summary>
+      ${items ? `<ul>${items}</ul>` : '<p>No links on this page.</p>'}${footer}</details>` : ''
+  const pageLink = (offset: number, label: string) => `<a href="${html(graphUrl(space, id, page + offset, query))}" data-graph-overview>${label}</a>`
+  const paging = page || next ? `<nav class="graph-evidence-pages" aria-label="Connection evidence pages">
+    ${page > 0 ? pageLink(-1, 'Previous links') : ''}${next ? pageLink(1, 'More links') : ''}</nav>` : ''
+  return [disclosure('Connection evidence', links, paging), disclosure('Sources', sources.map((source) => `<li>${link(source.label, source.url)}</li>`).join('')),
+    disclosure('Unresolved links', broken), disclosure('Proposed links', proposals)].join('')
+}
+
+const graphControls = [
+  ['left', 'Pan left', 'back'], ['right', 'Pan right', 'arrow'], ['up', 'Pan up', 'chevron'], ['down', 'Pan down', 'chevron'],
+  ['zoom-in', 'Zoom in', 'plus'], ['zoom-out', 'Zoom out', 'minus'], ['fit', 'Fit graph', 'reset'],
+] as const
+
+export function graphMap(options: MapOptions) {
+  const { space, name, record, query, topology } = options
+  const { nodes, edges, truncated } = topology
+  const neighbors = graphNeighbors(edges, record?.id)
+  const dots = nodes.map((item) => {
+    const direction = neighbors.get(item.id)
+    const scale = `${item.connectionCount} connected ${item.connectionCount === 1 ? 'note' : 'notes'}, ${item.bodyLength} ${item.bodyLength === 1 ? 'character' : 'characters'}`
+    return `<li class="graph-node" data-graph-node="${html(item.id)}" data-note-type="${html(item.type)}"${direction ? ` data-direction="${direction}"` : ''}>
+      <a href="${html(graphUrl(space, item.id, undefined, query))}" data-graph-travel${record?.id === item.id ? ' aria-current="location"' : ''}
+        aria-description="${html(scale)}" title="${html(`${item.path}\n${scale}`)}">
+        <span class="graph-node-dot" aria-hidden="true"></span><span class="graph-node-label">${html(item.title)}</span></a></li>`
+  }).join('')
+  const titles = new Map(nodes.map((item) => [item.id, item.title]))
+  const pairs = new Map<string, string>()
+  for (const [index, { source, target }] of edges.entries()) {
+    const key = [source, target].sort().join(' ')
+    if (!pairs.has(key)) pairs.set(key, `<option value="${index}">${html(titles.get(source))} / ${html(titles.get(target))}</option>`)
+  }
+  return `<section class="graph-map" data-graph-map data-graph-dimension="2d" data-graph-selected="${html(record?.id)}" aria-labelledby="graph-title">
+    <div data-graph-topology="${html(JSON.stringify(topology))}" hidden></div>
+    <header class="graph-header">
+      <div><p class="graph-space">${html(name)}</p><div class="graph-title-row"><h1 id="graph-title">Graph map</h1><span class="graph-experimental">Experimental</span></div></div>
+      <nav class="row graph-nav" data-graph-navigation aria-label="Map navigation">
+        ${record || query ? `<a href="${html(graphUrl(space))}" class="button" data-graph-overview>${icon('graph')} Space overview</a>` : ''}
+        <a class="button" href="${html(vaultUrl({ space, record: record?.id }))}">${icon('back')} ${record ? 'Open in vault' : 'Back to files'}</a>
+      </nav>
+    </header>
+    <div class="graph-toolbar">
+      <form class="graph-search" data-graph-search action="/vault" method="get" role="search" aria-label="Find notes on map">
+        ${input('space', space)}${input('view', 'graph')}
+        <label for="graph-query" class="graph-visually-hidden">Note title or path</label>
+        <input class="input" id="graph-query" type="search" name="q" maxlength="200" value="${html(query)}" placeholder="Find by title or path">
+        <button class="button" type="submit">${icon('search')} Find</button>
+      </form>
+      <div class="row graph-interactive" role="group" aria-label="Graph selection">
+        <button class="button button-quiet" type="button" data-graph-local aria-pressed="false"${record ? '' : ' disabled'}>Neighbors only</button>
+        <button class="button button-quiet" type="button" data-graph-center${record ? '' : ' disabled'}>Center note</button>
+        <button class="button button-quiet" type="button" data-graph-step-back hidden>${icon('back')} Back a step</button>
+      </div>
+    </div>
+    <div class="graph-workspace">
+      <div class="graph-map-area">
+        <div class="graph-viewport" data-graph-viewport role="region" aria-label="Note network" aria-describedby="graph-viewport-hint">
+          <canvas data-graph-canvas aria-hidden="true"></canvas>
+          <button class="graph-dimension graph-interactive" type="button" data-graph-dimension-toggle aria-label="3D view" aria-pressed="false" title="Switch between 2D and 3D">
+            <span aria-hidden="true">2D</span><span aria-hidden="true">3D</span>
+          </button>
+          <ul class="graph-nodes" aria-label="Notes on map" role="list" data-graph-nodes>${dots}</ul>
+        </div>
+        <div class="graph-map-footer">
+          <div class="graph-camera graph-interactive" role="group" aria-label="Map controls">
+            ${graphControls.map(([key, label, mark]) => `<button type="button" class="button button-icon graph-action" data-graph-control="${key}" aria-label="${label}" title="${label}">${icon(mark)}</button>`).join('')}
+          </div>
+          <div class="graph-readout">
+            <p class="graph-meta" data-graph-meta>${nodes.length} ${nodes.length === 1 ? 'note' : 'notes'} · ${pairs.size} ${pairs.size === 1 ? 'link' : 'links'}${truncated ? ' shown' : ''}</p>
+            <div data-graph-link-browser>
+              ${pairs.size ? `<details class="graph-link-browser graph-interactive"><summary>Browse links</summary>
+                <label for="graph-edge-picker" class="graph-visually-hidden">Link to inspect</label>
+                <select id="graph-edge-picker" class="input" data-graph-edge-picker><option value="">Choose a link</option>${[...pairs.values()].join('')}</select>
+              </details>` : ''}
+            </div>
+          </div>
+        </div>
+        <p id="graph-viewport-hint" class="graph-visually-hidden" data-graph-viewport-hint>Drag the background or use the arrow keys to pan. Use the plus and minus keys to zoom.</p>
+      </div>
+      <article class="graph-inspector" data-graph-inspector aria-labelledby="graph-location"${record ? ' tabindex="0"' : ''}>
+        <header class="graph-inspector-header">${record ? `<span class="graph-location-label">${icon(record.type === 'decision' ? 'decision' : 'file')}Note</span>` : ''}
+          <h2 id="graph-location" data-graph-focus tabindex="-1">${record ? html(record.title) : nodes.length ? 'Explore notes' : query ? 'No matching notes' : 'No notes yet'}</h2>
+          ${record ? `<p class="graph-record-path">${html(record.path)}</p>` : ''}</header>
+        ${options.record ? `<div class="graph-context" role="region" aria-label="Note context">
+          ${graphNoteBody(options.record, options.noteLinks, query)}${graphContext(options.record, options.connections, options.context, neighbors, query, options.page, options.next)}</div>` :
+          `<p class="graph-welcome">${nodes.length ? 'Select a dot to read the note, or a line to see what connects two notes.' : query ? 'Try another title or path.' : 'Add a note in the vault to see it here.'}</p>
+          ${nodes.length ? '<p class="graph-welcome graph-scale-hint">Larger dots have more connections or text. Thicker lines group multiple links between the same notes.</p>' : ''}`}
+      </article>
+      <section class="graph-inspector" data-graph-edge-inspector hidden></section>
+    </div>
+    <div class="graph-visually-hidden" data-graph-status role="status" aria-live="polite"></div>
+  </section>`
 }
 
 export function revisionPage(name: string, record: ViewedRecord) {

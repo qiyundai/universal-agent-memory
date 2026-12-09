@@ -1,7 +1,9 @@
 import { VaultError } from './contracts'
 import { markdownPassages } from './markdown'
 import { searchWords } from './search'
-import type { Vault } from './vault'
+import { requireSpace, type Vault } from './vault'
+
+const graphMapPageSize = 6
 
 const candidateEdges = `
     WITH seeds AS (
@@ -164,8 +166,19 @@ export async function proposeRelationship(db: D1Database, input: {
 
 export async function recordRelationships(vault: Vault, recordId: string, limit = 8) {
   const record = await vault.read(recordId)
-  const [related, broken, pending] = await Promise.all([
+  const [related, context] = await Promise.all([
     relatedRecords(vault.db, record.space_id, [record.id], limit),
+    recordLinkContext(vault, record),
+  ])
+  return { record_id: record.id, related, ...context }
+}
+
+type ProposedLink = { id: string; source_id: string; target_id: string; kind: string; evidence: string;
+  source_revision: number; target_revision: number }
+
+export async function recordLinkContext(vault: Vault, record: Awaited<ReturnType<Vault['read']>>) {
+  requireSpace(vault.principal, record.space_id)
+  const [broken, pending] = await Promise.all([
     vault.db.prepare(`
       SELECT target_path
       FROM note_links
@@ -179,9 +192,123 @@ export async function recordRelationships(vault: Vault, recordId: string, limit 
       JOIN records target ON target.id = e.target_id AND target.space_id = e.space_id
       WHERE e.space_id = ? AND (e.source_id = ? OR e.target_id = ?) AND e.status = 'proposed'
       ORDER BY e.proposed_at DESC, e.id LIMIT 20
-    `).bind(record.space_id, record.id, record.id).all(),
+    `).bind(record.space_id, record.id, record.id).all<ProposedLink>(),
   ])
-  return { record_id: record.id, related, broken: broken.results.map((link) => link.target_path), proposed: pending.results }
+  return { broken: broken.results.map((link) => link.target_path), proposed: pending.results }
+}
+
+type GraphNote = { id: string; title: string; path: string }
+type GraphEdge = { kind: string; direction: 'incoming' | 'outgoing'; evidence: string }
+
+type NetworkNote = GraphNote & { type: string; connectionCount: number; bodyLength: number }
+type NetworkEdge = { source: string; target: string; kind: string; evidence: string }
+
+const networkNoteLimit = 72
+const networkEdgeLimit = 500
+
+export async function graphNetwork(vault: Vault, space: string, options: { recordId?: string; query: string }) {
+  requireSpace(vault.principal, space)
+  const selected = options.recordId ?? null
+  const { results: matchingNotes } = await vault.db.prepare(`
+    WITH visible_edges AS (
+      SELECT e.source_id AS source, e.target_id AS target
+      FROM (
+        SELECT source_id, target_id FROM note_links WHERE space_id = ?1 AND target_id IS NOT NULL
+        UNION ALL
+        SELECT source_id, target_id FROM relationships WHERE space_id = ?1 AND status = 'accepted'
+      ) e
+      JOIN records source ON source.id = e.source_id AND source.space_id = ?1
+        AND (source.id IS ?2 OR source.status NOT IN ('archived', 'superseded'))
+      JOIN records target ON target.id = e.target_id AND target.space_id = ?1
+        AND (target.id IS ?2 OR target.status NOT IN ('archived', 'superseded'))
+    ), connected AS (
+      SELECT id, MAX(peer IS ?2) AS neighbor, COUNT(DISTINCT CASE WHEN id <> peer THEN peer END) AS connection_count
+      FROM (
+        SELECT source AS id, target AS peer FROM visible_edges
+        UNION ALL
+        SELECT target, source FROM visible_edges
+      ) GROUP BY id
+    ), matching AS (
+      SELECT r.id, r.title, r.path, r.type, COALESCE(c.connection_count, 0) AS connection_count,
+        CASE WHEN r.id IS ?2 THEN 0 WHEN c.neighbor = 1 THEN 1 WHEN c.id IS NOT NULL THEN 2 ELSE 3 END AS priority
+      FROM records r LEFT JOIN connected c ON c.id = r.id
+      WHERE r.space_id = ?1 AND (r.id IS ?2 OR r.status NOT IN ('archived', 'superseded'))
+        AND (?3 = '' OR r.id IS ?2 OR c.neighbor = 1 OR instr(lower(r.title), lower(?3)) > 0 OR instr(lower(r.path), lower(?3)) > 0)
+      ORDER BY priority, r.path COLLATE NOCASE, r.id
+      LIMIT ?4
+    )
+    SELECT m.id, m.title, m.path, m.type, m.connection_count AS connectionCount, length(r.markdown) AS bodyLength
+    FROM matching m JOIN records r ON r.id = m.id AND r.space_id = ?1
+    ORDER BY m.priority, m.path COLLATE NOCASE, m.id
+  `).bind(space, selected, options.query, networkNoteLimit + 1).all<NetworkNote>()
+  const nodes = matchingNotes.slice(0, networkNoteLimit)
+  if (nodes.length === 0) return { nodes, edges: [], truncated: false }
+
+  const { results: matchingEdges } = await vault.db.prepare(`
+    WITH selected(id) AS (SELECT value FROM json_each(?2)), edges AS (
+      SELECT e.source_id AS source, e.target_id AS target, 'links_to' AS kind, e.target_path AS evidence
+      FROM selected s JOIN note_links e ON e.source_id = s.id JOIN selected t ON t.id = e.target_id
+      WHERE e.space_id = ?1
+      UNION ALL
+      SELECT e.source_id, e.target_id, e.kind, e.evidence
+      FROM selected s JOIN relationships e ON e.source_id = s.id JOIN selected t ON t.id = e.target_id
+      WHERE e.space_id = ?1 AND e.status = 'accepted'
+    ), excerpts AS (
+      SELECT DISTINCT source, target, kind,
+        CASE WHEN length(evidence) > 240 THEN substr(evidence, 1, 239) || '…' ELSE evidence END AS evidence
+      FROM edges
+    )
+    SELECT source, target, kind, evidence
+    FROM excerpts
+    ORDER BY CASE WHEN source IS ?3 OR target IS ?3 THEN 0 ELSE 1 END, source, target, kind, evidence
+    LIMIT ?4
+  `).bind(space, JSON.stringify(nodes.map(({ id }) => id)), selected, networkEdgeLimit + 1).all<NetworkEdge>()
+  return { nodes, edges: matchingEdges.slice(0, networkEdgeLimit),
+    truncated: matchingNotes.length > networkNoteLimit || matchingEdges.length > networkEdgeLimit }
+}
+
+export async function graphMapConnections(vault: Vault, record: Awaited<ReturnType<Vault['read']>>, page: number) {
+  requireSpace(vault.principal, record.space_id)
+  const { results } = await vault.db.prepare(`
+    WITH edges (destination, kind, direction, evidence) AS (
+      SELECT target_id, 'links_to', 'outgoing', target_path FROM note_links
+      WHERE space_id = ?1 AND source_id = ?2 AND target_id IS NOT NULL
+      UNION ALL
+      SELECT source_id, 'links_to', 'incoming', target_path FROM note_links
+      WHERE space_id = ?1 AND target_id = ?2
+      UNION ALL
+      SELECT target_id, kind, 'outgoing', evidence FROM relationships
+      WHERE space_id = ?1 AND source_id = ?2 AND status = 'accepted'
+      UNION ALL
+      SELECT source_id, kind, 'incoming', evidence FROM relationships
+      WHERE space_id = ?1 AND target_id = ?2 AND status = 'accepted'
+    ), destinations AS (
+      SELECT DISTINCT r.id, r.title, r.path FROM edges e
+      JOIN records r ON r.id = e.destination AND r.space_id = ?1
+      WHERE r.status NOT IN ('archived', 'superseded')
+      ORDER BY r.path COLLATE NOCASE, r.id LIMIT ?3 OFFSET ?4
+    )
+    SELECT DISTINCT d.id, d.title, d.path, e.kind, e.direction, e.evidence
+    FROM destinations d JOIN edges e ON e.destination = d.id
+    ORDER BY d.path COLLATE NOCASE, d.id, e.direction, e.kind, e.evidence
+  `).bind(record.space_id, record.id, graphMapPageSize + 1, page * graphMapPageSize).all<GraphNote & GraphEdge>()
+  const destinations = new Map<string, GraphNote & { edges: GraphEdge[] }>()
+  for (const { id, title, path, kind, direction, evidence } of results) {
+    const note = destinations.get(id)
+    if (note) note.edges.push({ kind, direction, evidence })
+    else destinations.set(id, { id, title, path, edges: [{ kind, direction, evidence }] })
+  }
+  return { connections: [...destinations.values()].slice(0, graphMapPageSize), next: destinations.size > graphMapPageSize }
+}
+
+export async function graphMapNoteLinks(vault: Vault, record: Awaited<ReturnType<Vault['read']>>) {
+  requireSpace(vault.principal, record.space_id)
+  const { results } = await vault.db.prepare(`
+    SELECT l.target_path, l.target_id FROM note_links l
+    JOIN records r ON r.id = l.target_id AND r.space_id = l.space_id
+    WHERE l.space_id = ? AND l.source_id = ? AND r.status NOT IN ('archived', 'superseded')
+  `).bind(record.space_id, record.id).all<{ target_path: string; target_id: string }>()
+  return new Map(results.map(({ target_path, target_id }) => [target_path.toLowerCase(), target_id]))
 }
 
 export async function reviewRelationship(vault: Vault, id: string, status: 'accepted' | 'dismissed') {

@@ -95,5 +95,15 @@
     --danger-surface: var(--red-50);
     --overlay: rgb(24 33 49 / 22%);
     --floating-shadow: 0 1.5rem 5rem rgb(24 33 49 / 14%);
+    --graph-paper: #f7f8f5;
+    --graph-line: #d6dfda;
+    --graph-dot: #647681;
+    --graph-grid: #d9e1dc;
+    --graph-ink: #192a32;
+    --graph-muted: #506471;
+    --graph-accent: #19756c;
+    --graph-accent-ink: #15544f;
+    --graph-accent-tint: #e4f0eb;
+    --graph-decision: #9a572b;
   }
 }

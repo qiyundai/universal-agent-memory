@@ -9,6 +9,7 @@ import { fixtureSql, makeFixture } from '../scripts/fixture.mjs'
 const fixture = makeFixture()
 let emulator
 let base
+let browserClientNumber = 0
 
 test.beforeAll(async () => {
   emulator = new Miniflare(convertV4MiniflareOptions({
@@ -47,11 +48,16 @@ test.afterAll(async () => {
   await emulator?.dispose()
 })
 
-async function ownerLogin(page) {
+test.beforeEach(async ({ context }) => {
+  browserClientNumber += 1
+  await context.setExtraHTTPHeaders({ 'CF-Connecting-IP': `2001:db8::${browserClientNumber.toString(16)}` })
+})
+
+async function ownerLogin(page, token = fixture.clients.owner.token, spaceTitle = 'Harbor Sketch') {
   await page.goto(new URL('/vault', base).href)
-  await page.getByLabel('Trial owner key').fill(fixture.clients.owner.token)
+  await page.getByLabel('Trial owner key').fill(token)
   await page.getByRole('button', { name: 'Open vault' }).click()
-  await expect(page.getByRole('heading', { name: 'Harbor Sketch' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: spaceTitle })).toBeVisible()
 }
 
 for (const [name, width, height] of [['desktop', 1440, 900], ['phone', 390, 844]]) {
@@ -89,6 +95,328 @@ for (const [name, width, height] of [['desktop', 1440, 900], ['phone', 390, 844]
     }
   })
 }
+
+test('opts into the graph map, follows directional links, and returns to the note', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await ownerLogin(page)
+  await page.getByRole('main').getByRole('link', { name: /Harbor Sketch state/ }).click()
+  const graph = page.locator('[data-graph-map]')
+  const vaultNoteUrl = page.url()
+  await expect(graph).toHaveCount(0)
+  await page.getByLabel('Spaces and vault tools').click()
+  await page.getByRole('link', { name: 'Graph map (experimental)', exact: true }).click()
+
+  const note = graph.locator('[data-graph-inspector]')
+  const state = note.getByRole('heading', { name: 'Harbor Sketch state', exact: true })
+  const glow = note.getByRole('heading', { name: 'Glow test notes', exact: true })
+  const backStep = graph.getByRole('button', { name: 'Back a step', exact: true })
+  await expect(graph).toHaveAttribute('data-graph-ready', /.*/)
+  await expect(state).toBeVisible()
+  await expect(backStep).toBeHidden()
+  await expect(note.getByText(/The lighthouse display is in planning/)).toBeVisible()
+  const stateUrl = page.url()
+  const sceneSession = await page.evaluate(() => {
+    window.graphTestSession = crypto.randomUUID()
+    return window.graphTestSession
+  })
+
+  const incoming = graph.locator('[data-direction="incoming"] [data-graph-travel]').filter({ hasText: 'Glow test notes' })
+  await expect(incoming).toBeInViewport()
+  const accessibility = await new AxeBuilder({ page }).include('[data-graph-map]').withTags(['wcag2a', 'wcag2aa', 'wcag21aa', 'wcag22aa']).analyze()
+  expect(accessibility.violations.map(({ id, nodes }) => [id, nodes.map(({ target }) => target)])).toEqual([])
+  await incoming.press('Enter')
+  await expect(glow).toBeVisible()
+  await expect(page).toHaveURL(/view=graph/)
+  const glowUrl = page.url()
+  expect(glowUrl).not.toBe(stateUrl)
+  expect(await page.evaluate(() => window.graphTestSession)).toBe(sceneSession)
+  await expect(note.getByText(/Check the project state before running the test/)).toBeVisible()
+  await expect(graph.locator('[data-direction="outgoing"] [data-graph-travel]').filter({ hasText: 'Harbor Sketch state' })).toBeVisible()
+
+  await page.goBack()
+  await expect(page).toHaveURL(stateUrl)
+  await expect(state).toBeVisible()
+  expect(await page.evaluate(() => window.graphTestSession)).toBe(sceneSession)
+
+  await page.goForward()
+  await expect(page).toHaveURL(glowUrl)
+  await expect(glow).toBeVisible()
+  await note.getByRole('link', { name: 'project state', exact: true }).click()
+  await expect(page).toHaveURL(stateUrl)
+  await expect(state).toBeVisible()
+  expect(await page.evaluate(() => window.graphTestSession)).toBe(sceneSession)
+
+  await backStep.click()
+  await expect(page).toHaveURL(glowUrl)
+  await expect(glow).toBeVisible()
+  expect(await page.evaluate(() => window.graphTestSession)).toBe(sceneSession)
+  await backStep.click()
+  await expect(page).toHaveURL(stateUrl)
+  await expect(state).toBeVisible()
+  await expect(backStep).toBeHidden()
+
+  await graph.getByRole('link', { name: 'Open in vault', exact: true }).click()
+  await expect(page).toHaveURL(vaultNoteUrl)
+  await expect(graph).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Harbor Sketch state', exact: true })).toBeVisible()
+})
+
+test('keeps graph history synchronized when a Back request is still loading', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await ownerLogin(page)
+  const stateUrl = new URL(`/vault?space=${fixture.space}&view=graph&record=${fixture.stateId}`, base).href
+  await page.goto(stateUrl)
+  const graph = page.locator('[data-graph-map]')
+  const nodes = graph.getByRole('list', { name: 'Notes on map' })
+  const inspector = graph.locator('[data-graph-inspector]')
+  const state = nodes.getByRole('link', { name: 'Harbor Sketch state', exact: true })
+  const glow = nodes.getByRole('link', { name: 'Glow test notes', exact: true })
+  const stateHeading = inspector.getByRole('heading', { name: 'Harbor Sketch state', exact: true })
+  const glowHeading = inspector.getByRole('heading', { name: 'Glow test notes', exact: true })
+  await expect(graph).toHaveAttribute('data-graph-ready', /.*/)
+  await glow.press('Enter')
+  await expect(glowHeading).toBeVisible()
+  const glowUrl = page.url()
+
+  let hold
+  let release
+  await page.route((url) => url.href === stateUrl, async (route) => {
+    await hold
+    await route.continue().catch(() => {})
+  })
+  async function startBack() {
+    hold = new Promise((resolve) => { release = resolve })
+    const request = page.waitForRequest((request) => request.url() === stateUrl)
+    await page.goBack()
+    await request
+  }
+
+  try {
+    await startBack()
+    await state.press('Enter')
+    release()
+    await expect(stateHeading).toBeVisible()
+    await expect(graph.getByRole('button', { name: 'Back a step', exact: true })).toBeHidden()
+
+    await page.goForward()
+    await expect(glowHeading).toBeVisible()
+    await startBack()
+    await glow.press('Enter')
+    await expect(page).toHaveURL(glowUrl)
+    await expect(glowHeading).toBeVisible()
+    release()
+    await page.goBack()
+    await expect(page).toHaveURL(stateUrl)
+    await expect(stateHeading).toBeVisible()
+  } finally {
+    release?.()
+  }
+})
+
+test('inspects real connections, drags notes, and searches without replacing the map', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await ownerLogin(page)
+  await page.getByLabel('Spaces and vault tools').click()
+  await page.getByRole('link', { name: 'Graph map (experimental)', exact: true }).click()
+  const graph = page.locator('[data-graph-map]')
+  const nodes = graph.getByRole('list', { name: 'Notes on map' })
+  const state = nodes.getByRole('link', { name: 'Harbor Sketch state', exact: true })
+  const glow = nodes.getByRole('link', { name: 'Glow test notes', exact: true })
+  const canvas = graph.locator('[data-graph-canvas]')
+  const canvasHandle = await canvas.elementHandle()
+  await expect(state).toBeInViewport()
+  await expect(glow).toBeInViewport()
+  const center = ({ x, y, width, height }) => ({ x: x + width / 2, y: y + height / 2 })
+  const a = center(await state.boundingBox())
+  const b = center(await glow.boundingBox())
+  await page.mouse.click((a.x + b.x) / 2, (a.y + b.y) / 2)
+  const connection = graph.locator('[data-graph-edge-inspector]')
+  await expect(connection.getByRole('heading', { name: 'Connection' })).toBeVisible()
+  await expect(connection.getByText('Glow test notes → Harbor Sketch state', { exact: true })).toBeVisible()
+  await connection.getByRole('button', { name: 'Close connection' }).click()
+
+  const start = center(await glow.boundingBox())
+  await page.mouse.move(start.x, start.y)
+  await page.mouse.down()
+  await page.mouse.move(start.x + 55, start.y - 45, { steps: 5 })
+  await page.mouse.up()
+  await expect.poll(async () => center(await glow.boundingBox()).x).toBeGreaterThan(start.x + 40)
+  await expect(graph.getByRole('heading', { name: 'Explore notes' })).toBeVisible()
+
+  const search = graph.getByRole('search', { name: 'Find notes on map' })
+  await search.getByRole('searchbox', { name: 'Note title or path' }).fill('glow-test.md')
+  await search.getByRole('button', { name: 'Find' }).click()
+  await expect(state).toHaveCount(0)
+  await expect(glow).toBeInViewport()
+  expect(await canvas.evaluate((element, original) => element === original, canvasHandle)).toBe(true)
+  await page.goBack()
+  await expect(state).toBeVisible()
+  await graph.getByText('Browse links', { exact: true }).click()
+  await graph.getByLabel('Link to inspect').selectOption({ index: 1 })
+  await expect(connection.getByRole('heading', { name: 'Connection' })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(connection).toBeHidden()
+  await expect(graph.getByLabel('Link to inspect')).toBeFocused()
+})
+
+test('orbits the same graph in 3D and restores its flat layout', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await ownerLogin(page)
+  await page.goto(new URL(`/vault?space=${fixture.space}&view=graph&record=${fixture.stateId}`, base).href)
+  const graph = page.locator('[data-graph-map]')
+  const viewport = graph.locator('[data-graph-viewport]')
+  const toggle = viewport.getByRole('button', { name: '3D view', exact: true })
+  const canvas = viewport.locator('[data-graph-canvas]')
+  const glow = viewport.getByRole('link', { name: 'Glow test notes', exact: true })
+  const heading = graph.locator('[data-graph-inspector]').getByRole('heading', { name: 'Glow test notes', exact: true })
+  const positions = () => viewport.locator('[data-graph-node]').evaluateAll((nodes) => Object.fromEntries(
+    nodes.map((node) => [node.dataset.graphNode, ['--node-x', '--node-y'].map((axis) => node.style.getPropertyValue(axis))]),
+  ))
+  const gridOpacity = () => viewport.evaluate((stage) => getComputedStyle(stage, '::before').opacity)
+  await expect(graph).toHaveAttribute('data-graph-ready', /.*/)
+  await expect(graph).toHaveAttribute('data-graph-dimension', '2d')
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+  await expect.poll(gridOpacity).toBe('1')
+  await expect.poll(async () => (await positions())[fixture.stateId]?.every((axis) => axis.endsWith('px'))).toBe(true)
+  const flat = await positions()
+  const canvasHandle = await canvas.elementHandle()
+  const glowHandle = await glow.elementHandle()
+  await viewport.evaluate((stage) => {
+    window.graphMorphCount = 0
+    new MutationObserver((entries) => { window.graphMorphCount += entries.length })
+      .observe(stage, { attributes: true, attributeFilter: ['data-graph-morphing'] })
+  })
+
+  await toggle.click()
+  await expect(graph).toHaveAttribute('data-graph-dimension', '3d')
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+  await expect.poll(() => page.evaluate(() => window.graphMorphCount)).toBeGreaterThan(0)
+  await expect(viewport).not.toHaveAttribute('data-graph-morphing', /.*/)
+  await expect.poll(positions).not.toEqual(flat)
+  await expect.poll(gridOpacity).toBe('0')
+  expect(await glow.evaluate((element, original) => element === original, glowHandle)).toBe(true)
+  const depth = await positions()
+  const stacking = await viewport.evaluate((stage) => {
+    const order = (node) => node.style.getPropertyValue('--node-depth-order')
+    const nodes = [...stage.querySelectorAll('[data-graph-node]')].sort((a, b) => Number(order(a)) - Number(order(b)))
+    const rear = nodes[0]
+    const front = nodes.at(-1)
+    const rearLink = rear.querySelector('a')
+    const axes = ['--node-x', '--node-y']
+    const original = axes.map((axis) => rear.style.getPropertyValue(axis))
+    rearLink.focus({ preventScroll: true })
+    try {
+      for (const axis of axes) rear.style.setProperty(axis, front.style.getPropertyValue(axis))
+      const { x, y, width, height } = front.querySelector('.graph-node-dot').getBoundingClientRect()
+      const hit = document.elementFromPoint(x + width / 2, y + height / 2)?.closest('[data-graph-node]')
+      return { assigned: nodes.map(order), painted: nodes.map((node) => getComputedStyle(node).zIndex),
+        front: front.dataset.graphNode, hit: hit?.dataset.graphNode }
+    } finally {
+      axes.forEach((axis, index) => rear.style.setProperty(axis, original[index]))
+      rearLink.blur()
+    }
+  })
+  expect(stacking.assigned).toEqual(stacking.assigned.map((_, index) => String(index + 1)))
+  expect(stacking.painted).toEqual(stacking.assigned)
+  expect(stacking.hit).toBe(stacking.front)
+
+  const bounds = await canvas.boundingBox()
+  const start = { x: bounds.x + 35, y: bounds.y + 40 }
+  await page.mouse.move(start.x, start.y)
+  await page.mouse.down()
+  await page.mouse.move(start.x + 80, start.y + 40, { steps: 5 })
+  await page.mouse.up()
+  await expect.poll(positions).not.toEqual(depth)
+  await glow.click()
+  await expect(heading).toBeVisible()
+  await expect(graph).toHaveAttribute('data-graph-dimension', '3d')
+
+  await toggle.click()
+  await expect(graph).toHaveAttribute('data-graph-dimension', '2d')
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+  await expect.poll(positions).toEqual(flat)
+  await expect.poll(gridOpacity).toBe('1')
+  await expect(heading).toBeVisible()
+  await expect.poll(() => glow.evaluate((link) => getComputedStyle(link.closest('[data-graph-node]')).zIndex)).toBe('100')
+  expect(await canvas.evaluate((element, original) => element === original, canvasHandle)).toBe(true)
+
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.evaluate(() => { window.graphMorphCount = 0 })
+  await toggle.press('Enter')
+  await expect(graph).toHaveAttribute('data-graph-dimension', '3d')
+  await expect.poll(positions).not.toEqual(flat)
+  await expect.poll(gridOpacity).toBe('0')
+  expect(await page.evaluate(() => window.graphMorphCount)).toBe(0)
+})
+
+test('sizes graph dots by connections and note length with reduced motion', async ({ page }) => {
+  const database = await emulator.getD1Database('DB')
+  const insert = database.prepare(`
+    INSERT INTO records (id, space_id, path, title, type, status, markdown, sources,
+                         revision, created_at, updated_at, writer_id, linked_paths)
+    VALUES (?, ?, ?, ?, 'note', 'active', ?, '[]', 1, ?, ?, ?, ?)
+  `)
+  const notes = [
+    { path: 'hub.md', title: 'Network hub', body: 'Quick note.', links: ['brief.md', 'detailed.md', 'checklist.md'] },
+    { path: 'brief.md', title: 'Brief note', body: 'Quick note.', links: ['hub.md'] },
+    { path: 'detailed.md', title: 'Detailed note', body: 'Fictional observation about the harbor route. '.repeat(60), links: [] },
+    { path: 'checklist.md', title: 'Checklist', body: 'Check the rail.', links: [] },
+  ]
+  await database.batch(notes.map(({ path, title, body, links }) => {
+    const markdown = [body, ...links.map((target) => `[Connection](${target})`)].join('\n\n')
+    return insert.bind(crypto.randomUUID(), fixture.otherSpace, path, title, markdown,
+      fixture.now, fixture.now, fixture.clients.secondOwner.id, JSON.stringify(links))
+  }))
+
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await ownerLogin(page, fixture.clients.secondOwner.token, 'Second Account')
+  await page.goto(new URL(`/vault?space=${fixture.otherSpace}&view=graph`, base).href)
+  const graph = page.locator('[data-graph-map]')
+  await expect(graph).toHaveAttribute('data-graph-ready', /.*/)
+
+  const nodes = graph.getByRole('list', { name: 'Notes on map' })
+  const diameter = async (name) => (await nodes.getByRole('link', { name, exact: true })
+    .locator('.graph-node-dot').boundingBox()).width
+  await expect.poll(async () => await diameter('Network hub') - await diameter('Brief note')).toBeGreaterThan(1)
+  await expect.poll(async () => await diameter('Detailed note') - await diameter('Brief note')).toBeGreaterThan(1)
+
+  await nodes.getByRole('link', { name: 'Network hub', exact: true }).press('Enter')
+  await expect(graph.locator('[data-graph-inspector]').getByRole('heading', { name: 'Network hub', exact: true })).toBeFocused()
+  await graph.getByText('Browse links', { exact: true }).click()
+  const picker = graph.getByLabel('Link to inspect')
+  const reciprocal = picker.locator('option').filter({ hasText: /Network hub.*Brief note|Brief note.*Network hub/ })
+  await picker.selectOption({ label: await reciprocal.textContent() })
+  const connection = graph.locator('[data-graph-edge-inspector]')
+  await expect(connection.getByText('Network hub → Brief note', { exact: true })).toBeVisible()
+  await expect(connection.getByText('Brief note → Network hub', { exact: true })).toBeVisible()
+})
+
+test.describe('graph map touch controls', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, reducedMotion: 'reduce' })
+
+  test('follows a graph link with reduced motion and keeps controls within the viewport', async ({ page }) => {
+    await ownerLogin(page)
+    await page.goto(new URL(`/vault?space=${fixture.space}&view=graph&record=${fixture.stateId}`, base).href)
+    const graph = page.locator('[data-graph-map]')
+    const note = graph.locator('[data-graph-inspector]')
+    await expect(graph).toHaveAttribute('data-graph-ready', /.*/)
+    await expect(graph.locator('[data-graph-control="left"]')).toBeInViewport()
+    await graph.locator('[data-graph-control="zoom-in"]').tap()
+    await graph.locator('[data-graph-control="fit"]').tap()
+    await graph.locator('[data-direction="incoming"] [data-graph-travel]').filter({ hasText: 'Glow test notes' }).tap()
+    await expect(note.getByRole('heading', { name: 'Glow test notes', exact: true })).toBeInViewport()
+    const state = graph.locator('[data-direction="outgoing"] [data-graph-travel]').filter({ hasText: 'Harbor Sketch state' })
+    await expect(state).toBeInViewport()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+
+    await page.setViewportSize({ width: 390, height: 620 })
+    await state.press('Enter')
+    const heading = note.getByRole('heading', { name: 'Harbor Sketch state', exact: true })
+    await expect(heading).toBeFocused()
+    await expect(heading).toBeInViewport()
+  })
+})
 
 test('uses the desktop file tree and keeps pinned details in sync while switching files', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })

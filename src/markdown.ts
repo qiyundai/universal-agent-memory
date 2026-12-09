@@ -3,7 +3,7 @@ import { recordPath } from './contracts'
 
 export const markdownParser = new MarkdownIt({ html: false, linkify: false })
 
-function localNotePath(input: string, from: string, wiki: boolean): string | undefined {
+export function localNotePath(input: string, from: string, wiki: boolean): string | undefined {
   const href = input.split(/[?#]/, 1)[0]?.trim() ?? ''
   if (!href || href.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(href)) return undefined
   let decoded: string
