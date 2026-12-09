@@ -359,7 +359,7 @@ test('keeps imports owner-scoped, records provenance, and skips concurrent dupli
   })], 'memories.json'))
   upload.append('files', new File([existing.markdown + '\r\n'], 'already-here.md'))
 
-  assert.equal((await post('/vault/import/preview', upload, 'codex')).status, 401)
+  assert.equal((await post('/vault/import/preview', undefined, 'codex')).status, 401)
   const preview = await post('/vault/import/preview', upload)
   const page = await preview.text()
   assert.equal(preview.status, 200, page.match(/role="alert" class="notice">([^<]*)/)?.[1])

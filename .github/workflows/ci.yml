@@ -25,3 +25,67 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint:css
       - run: npm test
+
+  deploy:
+    name: Deploy UAM to Cloudflare
+    needs: core
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: https://uam.quietatlas.io
+    concurrency:
+      group: uam-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - run: npm ci
+      - name: Apply migrations and deploy the checked commit
+        shell: bash
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          UAM_WRANGLER_CONFIG: ${{ secrets.UAM_WRANGLER_CONFIG }}
+          WRANGLER_LOG: error
+        run: |
+          set -euo pipefail
+          current_main="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          if [[ "$current_main" != "$GITHUB_SHA" ]]; then
+            echo 'A newer commit is on main. Skipping this deployment.'
+            exit 0
+          fi
+          : "${CLOUDFLARE_ACCOUNT_ID:?Missing production CLOUDFLARE_ACCOUNT_ID}"
+          : "${CLOUDFLARE_API_TOKEN:?Missing production CLOUDFLARE_API_TOKEN}"
+          : "${UAM_WRANGLER_CONFIG:?Missing production UAM_WRANGLER_CONFIG}"
+
+          umask 077
+          config=.trial/wrangler.ci.json
+          upload_output="$(mktemp)"
+          trap 'rm -f -- "$config" "$upload_output"' EXIT
+          mkdir -p .trial
+          printf '%s\n' "$UAM_WRANGLER_CONFIG" > "$config"
+          unset UAM_WRANGLER_CONFIG
+          jq -e '.name == "uam" and .vars.OAUTH_ISSUER == "https://uam.quietatlas.io" and
+            (.d1_databases | any(.binding == "DB" and .database_name == "uam-vault"))' "$config" > /dev/null
+
+          wrangler=./node_modules/.bin/wrangler
+          "$wrangler" d1 migrations apply uam-vault --remote --config "$config" > /dev/null
+          echo 'Production D1 migrations are up to date.'
+          WRANGLER_OUTPUT_FILE_PATH="$upload_output" "$wrangler" versions upload \
+            --config "$config" --keep-vars --tag "$GITHUB_SHA" --message "GitHub $GITHUB_SHA" > /dev/null
+          version="$(jq -ers '[.[] | select(.type == "version-upload") | .version_id] |
+            select(length == 1) | .[0] | select(test("^[0-9a-f-]{36}$"))' "$upload_output")"
+          "$wrangler" versions deploy "$version@100" --config "$config" --yes --message "GitHub $GITHUB_SHA" > /dev/null
+          curl --fail --silent --show-error --max-time 15 --retry 3 \
+            https://uam.quietatlas.io/health | jq -e '.status == "ok"' > /dev/null
+          curl --fail --silent --show-error --max-time 15 --retry 3 \
+            https://uam.quietatlas.io/.well-known/oauth-authorization-server |
+            jq -e '.issuer == "https://uam.quietatlas.io"' > /dev/null
+          echo "Verified UAM deployment $version for $GITHUB_SHA."
