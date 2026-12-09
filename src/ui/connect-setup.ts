@@ -1,5 +1,21 @@
 export const copyTextPath = '/vault/copy-text.js'
 
+export function guidedSetupPrompt(endpoint: string, space: string, connectUrl: string) {
+  return `Help me connect Universal Agent Memory (UAM) to the assistants I choose.
+
+- MCP server URL \`${endpoint}\`
+- Intended memory space ID \`${space}\`
+- UAM Connect page \`${connectUrl}\`
+
+Start by asking which assistant or device I want to set up, if it is unclear. For each assistant, check whether it already has UAM access before adding anything. Keep existing connections that point to this server. Help me choose Read only for recall or Read and write for saving and seeding memories.
+
+Use your available browser or local tools to handle supported setup steps. Use the Windows wizard or terminal instructions on the Connect page for installed clients, and the assistant’s plugin or connector settings for ChatGPT or Claude. For a step you cannot perform, tell me what to open and what to do there, one step at a time. Pause for me to complete sign-in, enter credentials, and approve access. Keep credentials out of the chat.
+
+Verify the connection in the assistant being set up. In that assistant, call UAM list_spaces to check the space ID and access, then use list_files with a limit of one to confirm read access. If you cannot run those checks in the target assistant, guide me through the read-only check on the Connect page in that assistant and wait for the result. If an existing ChatGPT plugin is missing the latest tools, guide me to Refresh tools in its settings.
+
+If I want to import existing memory, confirm Read and write access to the intended space and use Copy seed command under Seed and verify. Run that command in the connected assistant if you can, or help me paste it into a fresh chat there. Use a fresh seed command for each assistant and keep the same command for a retry. Preserve existing notes. Finish with which assistants are verified and what still needs my help.`
+}
+
 export function terminalSetup(endpoint: string) {
   const missing = "Error: No MCP server named 'uam' found."
   const existing = 'Codex already has an entry named uam. Check it in MCP settings.'
