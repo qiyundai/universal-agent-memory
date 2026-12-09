@@ -306,8 +306,8 @@ export function newSpacePage(space: string, name: string, requestId: string, err
     </form></div>`
 }
 
-export function copyControl(target: string, label: string) {
-  return `<button class="button" type="button" command="--copy" commandfor="${html(target)}" hidden>${html(label)}</button><span class="copy-status quiet" role="status"></span>`
+export function copyControl(target: string, label: string, primary = false) {
+  return `<button class="button${primary ? ' button-primary' : ''}" type="button" command="--copy" commandfor="${html(target)}" hidden>${html(label)}</button><span class="copy-status quiet" role="status"></span>`
 }
 
 export function memoryInstructionsPage(space: string, name: string) {

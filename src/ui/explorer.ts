@@ -381,7 +381,7 @@ export async function explorer(request: Request, env: OAuthEnv, ctx: ExecutionCo
         const selected = principal.spaces.find((space) => space.id === id)
         if (!selected) return notice('Choose a space available to this owner.', 404)
         const run = signupNonce.safeParse(url.searchParams.get('seed')).data ?? crypto.randomUUID()
-        return page(connectPage(endpoint, selected.id, run, signOut), 200, new Headers(), interactiveCsp)
+        return page(connectPage(endpoint, selected, run, signOut), 200, new Headers(), interactiveCsp)
       }
       return await ownerView(url, owner, signOut, endpoint)
     }
