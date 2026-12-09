@@ -72,13 +72,20 @@ export async function openWorker(bundle, migrations, events, { hybrid = false, e
     }
     if (hybrid) {
       const ticks = Math.max(5, Math.ceil(records.size / 5) + 4)
+      const readiness = db.prepare(`SELECT backfill_done AND NOT EXISTS (
+        SELECT 1 FROM evidence_index_jobs WHERE space_id = ?1
+      ) AND NOT EXISTS (
+        SELECT 1 FROM evidence_passages p JOIN records r
+          ON r.id = p.record_id AND r.space_id = p.space_id AND r.revision = p.revision
+        WHERE p.space_id = ?1 AND p.materialized_at IS NULL AND r.status NOT IN ('archived', 'superseded')
+      ) AS ready FROM evidence_index_spaces WHERE space_id = ?1`).bind(fixture.space)
+      let ready = false
       for (let tick = 0; tick < ticks; tick++) {
         assert.equal((await worker.fetch('https://memory.test/__evaluation__/index', { method: 'POST' })).status, 204)
-        const state = await db.prepare(`SELECT backfill_done AS ready, NOT EXISTS (
-          SELECT 1 FROM evidence_index_jobs WHERE space_id = ?1) AS idle FROM evidence_index_spaces WHERE space_id = ?1`)
-          .bind(fixture.space).first()
-        if (state?.ready && state.idle) break
+        ready = Boolean(await readiness.first('ready'))
+        if (ready) break
       }
+      assert.ok(ready, 'Hybrid evaluation index did not finish')
     }
     return { call, space: fixture.space, scopes, records, close: () => emulator.dispose() }
   } catch (error) {

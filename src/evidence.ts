@@ -70,7 +70,7 @@ async function lexical(db: D1Database, space: string, query: string, terms: stri
     FROM evidence_fts JOIN evidence_passages p ON p.rowid = evidence_fts.rowid
     JOIN records r ON r.id = p.record_id AND r.revision = p.revision
     WHERE evidence_fts MATCH ? AND p.space_id = ? AND r.space_id = p.space_id
-      AND r.status NOT IN ('archived', 'superseded')
+      AND p.materialized_at IS NOT NULL AND r.status NOT IN ('archived', 'superseded')
     ORDER BY r.updated_at DESC, p.record_id, p.start_offset LIMIT 60
   `).bind(`space_id:"${space}" AND {title body}:(${terms.map((term) => `"${term}"`).join(' OR ')})`, space)
     .all<Reference>()
@@ -88,7 +88,8 @@ async function semantic(db: D1Database, env: EvidenceEnvironment, space: string,
   if (!env.UAM_EMBEDDINGS || !env.UAM_VECTORS) return null
   const ready = await db.prepare(`
     SELECT 1 FROM evidence_passages p JOIN records r ON r.id = p.record_id AND r.revision = p.revision
-    WHERE p.space_id = ?1 AND r.space_id = p.space_id AND r.status NOT IN ('archived', 'superseded') LIMIT 1
+    WHERE p.space_id = ?1 AND r.space_id = p.space_id AND p.materialized_at IS NOT NULL
+      AND r.status NOT IN ('archived', 'superseded') LIMIT 1
   `).bind(space).first()
   if (!ready) return null
   try {
@@ -99,7 +100,7 @@ async function semantic(db: D1Database, env: EvidenceEnvironment, space: string,
       SELECT p.id AS passage_id, r.id, r.path, r.title, r.revision, r.markdown, p.start_offset, p.end_offset
       FROM evidence_passages p JOIN records r ON r.id = p.record_id AND r.revision = p.revision
       WHERE p.space_id = ? AND r.space_id = p.space_id AND r.status NOT IN ('archived', 'superseded')
-        AND p.id IN (SELECT value FROM json_each(?))
+        AND p.materialized_at IS NOT NULL AND p.id IN (SELECT value FROM json_each(?))
     `).bind(space, JSON.stringify(matches.map(({ id }) => id)))
       .all<Note & { passage_id: string; start_offset: number; end_offset: number }>()
     const rows = new Map(results.map((row) => [row.passage_id, row]))
@@ -248,7 +249,7 @@ export async function searchEvidence(vault: Vault, env: EvidenceEnvironment, inp
     }
     await vault.assertSpaceAccess(space_id)
     return {
-      mode: semanticPassages ? 'hybrid' : 'lexical',
+      mode: semanticPassages?.length ? 'hybrid' : 'lexical',
       estimated_tokens: evidence.length ? Math.ceil(bytes / 3) : 0,
       evidence,
     }

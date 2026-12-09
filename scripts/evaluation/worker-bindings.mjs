@@ -38,6 +38,7 @@ function evaluationBindings(env) {
         return { matches }
       },
       async upsert(entries) { for (const entry of entries) vectors.set(entry.id, entry) },
+      async getByIds(ids) { return ids.map((id) => vectors.get(id)).filter(Boolean) },
       async deleteByIds(ids) { for (const id of ids) vectors.delete(id) },
     },
   }

@@ -194,10 +194,6 @@ async function evaluate() {
                   continue
                 }
               } else retrieved = localEvidence(system, item, budget)
-              if (retrieved.actualMode && system.includes('hybrid') && retrieved.actualMode !== 'hybrid') {
-                statuses.set(system, { system, status: 'unavailable', reason: 'No hybrid index was available in the local Worker' })
-                continue
-              }
               if (retrieved.status === 'budget-exceeded') continue
               const evidence = boundEvidence(retrieved.evidence, budget)
               const verdict = await reader(item, evidence)
@@ -290,13 +286,12 @@ async function evaluatePublic() {
             skipped.push({ case: item.id, system, budget, reason: 'Full history exceeds the evidence budget' })
             continue
           }
-          if (system.includes('hybrid') && retrieved.actualMode !== 'hybrid') throw new Error('Public hybrid index did not complete')
           const evidence = boundEvidence(retrieved.evidence, budget)
           const answer = await reader(item, evidence)
           const relevant = new Set(item.relevant)
           const returned = new Set(evidence.map(({ source }) => source))
           const matched = [...returned].filter((source) => relevant.has(source)).length
-          rows.push({ case: item.id, category: item.category, domain: item.domain, budget, system,
+          rows.push({ case: item.id, category: item.category, domain: item.domain, budget, system, actualMode: retrieved.actualMode,
             hypothesis: answer.answer, usage: answer.usage, tools: retrieved.tools,
             elapsedMs: performance.now() - started, estimatedRetrievedTokens: estimateTokens(evidenceText(evidence)),
             evidence: [...returned], evidenceRecall: relevant.size ? matched / relevant.size : null,
