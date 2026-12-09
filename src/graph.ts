@@ -1,7 +1,7 @@
 import { VaultError } from './contracts'
 import { markdownPassages } from './markdown'
 import { searchWords } from './search'
-import { requireSpace, type Vault } from './vault'
+import { requireSpace, spaceActor, type Vault } from './vault'
 
 const graphMapPageSize = 6
 
@@ -170,6 +170,7 @@ export async function recordRelationships(vault: Vault, recordId: string, limit 
     relatedRecords(vault.db, record.space_id, [record.id], limit),
     recordLinkContext(vault, record),
   ])
+  await vault.assertSpaceAccess(record.space_id)
   return { record_id: record.id, related, ...context }
 }
 
@@ -311,19 +312,26 @@ export async function graphMapNoteLinks(vault: Vault, record: Awaited<ReturnType
   return new Map(results.map(({ target_path, target_id }) => [target_path.toLowerCase(), target_id]))
 }
 
-export async function reviewRelationship(vault: Vault, id: string, status: 'accepted' | 'dismissed') {
+export async function reviewRelationship(vault: Vault, id: string, status: 'accepted' | 'dismissed', expectedSpace?: string) {
   if (vault.principal.role !== 'owner') throw new VaultError('owner_required', 'The owner reviews relationships.')
-  const allowed = JSON.stringify(vault.principal.spaces.filter((space) => space.access === 'write').map((space) => space.id))
+  const allowed = JSON.stringify(vault.principal.spaces.filter((space) =>
+    (!expectedSpace || expectedSpace === space.id) && space.access === 'write' && (!space.teamId || space.role === 'manager'))
+    .map((space) => space.id))
+  const current = await vault.db.prepare(`
+    SELECT space_id FROM relationships WHERE id = ? AND space_id IN (SELECT value FROM json_each(?))
+  `).bind(id, allowed).first<{ space_id: string }>()
+  if (!current) throw new VaultError('invalid_relationship', 'Review the current relationship and source revisions.')
+  await vault.assertSpaceAccess(current.space_id, 'manage')
   const relationship = await vault.db.prepare(`
     UPDATE relationships SET status = ?, reviewed_at = ?, reviewed_by = ?
-    WHERE id = ? AND status = 'proposed' AND space_id IN (SELECT value FROM json_each(?))
+    WHERE id = ? AND status = 'proposed' AND space_id = ?
       AND (? = 'dismissed' OR EXISTS (
         SELECT 1 FROM records source JOIN records target ON source.space_id = target.space_id
         WHERE source.id = relationships.source_id AND target.id = relationships.target_id
           AND source.revision = relationships.source_revision AND target.revision = relationships.target_revision
       ))
     RETURNING id, kind, status
-  `).bind(status, new Date().toISOString(), vault.principal.id, id, allowed, status).first()
+  `).bind(status, new Date().toISOString(), spaceActor(vault.principal, current.space_id), id, current.space_id, status).first()
   if (!relationship) throw new VaultError('invalid_relationship', 'Review the current relationship and source revisions.')
   return relationship
 }

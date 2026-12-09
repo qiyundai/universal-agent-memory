@@ -24,6 +24,10 @@
       "migrations_dir": "migrations"
     }
   ],
+  "r2_buckets": [
+    { "binding": "PORTABILITY_BUCKET", "bucket_name": "uam-local-portability" }
+  ],
+  "triggers": { "crons": ["* * * * *"] },
   "ratelimits": [
     {
       "name": "REQUEST_LIMIT",

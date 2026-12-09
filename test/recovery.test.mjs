@@ -235,3 +235,73 @@ test('restores seed receipts within retained scope and redacts records deleted s
     target.close()
   }
 })
+
+test('recovers team contents with current grants, inactive keys and a verified attachment inventory', () => {
+  const fixture = makeFixture()
+  const team = randomUUID()
+  const space = randomUUID()
+  const note = randomUUID()
+  const actor = randomUUID()
+  const secondActor = randomUUID()
+  const ownerMember = randomUUID()
+  const secondMember = randomUUID()
+  const agent = randomUUID()
+  const archiveImport = randomUUID()
+  const key = archiveKey()
+  const source = randomUUID()
+  const backup = createRecoveryDatabase()
+  const current = createRecoveryDatabase()
+  const target = createRecoveryDatabase()
+  try {
+    for (const db of [backup, current]) {
+      fixtureDatabase(db, fixture)
+      db.prepare('INSERT INTO vaults (id) VALUES (?)').run(team)
+      db.prepare('INSERT INTO teams (id, title, created_at) VALUES (?, ?, ?)').run(team, 'Fieldwork', before)
+      db.prepare('INSERT INTO spaces (id, vault_id, title) VALUES (?, ?, ?)').run(space, team, 'Shared memory')
+      const connection = db.prepare('INSERT INTO connections (id, vault_id, label, role, token_hash, expires_at) VALUES (?, ?, ?, ?, ?, ?)')
+      connection.run(actor, team, 'Team owner', 'owner', 'team-actor:' + actor, before)
+      connection.run(secondActor, team, 'Team member', 'owner', 'team-actor:' + secondActor, before)
+      connection.run(agent, team, 'Agent', 'agent', 'oauth:' + agent, '2099-01-01T00:00:00.000Z')
+      const member = db.prepare('INSERT INTO team_memberships (id, team_id, owner_id, actor_id, role, joined_at) VALUES (?, ?, ?, ?, ?, ?)')
+      member.run(ownerMember, team, fixture.clients.owner.id, actor, 'owner', before)
+      member.run(secondMember, team, fixture.clients.secondOwner.id, secondActor, 'member', before)
+      const grant = db.prepare('INSERT INTO team_space_grants (team_id, membership_id, space_id, role) VALUES (?, ?, ?, ?)')
+      grant.run(team, ownerMember, space, 'manager')
+      grant.run(team, secondMember, space, 'editor')
+      db.prepare("INSERT INTO connection_spaces (vault_id, connection_id, space_id, access) VALUES (?, ?, ?, 'write')")
+        .run(team, agent, space)
+      db.prepare('INSERT INTO team_agent_bindings (team_id, connection_id, membership_id, space_id) VALUES (?, ?, ?, ?)')
+        .run(team, agent, secondMember, space)
+      db.prepare(`
+        INSERT INTO records(id, space_id, path, title, type, status, markdown, sources, revision, created_at, updated_at, writer_id)
+        VALUES (?, ?, 'shared.md', 'Shared note', 'note', 'active', 'Shared data', '[]', 1, ?, ?, ?)
+      `).run(note, space, before, before, actor)
+      db.prepare(`
+        INSERT INTO portability_imports(id, space_id, actor_id, format, status, diagnostics, created_at, expires_at)
+        VALUES (?, ?, ?, 'obsidian', 'complete', '{}', ?, ?)
+      `).run(archiveImport, space, actor, before, after)
+      db.prepare(`
+        INSERT INTO portability_assets(import_id, space_id, path, object_key, display_name, content_hash, byte_size, published)
+        VALUES (?, ?, 'reference.png', 'object/reference.png', 'reference.png', ?, 100, 1)
+      `).run(archiveImport, space, 'a'.repeat(64))
+    }
+    current.prepare("UPDATE team_space_grants SET role = 'reader' WHERE membership_id = ?").run(secondMember)
+    current.prepare("UPDATE teams SET title = 'Fieldwork current' WHERE id = ?").run(team)
+    const older = snapshot(backup, key, source, before)
+    const newer = snapshot(current, key, source, after)
+    const prepared = prepareRecovery(older, newer, key, randomUUID(), restored)
+    applyRecovery(target, prepared.statements)
+    assert.equal(target.prepare('SELECT title FROM teams WHERE id = ?').get(team).title, 'Fieldwork current')
+    assert.equal(target.prepare('SELECT role FROM team_space_grants WHERE membership_id = ?').get(secondMember).role, 'reader')
+    assert.equal(target.prepare('SELECT markdown FROM records WHERE id = ?').get(note).markdown, 'Shared data')
+    assert.equal(target.prepare('SELECT revoked_at FROM connections WHERE id = ?').get(agent).revoked_at !== null, true)
+    assert.equal(target.prepare('SELECT COUNT(*) AS count FROM team_agent_bindings').get().count, 0)
+    assert.deepEqual(prepared.attachments.map((asset) => ({ ...asset })), [{
+      space_id: space, path: 'reference.png', object_key: 'object/reference.png', content_hash: 'a'.repeat(64), byte_size: 100,
+    }])
+  } finally {
+    backup.close()
+    current.close()
+    target.close()
+  }
+})

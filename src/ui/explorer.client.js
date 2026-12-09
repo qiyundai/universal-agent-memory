@@ -7,6 +7,26 @@ function preference(key, value) {
   }
 }
 
+const archiveForm = document.getElementById('import-archive-form')
+const archiveFile = document.getElementById('archive-file')
+const archiveFolder = document.getElementById('archive-folder')
+const importFolderField = document.getElementById('import-folder-field')
+if (archiveForm instanceof HTMLFormElement && archiveFile instanceof HTMLInputElement &&
+    archiveFolder instanceof HTMLInputElement && importFolderField && 'webkitdirectory' in archiveFolder) {
+  importFolderField.hidden = false
+  archiveFolder.addEventListener('change', () => {
+    archiveFile.required = !archiveFolder.files?.length
+    if (!archiveFile.required) archiveFile.value = ''
+  })
+  archiveFile.addEventListener('change', () => {
+    if (archiveFile.files?.length) archiveFolder.value = ''
+    archiveFile.required = !archiveFolder.files?.length
+  })
+  archiveForm.addEventListener('formdata', ({ formData }) => {
+    for (const file of archiveFolder.files ?? []) formData.append('folder_path', file.webkitRelativePath)
+  })
+}
+
 const tree = document.getElementById('file-tree')
 const treeToggle = document.getElementById('tree-toggle')
 if (tree && treeToggle) {

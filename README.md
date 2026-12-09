@@ -60,6 +60,8 @@ Ask Codex to find Harbor Sketch and read its project state. In the explorer, ope
 
 Operators can capture encrypted D1 backups and prepare a restore for an isolated database. [Backup and recovery](docs/recovery.md)
 
+The competitive pilot adds evidence search, entity review, shared team spaces, portable Notion and Obsidian migration, and test-mode plans. [Staging and verification](docs/competitive-pilot.md)
+
 ## Verification
 
 ```powershell

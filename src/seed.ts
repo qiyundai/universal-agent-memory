@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { markdown, recordId, recordType, revisionNumber, shortText, sources, title, VaultError } from './contracts'
 import { linkedPaths } from './markdown'
-import { comparableMarkdown, hashToken, normalizedRecordMarkdown, requireSpace, type Vault } from './vault'
+import { comparableMarkdown, hashToken, normalizedRecordMarkdown, requireSpace, spaceActor, type Vault } from './vault'
 
 const seedKey = z.string().regex(/^[a-zA-Z0-9._-]{1,100}$/)
 const seedAssociation = z.object({ record_id: recordId, expected_revision: revisionNumber, evidence: shortText })
@@ -213,6 +213,7 @@ export async function readSeedReceipt(vault: Vault, key: SeedBatchKey) {
   requireSpace(vault.principal, key.space_id)
   const result = await readReceipt(vault, key)
   if (!result) throw new VaultError('not_found', 'Seed batch unavailable.')
+  await vault.assertSpaceAccess(key.space_id)
   return result.receipt
 }
 
@@ -224,7 +225,7 @@ const eligibilityErrors: Record<string, string> = {
 }
 
 export async function seedMemory(vault: Vault, input: SeedInput) {
-  requireSpace(vault.principal, input.space_id, true)
+  await vault.assertSpaceAccess(input.space_id, 'write')
   const { db, principal } = vault
   const { space_id, run_id, batch_id, source } = input
   const now = new Date().toISOString()
@@ -243,7 +244,7 @@ export async function seedMemory(vault: Vault, input: SeedInput) {
       SELECT ?5, ?1, ?2, ?6, ?3, ?7, ?8, ?9, ?10 FROM (${eligibility}) WHERE code IS NULL
       ON CONFLICT (space_id, run_id, batch_id) DO NOTHING
     `).bind(space_id, run_id, sourceHash, details, attempt, batch_id, hash,
-      JSON.stringify(entries.map(({ entry_id }) => entry_id)), now, principal.id),
+      JSON.stringify(entries.map(({ entry_id }) => entry_id)), now, spaceActor(principal, input.space_id)),
     ...entries.flatMap((entry) => entryStatements(db, attempt, entry)),
   ])
   const existing = await readReceipt(vault, input)

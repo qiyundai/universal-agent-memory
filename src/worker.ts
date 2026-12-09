@@ -1,12 +1,15 @@
 import { z } from 'zod'
+import { billingWebhook, quotaError, type BillingEnvironment } from './billing'
 import { Checkups } from './checkups'
 import { recordId, revisionNumber, VaultError } from './contracts'
 import { emailAuthEnabled, handleEmailAuth } from './email-auth'
+import { evidenceIndexTick, type EvidenceEnvironment } from './evidence-index'
 import { reviewRelationship } from './graph'
 import { json, readBody, RequestTooLarge } from './http'
 import { memoryMcp } from './mcp'
 import { handleOAuth, isOAuthRequest } from './oauth'
 import type { OAuthEnv } from './oauth'
+import { cleanupPortableImports, type PortabilityEnv } from './portability'
 import { explorer } from './ui/explorer'
 import { authenticate, Vault } from './vault'
 
@@ -14,7 +17,7 @@ const checkupRequest = z.object({ space_id: recordId, delegate_id: recordId })
 const approvalRequest = z.object({ record_id: recordId, expected_revision: revisionNumber })
 const relationshipReview = z.object({ relationship_id: recordId, status: z.enum(['accepted', 'dismissed']) })
 
-type WorkerEnv = OAuthEnv & {
+type WorkerEnv = OAuthEnv & BillingEnvironment & EvidenceEnvironment & PortabilityEnv & {
   OAUTH_LEGACY_ISSUER?: string
   OAUTH_LEGACY_KV?: KVNamespace
   OAUTH_REGISTRATION_LIMIT?: Env['REQUEST_LIMIT']
@@ -39,11 +42,11 @@ async function trialRequest(request: Request, path: string, vault: Vault): Promi
   return json(await vault.approve(record_id, expected_revision))
 }
 
-async function serveMcp(request: Request, vault: Vault, oauth = false): Promise<Response> {
+async function serveMcp(request: Request, vault: Vault, oauth: boolean, env: WorkerEnv): Promise<Response> {
   if (request.method !== 'POST') return json({ code: 'method_not_allowed' }, 405, new Headers({ Allow: 'POST' }))
   const body = await readBody(request, 160_000)
   const forwarded = new Request(request.url, { method: 'POST', headers: request.headers, body })
-  const result = await memoryMcp(vault, oauth).fetch(forwarded)
+  const result = await memoryMcp(vault, oauth, env).fetch(forwarded)
   const headers = new Headers(result.headers)
   headers.set('Cache-Control', 'no-store')
   headers.set('X-Content-Type-Options', 'nosniff')
@@ -71,7 +74,8 @@ async function fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
     ['/trial/checkups', '/trial/approvals', '/trial/relationships'].includes(path)
   const oauth = isOAuthRequest(request, path, env)
   const emailAuth = emailAuthEnabled(env) && emailAuthPaths.has(path) && url.origin === env.OAUTH_ISSUER
-  if (path !== '/mcp' && !trial && !oauth && !emailAuth) return json({ code: 'not_found' }, 404)
+  const billing = path === '/billing/stripe-test-webhook'
+  if (path !== '/mcp' && !trial && !oauth && !emailAuth && !billing) return json({ code: 'not_found' }, 404)
   const clientAddress = request.headers.get('CF-Connecting-IP') ?? 'local'
 
   try {
@@ -85,16 +89,20 @@ async function fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
       return json({ code: 'origin_not_allowed' }, 403)
     }
     if (emailAuth) return await handleEmailAuth(request, env, ctx)
-    if (oauth) return await handleOAuth(request, env, ctx, serveMcp)
-    const principal = await authenticate(env.DB, request.headers.get('Authorization'))
+    if (billing) return await billingWebhook(request, env)
+    if (oauth) return await handleOAuth(request, env, ctx, (mcpRequest, vault, oauthRequest = false) =>
+      serveMcp(mcpRequest, vault, oauthRequest, env))
+    const principal = await authenticate(env.DB, request.headers.get('Authorization'), env)
     if (!principal) {
       return json({ code: 'unauthenticated' }, 401, new Headers({ 'WWW-Authenticate': 'Bearer' }))
     }
     const vault = new Vault(env.DB, principal)
     if (trial) return await trialRequest(request, path, vault)
-    return await serveMcp(request, vault)
+    return await serveMcp(request, vault, false, env)
   } catch (error) {
     if (error instanceof RequestTooLarge) return json({ code: 'request_too_large' }, 413)
+    const quota = quotaError(error)
+    if (quota) return json({ code: quota.code, message: quota.message }, 429)
     if (error instanceof z.ZodError || error instanceof SyntaxError) return json({ code: 'invalid_request' }, 400)
     if (error instanceof VaultError) {
       const status = error.code === 'not_found' ? 404 : error.code === 'revision_conflict' ? 409 : 403
@@ -105,4 +113,10 @@ async function fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
   }
 }
 
-export default { fetch } satisfies ExportedHandler<WorkerEnv>
+export default {
+  fetch,
+  scheduled(_event, env, ctx) {
+    ctx.waitUntil(evidenceIndexTick(env.DB, env))
+    if (env.PORTABILITY_BUCKET) ctx.waitUntil(cleanupPortableImports(env.DB, env.PORTABILITY_BUCKET))
+  },
+} satisfies ExportedHandler<WorkerEnv>

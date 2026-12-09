@@ -6,6 +6,13 @@ const controlQueries = {
   connections: ['id', 'vault_id', 'role', 'revoked_at'],
   connection_spaces: ['connection_id', 'space_id', 'vault_id', 'access'],
   records: ['id', 'space_id'],
+  teams: ['id', 'title'],
+  team_memberships: ['id', 'team_id', 'owner_id', 'actor_id', 'role', 'revoked_at'],
+  team_space_grants: ['team_id', 'membership_id', 'space_id', 'role'],
+  portability_assets: ['import_id', 'space_id', 'path', 'object_key', 'content_hash', 'byte_size', 'published'],
+  vault_entitlements: ['vault_id', 'plan', 'attachment_bytes', 'indexed_notes', 'space_limit', 'history_days', 'monthly_searches'],
+  search_quota_months: ['vault_id', 'month', 'used'],
+  billing_customers: ['vault_id', 'customer_id', 'subscription_id', 'check_version'],
 }
 
 function copyControls(target, current) {
@@ -22,6 +29,10 @@ function copyControls(target, current) {
     CREATE UNIQUE INDEX current_connection_id ON current_connections(id);
     CREATE UNIQUE INDEX current_grant_id ON current_connection_spaces(connection_id, space_id);
     CREATE UNIQUE INDEX current_record_id ON current_records(id);
+    CREATE UNIQUE INDEX current_team_id ON current_teams(id);
+    CREATE UNIQUE INDEX current_team_member_id ON current_team_memberships(id);
+    CREATE UNIQUE INDEX current_team_grant_id ON current_team_space_grants(membership_id, space_id);
+    CREATE UNIQUE INDEX current_asset_id ON current_portability_assets(import_id, path);
   `)
 }
 
@@ -43,11 +54,38 @@ function markOmissions(db) {
       JOIN current_spaces s ON s.id = old.space_id AND s.vault_id = old.vault_id;
     CREATE UNIQUE INDEX retained_grant_id ON retained_grants(connection_id, space_id);
     CREATE INDEX retained_grant_space ON retained_grants(space_id);
+    CREATE TEMP TABLE retained_team_members AS
+      SELECT old.id, old.team_id, CASE
+        WHEN old.role = 'member' OR c.role = 'member' THEN 'member'
+        WHEN old.role = 'admin' OR c.role = 'admin' THEN 'admin'
+        ELSE 'owner' END AS role
+      FROM team_memberships old JOIN current_team_memberships c
+        ON c.id = old.id AND c.team_id = old.team_id AND c.owner_id = old.owner_id AND c.actor_id = old.actor_id
+      JOIN current_teams t ON t.id = old.team_id
+      JOIN retained_owners owner ON owner.id = old.owner_id
+      WHERE old.revoked_at IS NULL AND c.revoked_at IS NULL;
+    CREATE UNIQUE INDEX retained_team_member_id ON retained_team_members(id);
+    CREATE INDEX retained_team_members_by_team ON retained_team_members(team_id, role);
+    CREATE TEMP TABLE retained_team_grants AS
+      SELECT old.team_id, old.membership_id, old.space_id, CASE
+        WHEN old.role = 'reader' OR c.role = 'reader' THEN 'reader'
+        WHEN old.role = 'editor' OR c.role = 'editor' THEN 'editor'
+        ELSE 'manager' END AS role
+      FROM team_space_grants old JOIN current_team_space_grants c
+        ON c.team_id = old.team_id AND c.membership_id = old.membership_id AND c.space_id = old.space_id
+      JOIN retained_team_members m ON m.id = old.membership_id AND m.team_id = old.team_id
+      JOIN current_spaces s ON s.id = old.space_id AND s.vault_id = old.team_id;
     CREATE TEMP TABLE excluded_vaults AS
-      SELECT v.id FROM vaults v WHERE NOT EXISTS (SELECT 1 FROM retained_owners o WHERE o.vault_id = v.id);
+      SELECT v.id FROM vaults v WHERE NOT EXISTS (SELECT 1 FROM retained_owners o WHERE o.vault_id = v.id)
+        AND NOT EXISTS (SELECT 1 FROM retained_team_members m WHERE m.team_id = v.id AND m.role = 'owner');
     CREATE UNIQUE INDEX excluded_vault_id ON excluded_vaults(id);
     CREATE TEMP TABLE excluded_spaces AS
-      SELECT s.id FROM spaces s WHERE NOT EXISTS (SELECT 1 FROM retained_grants g WHERE g.space_id = s.id);
+      SELECT s.id FROM spaces s WHERE NOT EXISTS (SELECT 1 FROM retained_grants g WHERE g.space_id = s.id)
+        AND NOT EXISTS (
+          SELECT 1 FROM teams t JOIN current_teams ct ON ct.id = t.id
+          JOIN current_spaces cs ON cs.vault_id = t.id AND cs.id = s.id
+          WHERE t.id = s.vault_id AND NOT EXISTS (SELECT 1 FROM excluded_vaults e WHERE e.id = t.id)
+        );
     CREATE UNIQUE INDEX excluded_space_id ON excluded_spaces(id);
     CREATE TEMP TABLE excluded_records AS
       SELECT r.id FROM records r WHERE r.space_id IN (SELECT id FROM excluded_spaces)
@@ -62,6 +100,9 @@ function markOmissions(db) {
         OR record_id IN (SELECT id FROM excluded_records);
     CREATE UNIQUE INDEX excluded_change_sequence ON excluded_changes(sequence);
   `)
+  if (db.prepare(`
+    SELECT 1 FROM teams t JOIN current_teams c ON c.id = t.id JOIN excluded_vaults e ON e.id = t.id
+  `).get()) throw new Error('A current team has no recoverable owner. Use a newer backup with a retained owner.')
   return db.prepare(`
     SELECT (SELECT COUNT(*) FROM excluded_vaults) AS omittedVaults,
            (SELECT COUNT(*) FROM excluded_spaces) AS omittedSpaces,
@@ -69,7 +110,7 @@ function markOmissions(db) {
   `).get()
 }
 
-function applyOmissions(db) {
+function applyOmissions(db, restoredAt) {
   const hasIssueOutcomes = db.prepare("SELECT 1 FROM pragma_table_info('checkup_outcomes') WHERE name = 'issue_outcomes'").get()
   db.exec(`
     DELETE FROM checkup_outcomes
@@ -92,14 +133,45 @@ function applyOmissions(db) {
     WHERE json_extract(seed_origin, '$.conflict.record_id') IN (SELECT id FROM excluded_records);
     DELETE FROM records WHERE id IN (SELECT id FROM excluded_records);
     DELETE FROM review_preferences WHERE space_id IN (SELECT id FROM excluded_spaces);
+    DELETE FROM portability_assets AS old WHERE old.published = 0 OR old.space_id IN (SELECT id FROM excluded_spaces)
+      OR NOT EXISTS (
+        SELECT 1 FROM current_portability_assets c
+        WHERE c.import_id = old.import_id AND c.space_id = old.space_id AND c.path = old.path
+          AND c.object_key = old.object_key AND c.content_hash = old.content_hash AND c.byte_size = old.byte_size AND c.published = 1
+      );
+    DELETE FROM portability_import_entries;
+    DELETE FROM portability_imports WHERE id NOT IN (SELECT import_id FROM portability_assets);
+    DELETE FROM team_agent_bindings;
+    DELETE FROM team_space_grants;
+    INSERT INTO team_space_grants (team_id, membership_id, space_id, role)
+      SELECT team_id, membership_id, space_id, role FROM retained_team_grants;
+    DELETE FROM team_memberships WHERE team_id IN (SELECT id FROM excluded_vaults)
+      OR owner_id IN (SELECT c.id FROM connections c JOIN excluded_vaults e ON e.id = c.vault_id);
     DELETE FROM connection_spaces;
     INSERT INTO connection_spaces (vault_id, connection_id, space_id, access)
       SELECT vault_id, connection_id, space_id, access FROM retained_grants;
     DELETE FROM spaces WHERE id IN (SELECT id FROM excluded_spaces);
+    DELETE FROM vault_entitlements;
+    INSERT INTO vault_entitlements SELECT c.* FROM current_vault_entitlements c JOIN vaults v ON v.id = c.vault_id
+      WHERE NOT EXISTS (SELECT 1 FROM excluded_vaults e WHERE e.id = v.id);
+    DELETE FROM search_quota_months;
+    INSERT INTO search_quota_months SELECT c.* FROM current_search_quota_months c JOIN vaults v ON v.id = c.vault_id
+      WHERE NOT EXISTS (SELECT 1 FROM excluded_vaults e WHERE e.id = v.id);
+    DELETE FROM billing_customers;
+    INSERT INTO billing_customers (vault_id, customer_id, subscription_id, check_version)
+      SELECT c.* FROM current_billing_customers c JOIN vaults v ON v.id = c.vault_id
+      WHERE NOT EXISTS (SELECT 1 FROM excluded_vaults e WHERE e.id = v.id);
     DELETE FROM connections WHERE vault_id IN (SELECT id FROM excluded_vaults);
     DELETE FROM vaults WHERE id IN (SELECT id FROM excluded_vaults);
     UPDATE spaces AS old SET title = c.title FROM current_spaces c WHERE c.id = old.id AND c.vault_id = old.vault_id;
+    UPDATE teams AS old SET title = c.title FROM current_teams c WHERE c.id = old.id;
+    UPDATE team_memberships AS old SET role = m.role FROM retained_team_members m WHERE m.id = old.id;
   `)
+  db.prepare(`
+    UPDATE team_memberships AS old SET revoked_at = coalesce(old.revoked_at,
+      (SELECT c.revoked_at FROM current_team_memberships c WHERE c.id = old.id), ?)
+    WHERE id NOT IN (SELECT id FROM retained_team_members)
+  `).run(restoredAt)
 }
 
 function invalidateCredentials(db, restoredAt) {
@@ -136,13 +208,18 @@ export function prepareRecovery(backupEnvelope, currentEnvelope, key, targetData
     copyControls(backup.db, current.db)
     const omitted = markOmissions(backup.db)
     backup.db.exec('BEGIN; PRAGMA defer_foreign_keys = TRUE;')
-    applyOmissions(backup.db)
+    applyOmissions(backup.db, restoredAt)
     invalidateCredentials(backup.db, restoredAt)
     backup.db.exec('COMMIT;')
     if (backup.db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Recovered data did not pass the integrity check.')
     const statements = recoveryImportStatements(backup.db, backup.triggers, changeSequence)
+    const attachments = backup.db.prepare(`
+      SELECT space_id, path, object_key, content_hash, byte_size FROM portability_assets
+      WHERE published = 1 ORDER BY space_id, path
+    `).all()
     return {
       statements,
+      attachments,
       report: {
         sourceDatabaseId: backup.metadata.databaseId,
         sourceMode: backup.metadata.sourceMode,
@@ -154,6 +231,7 @@ export function prepareRecovery(backupEnvelope, currentEnvelope, key, targetData
         newerRecordedChanges: newerChanges,
         ...omitted,
         retainedRecords: backup.db.prepare('SELECT count(*) AS count FROM records').get().count,
+        retainedAttachments: attachments.length,
       },
     }
   } finally {

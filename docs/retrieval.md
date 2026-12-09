@@ -44,3 +44,5 @@ node scripts/retrieval-semantic.mjs evaluate .generated/retrieval-current.json
 ```
 
 The bootstrap command downloads and verifies the pinned public model. Subsequent evaluations can run offline. The script reports per-query results, aggregate metrics, and warm local latency separately from model load and corpus embedding time.
+
+The [competitive evaluation](competitive-evaluation.md) extends the retrieval checks with dated changes, permission cases, a stable-release comparison, and matched reader and competitor adapters.

@@ -1,6 +1,7 @@
 import { authorizationErrorRedirect, AuthorizationError, CimdFetchError, type ConsentDescription, type OAuthHelpers } from '@cloudflare/workers-oauth-provider'
 import { emailAuthEnabled, emailIdentity, emailLoginLocation, type EmailAuthEnv } from './email-auth'
 import { readBody, RequestTooLarge } from './http'
+import type { TeamEnvironment } from './team-access'
 import { onboardingLayout } from './ui/onboarding'
 import { html } from './ui/views'
 import {
@@ -44,7 +45,9 @@ function spaceChoice(owner: Principal | null) {
     return space ? `<p>Memory space <strong>${html(space.title)}</strong></p>
       <input type="hidden" name="space" value="${html(space.id)}">` : ''
   }
-  const spaceLabel = (space: Principal['spaces'][number]) => html(space.title + (space.access === 'read' ? ' (read only)' : ''))
+  const spaceLabel = (space: Principal['spaces'][number]) => html(
+    (space.teamId ? `${space.teamTitle} · ${space.title}` : space.title) + (space.access === 'read' ? ' (read only)' : ''),
+  )
   if (owner.spaces.length > 5) return `<div class="field">
     <label for="space">Memory space</label><select class="input" id="space" name="space" required>
       <option value="">Choose a memory space</option>
@@ -86,7 +89,7 @@ function consentPage(details: ConsentDescription, handle: string, owner: Princip
     </form>`, 200, headers, new URL(details.redirectUri))
 }
 
-export async function authorizeMcp(request: Request, env: Env & EmailAuthEnv, ctx: ExecutionContext, helpers: OAuthHelpers,
+export async function authorizeMcp(request: Request, env: Env & EmailAuthEnv & TeamEnvironment, ctx: ExecutionContext, helpers: OAuthHelpers,
   limit: number | null): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'POST') {
     return new Response(null, { status: 405, headers: responseHeaders(new Headers({ Allow: 'GET, POST' })) })
@@ -106,7 +109,7 @@ export async function authorizeMcp(request: Request, env: Env & EmailAuthEnv, ct
       if (details.scope.some((scope) => !oauthScopes.some((supported) => supported === scope))) {
         return redirect(authorizationErrorRedirect(authorization, 'invalid_scope', 'This client requested unsupported permissions.'))
       }
-      const owner = await authenticateOwner(env.DB, email)
+      const owner = await authenticateOwner(env.DB, email, env)
       if (!owner && maxVaults === 0) return notice('New UAM vaults are unavailable right now.', 403)
       if (owner && !owner.spaces.length) return notice('No memory spaces are available to connect.', 403)
       const { handle, headers } = await helpers.beginConsent(authorization)
@@ -142,7 +145,7 @@ export async function authorizeMcp(request: Request, env: Env & EmailAuthEnv, ct
     }
     const selection = selectedSpace === newSpace
       ? await provisionOAuthOwner(env.DB, email, maxVaults, emailMode)
-      : { owner: await authenticateOwner(env.DB, email), projectId: selectedSpace }
+      : { owner: await authenticateOwner(env.DB, email, env), projectId: selectedSpace }
     if (selectedSpace === newSpace && !selection && maxVaults !== null) {
       return notice('New UAM vaults are unavailable right now. If you already have a vault, start the connection again.', 403)
     }

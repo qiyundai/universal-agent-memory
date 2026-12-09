@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { revisionAvailable } from './billing'
 import { recordId, recordPath, VaultError } from './contracts'
 import type { createRecord, recordPatch, sourceReference } from './contracts'
 import { queryRelatedRecords } from './graph'
@@ -6,6 +7,8 @@ import type { ImportOrigin, ImportPreview, ReviewedImport } from './imports'
 import { linkedPaths } from './markdown'
 import { searchMatches, searchTerms } from './search'
 import type { SeedOrigin } from './seed'
+import { createTeamAgent, teamAccessEnabled, teamAgentSpace, teamSpaces, type TeamEnvironment,
+  type TeamSpaceRole, type TeamSpaceRow } from './team-access'
 
 type Connection = {
   id: string
@@ -14,13 +17,17 @@ type Connection = {
   role: 'agent' | 'owner'
 }
 
-type SpaceGrant = {
+export type SpaceGrant = {
   id: string
   title: string
   access: 'read' | 'write'
-}
+} & ({ teamId?: undefined; teamTitle?: undefined; membershipId?: undefined; actorId?: undefined; role?: undefined } | {
+  teamId: string; teamTitle: string; membershipId: string; actorId: string; role: TeamSpaceRole
+})
 
-export type Principal = Connection & { spaces: SpaceGrant[]; personalSpaceId: string | null }
+export type Principal = Connection & {
+  spaces: SpaceGrant[]; personalSpaceId: string | null; teamEnabled?: boolean; email?: string; pilotVaultIds?: string[]
+}
 
 export const oauthScopes = ['mcp:read', 'mcp:write', 'offline_access'] as const
 export const personalSpaceTitle = 'Personal'
@@ -33,6 +40,7 @@ const oauthGrant = z.object({
   ownerEmail: oauthOwnerEmail,
   vaultId: recordId,
   spaceId: recordId,
+  membershipId: recordId.optional(),
 })
 
 export type OAuthGrant = z.infer<typeof oauthGrant>
@@ -65,27 +73,40 @@ export async function hashToken(token: string): Promise<string> {
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
-export async function authenticate(db: D1Database, authorization: string | null): Promise<Principal | null> {
+export async function authenticate(db: D1Database, authorization: string | null,
+  teamEnvironment: TeamEnvironment = {}): Promise<Principal | null> {
   const token = authorization?.match(/^Bearer (uam_[a-zA-Z0-9_-]{43})$/i)?.[1]
   if (!token) return null
-  const connection = await db.prepare(`
-    SELECT id, vault_id, label, role
+  const row = await db.prepare(`
+    SELECT id, vault_id, label, role, EXISTS (SELECT 1 FROM teams t WHERE t.id = connections.vault_id) AS team
     FROM connections
     WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?
-  `).bind(await hashToken(token), new Date().toISOString()).first<Connection>()
-  if (!connection) return null
+  `).bind(await hashToken(token), new Date().toISOString()).first<Connection & { team: number }>()
+  if (!row) return null
+  const { team, ...connection } = row
+  if (team) {
+    const grant = await teamAgentSpace(db, connection.id)
+    if (!grant || !teamAccessEnabled(teamEnvironment, grant.email)) return null
+    return { ...connection, spaces: [toTeamGrant(grant, grant.access)], personalSpaceId: null }
+  }
   return grantSpaces(db, connection)
 }
 
-export async function authenticateOwner(db: D1Database, email: string): Promise<Principal | null> {
+export async function authenticateOwner(db: D1Database, address: string,
+  teamEnvironment: TeamEnvironment = {}): Promise<Principal | null> {
+  const email = address.trim().toLowerCase()
   const connection = await db.prepare(`
     SELECT c.id, c.vault_id, c.label, c.role
     FROM vaults v JOIN connections c ON c.vault_id = v.id
     WHERE lower(v.owner_email) = ? AND c.role = 'owner' AND c.revoked_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM teams t WHERE t.id = v.id)
     ORDER BY c.id LIMIT 1
-  `).bind(email.trim().toLowerCase()).first<Connection>()
+  `).bind(email).first<Connection>()
   if (!connection) return null
-  return grantSpaces(db, connection)
+  const principal = await grantSpaces(db, connection)
+  if (!teamAccessEnabled(teamEnvironment, email)) return principal
+  const shared = await teamSpaces(db, principal.id)
+  return { ...principal, spaces: [...principal.spaces, ...shared.map((grant) => toTeamGrant(grant))], teamEnabled: true, email }
 }
 
 export function signupLimit(value: string | undefined): number | null {
@@ -126,7 +147,7 @@ export async function provisionOAuthOwner(db: D1Database, ownerEmail: string, li
     db.prepare(`
       INSERT INTO vaults (id, owner_email)
       SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM vaults WHERE lower(trim(owner_email)) = ?)
-        AND (? IS NULL OR (SELECT COUNT(*) FROM vaults) < ?)
+        AND (? IS NULL OR (SELECT COUNT(*) FROM vaults v WHERE NOT EXISTS (SELECT 1 FROM teams t WHERE t.id = v.id)) < ?)
         ${inviteFilter}
       ON CONFLICT (owner_email) DO NOTHING
     `).bind(vaultId, email.data, email.data, limit, limit, ...inviteBindings),
@@ -158,13 +179,20 @@ export async function provisionOAuthOwner(db: D1Database, ownerEmail: string, li
 export async function createOAuthConnection(db: D1Database, owner: Principal, ownerEmail: string,
   spaceId: string, label: string, access: 'read' | 'write'): Promise<OAuthGrant> {
   if (owner.role !== 'owner') throw new VaultError('owner_required', 'The vault owner must approve the connection.')
-  requireSpace(owner, spaceId, access === 'write')
+  const selected = requireSpace(owner, spaceId, access === 'write')
   const grant = oauthGrant.parse({
     connectionId: crypto.randomUUID(), ownerId: owner.id, ownerEmail: ownerEmail.trim().toLowerCase(),
-    vaultId: owner.vault_id, spaceId,
+    vaultId: spaceVault(owner, spaceId), spaceId, membershipId: selected.membershipId,
   })
   const clientLabel = label.trim().replace(/\s+/g, ' ').slice(0, 72) || 'MCP client'
   const expires = new Date(Date.now() + 30 * 86_400_000).toISOString()
+  if (selected.teamId) {
+    const created = await createTeamAgent(db, { id: grant.connectionId, member: selected.membershipId, human: owner.id,
+      team: selected.teamId, space: spaceId, label: `OAuth · ${clientLabel}`, tokenHash: `oauth:${grant.connectionId}`,
+      expires, access })
+    if (!created) throw new VaultError('not_found', 'The selected memory space is unavailable for connection.')
+    return grant
+  }
   const [connection, space] = await db.batch([
     db.prepare(`
       INSERT INTO connections (id, vault_id, label, role, token_hash, expires_at)
@@ -188,11 +216,23 @@ export async function createOAuthConnection(db: D1Database, owner: Principal, ow
 }
 
 export async function authenticateOAuthConnection(db: D1Database, props: unknown,
-  scopes: readonly string[]): Promise<Principal | null> {
+  scopes: readonly string[], teamEnvironment: TeamEnvironment = {}): Promise<Principal | null> {
   const parsed = oauthGrant.safeParse(props)
   const canWrite = scopes.includes(oauthWrite)
   if (!parsed.success || (!canWrite && !scopes.includes(oauthRead))) return null
   const grant = parsed.data
+  if (grant.membershipId) {
+    const [connection, selected] = await Promise.all([
+      db.prepare(`
+        SELECT id, vault_id, label, role FROM connections WHERE id = ? AND vault_id = ? AND token_hash = 'oauth:' || id
+      `).bind(grant.connectionId, grant.vaultId).first<Connection>(),
+      teamAgentSpace(db, grant.connectionId),
+    ])
+    if (!connection || !selected || selected.membership_id !== grant.membershipId || selected.owner_id !== grant.ownerId ||
+      selected.space_id !== grant.spaceId || selected.team_id !== grant.vaultId || selected.email !== grant.ownerEmail ||
+      !teamAccessEnabled(teamEnvironment, selected.email)) return null
+    return { ...connection, spaces: [toTeamGrant(selected, canWrite ? selected.access : 'read')], personalSpaceId: null }
+  }
   const row = await db.prepare(`
     SELECT c.id, c.vault_id, c.label, c.role, s.id AS space_id, s.title,
       CASE WHEN cs.access = 'write' AND os.access = 'write' THEN 'write' ELSE 'read' END AS access
@@ -204,6 +244,7 @@ export async function authenticateOAuthConnection(db: D1Database, props: unknown
     JOIN spaces s ON s.id = cs.space_id AND s.vault_id = cs.vault_id
     WHERE c.id = ? AND c.vault_id = ? AND c.role = 'agent' AND c.token_hash = 'oauth:' || c.id
       AND c.revoked_at IS NULL AND c.expires_at > ? AND lower(v.owner_email) = ? AND s.id = ?
+      AND NOT EXISTS (SELECT 1 FROM teams t WHERE t.id = v.id)
   `).bind(grant.ownerId, grant.connectionId, grant.vaultId, new Date().toISOString(), grant.ownerEmail, grant.spaceId)
     .first<Connection & { space_id: string; title: string; access: SpaceGrant['access'] }>()
   if (!row) return null
@@ -231,12 +272,37 @@ async function grantSpaces(db: D1Database, connection: Connection): Promise<Prin
   return { ...connection, spaces, personalSpaceId }
 }
 
-export function requireSpace(principal: Principal, spaceId: string, write = false): void {
+function toTeamGrant(grant: TeamSpaceRow, agentAccess?: 'read' | 'write'): SpaceGrant {
+  const access = grant.role === 'reader' || agentAccess === 'read' ? 'read' : 'write'
+  return { id: grant.space_id, title: grant.title, access, teamId: grant.team_id, teamTitle: grant.team_title,
+    membershipId: grant.membership_id, actorId: grant.actor_id,
+    role: agentAccess === undefined ? grant.role : access === 'write' ? 'editor' : 'reader' }
+}
+
+export function requireSpace(principal: Principal, spaceId: string, write = false): SpaceGrant {
   const space = principal.spaces.find(({ id }) => id === spaceId)
   if (!space) throw new VaultError('not_found', 'Space or record unavailable.')
   if (write && space.access !== 'write') {
     throw new VaultError('read_only', 'This connection has read-only access to the space.')
   }
+  return space
+}
+
+export function requireSpaceManager(principal: Principal, spaceId: string) {
+  const space = requireSpace(principal, spaceId, true)
+  if (principal.role !== 'owner' || (space.teamId && space.role !== 'manager')) {
+    throw new VaultError('owner_required', 'A space manager must complete this action.')
+  }
+  return space
+}
+
+export function spaceVault(principal: Principal, spaceId: string) {
+  return requireSpace(principal, spaceId).teamId ?? principal.vault_id
+}
+
+export function spaceActor(principal: Principal, spaceId: string) {
+  const space = requireSpace(principal, spaceId)
+  return space.teamId && principal.role === 'owner' ? space.actorId : principal.id
 }
 
 function toRecord(row: RecordRow) {
@@ -262,6 +328,41 @@ const importMatch = `(r.import_fingerprint = ? OR ${normalizedRecordMarkdown} = 
 export class Vault {
   constructor(readonly db: D1Database, readonly principal: Principal) {}
 
+  async canAccessSpace(spaceId: string, capability: 'read' | 'write' | 'manage' = 'read') {
+    try {
+      await this.assertSpaceAccess(spaceId, capability)
+      return true
+    } catch (error) {
+      if (error instanceof VaultError) return false
+      throw error
+    }
+  }
+
+  assertExportSpace(spaceId: string) {
+    const space = requireSpace(this.principal, spaceId)
+    return this.assertSpaceAccess(spaceId, space.teamId ? 'manage' : 'read')
+  }
+
+  async assertSpaceAccess(spaceId: string, capability: 'read' | 'write' | 'manage' = 'read') {
+    const { db, principal } = this
+    const space = capability === 'manage' ? requireSpaceManager(principal, spaceId) : requireSpace(principal, spaceId, capability === 'write')
+    if (!space.teamId) return space
+    const current = principal.role === 'agent' ? await teamAgentSpace(db, principal.id) :
+      await db.prepare(`
+        SELECT * FROM effective_team_spaces WHERE owner_id = ? AND membership_id = ? AND space_id = ?
+      `).bind(principal.id, space.membershipId, spaceId).first<TeamSpaceRow>()
+    if (!current || current.space_id !== spaceId || current.membership_id !== space.membershipId) {
+      throw new VaultError('not_found', 'Space or record unavailable.')
+    }
+    if (capability === 'manage' && current.role !== 'manager') {
+      throw new VaultError('owner_required', 'A space manager must complete this action.')
+    }
+    if (capability !== 'read' && (current.role === 'reader' || ('access' in current && current.access === 'read'))) {
+      throw new VaultError('read_only', 'This connection has read-only access to the space.')
+    }
+    return space
+  }
+
   async listFiles(spaceId: string, after: string | null, limit: number) {
     requireSpace(this.principal, spaceId)
     const { results } = await this.db.prepare(`
@@ -271,6 +372,7 @@ export class Vault {
       ORDER BY path COLLATE NOCASE
       LIMIT ?
     `).bind(spaceId, after, after, limit + 1).all<Pick<RecordRow, 'id' | 'path' | 'title' | 'revision'>>()
+    await this.assertSpaceAccess(spaceId)
     const files = results.slice(0, limit)
     return { files, next_after: results.length > limit ? files.at(-1)?.path ?? null : null }
   }
@@ -296,12 +398,17 @@ export class Vault {
         ORDER BY updated_at DESC, id
         LIMIT ?
       `).bind(spaceId, limit).all()
+      await this.assertSpaceAccess(spaceId)
       return { records: results, related: [] }
     }
     const { records, partial } = await searchMatches(this.db, spaceId, query, terms, limit)
-    if (partial) return { records, related: [], match_mode: 'partial' }
+    if (partial) {
+      await this.assertSpaceAccess(spaceId)
+      return { records, related: [], match_mode: 'partial' }
+    }
     const ids = records.map((record) => record.id)
     const related = includeRelated ? await queryRelatedRecords(this.db, spaceId, ids.slice(0, 5), ids, terms) : []
+    await this.assertSpaceAccess(spaceId)
     return { records, related }
   }
 
@@ -313,6 +420,7 @@ export class Vault {
       WHERE r.id = ? AND r.space_id IN (SELECT value FROM json_each(?))
     `).bind(id, spaces).first<RecordRow>()
     if (!current) throw new VaultError('not_found', 'Space or record unavailable.')
+    await this.assertSpaceAccess(current.space_id)
     if (revision === undefined || revision === current.revision) return toRecord(current)
     const historical = await this.db.prepare(`
       SELECT r.id, r.space_id, v.path, v.title, v.type, v.status, v.markdown, v.sources,
@@ -322,7 +430,10 @@ export class Vault {
       JOIN connections c ON c.id = v.writer_id
       WHERE v.record_id = ? AND v.revision = ? AND r.space_id IN (SELECT value FROM json_each(?))
     `).bind(id, revision, spaces).first<RecordRow>()
-    if (!historical) throw new VaultError('not_found', 'Revision unavailable.')
+    if (!historical || !await revisionAvailable(this.db, historical.space_id, historical.updated_at)) {
+      throw new VaultError('not_found', 'Revision unavailable.')
+    }
+    await this.assertSpaceAccess(historical.space_id)
     return toRecord(historical)
   }
 
@@ -336,34 +447,35 @@ export class Vault {
       RETURNING *
     `).bind(crypto.randomUUID(), input.space_id, input.path, input.title, input.type,
       input.type === 'decision' ? 'proposed' : 'active', input.markdown, JSON.stringify(input.sources),
-      now, now, this.principal.id, JSON.stringify(linkedPaths(input.markdown, input.path)),
+      now, now, spaceActor(this.principal, input.space_id), JSON.stringify(linkedPaths(input.markdown, input.path)),
       imported?.fingerprint ?? null, imported ? JSON.stringify({ ...imported.origin, imported_at: now }) : null,
       ...(imported ? [input.space_id, imported.fingerprint, comparableMarkdown(input.markdown)] : []))
   }
 
   async create(input: z.infer<typeof createRecord>) {
-    requireSpace(this.principal, input.space_id, true)
+    const space = await this.assertSpaceAccess(input.space_id, 'write')
     const row = await this.insertRecord(input, new Date().toISOString()).first<RecordRow>()
     if (!row) throw new VaultError('path_taken', 'A record already uses this path in the space.')
-    return toRecord({ ...row, writer: this.principal.label })
+    return toRecord({ ...row, writer: space.teamId ? this.principal.email ?? this.principal.label : this.principal.label })
   }
 
-  private requireImportSpace(space: string) {
+  private async requireImportSpace(space: string) {
     if (this.principal.role !== 'owner') throw new VaultError('owner_required', 'The owner reviews each import.')
-    requireSpace(this.principal, space, true)
+    await this.assertSpaceAccess(space, 'write')
   }
 
   async importMatches(space: string, entries: ImportPreview[]) {
-    this.requireImportSpace(space)
+    await this.requireImportSpace(space)
     const rows = await this.db.batch<{ id: string; title: string }>(entries.map((entry) => this.db.prepare(`
       SELECT r.id, r.title FROM records r WHERE r.space_id = ? AND ${importMatch}
       ORDER BY r.created_at, r.id LIMIT 1
     `).bind(space, entry.fingerprint, comparableMarkdown(entry.markdown))))
+    await this.assertSpaceAccess(space)
     return rows.map(({ results }) => results[0])
   }
 
   async importRecords(space: string, entries: ReviewedImport[]) {
-    this.requireImportSpace(space)
+    await this.requireImportSpace(space)
     const now = new Date().toISOString()
     const rows = await this.db.batch<RecordRow>(entries.map((entry) =>
       this.insertRecord({ ...entry.record, space_id: space }, now, entry)))
@@ -373,9 +485,10 @@ export class Vault {
 
   async update(id: string, expectedRevision: number, patch: z.infer<typeof recordPatch>, ownerEdit = false) {
     const current = await this.read(id)
-    requireSpace(this.principal, current.space_id, true)
+    const space = await this.assertSpaceAccess(current.space_id, 'write')
     if (current.revision !== expectedRevision) throw revisionConflict(current.revision)
     const ownerApproval = ownerEdit && this.principal.role === 'owner' && current.status === 'approved'
+    if (ownerApproval) await this.assertSpaceAccess(current.space_id, 'manage')
     if (current.status !== 'active' && current.status !== 'proposed' && !ownerApproval) {
       throw new VaultError('protected_status', 'Create a proposal for the owner to review.')
     }
@@ -389,7 +502,7 @@ export class Vault {
         AND NOT EXISTS (SELECT 1 FROM records WHERE space_id = ? AND path = ? AND id <> ?)
       RETURNING *
     `).bind(path, patch.title ?? current.title, markdown,
-      JSON.stringify(patch.sources ?? current.sources), new Date().toISOString(), this.principal.id,
+      JSON.stringify(patch.sources ?? current.sources), new Date().toISOString(), spaceActor(this.principal, current.space_id),
       JSON.stringify(linkedPaths(markdown, path)),
       id, current.space_id, expectedRevision, current.space_id, path, id).first<RecordRow>()
     if (!next) {
@@ -397,13 +510,12 @@ export class Vault {
       if (latest.revision !== expectedRevision) throw revisionConflict(latest.revision)
       throw new VaultError('path_taken', 'A record already uses this path in the space.')
     }
-    return toRecord({ ...next, writer: this.principal.label })
+    return toRecord({ ...next, writer: space.teamId ? this.principal.email ?? this.principal.label : this.principal.label })
   }
 
   async approve(id: string, expectedRevision: number) {
     const current = await this.read(id)
-    requireSpace(this.principal, current.space_id, true)
-    if (this.principal.role !== 'owner') throw new VaultError('owner_required', 'The owner must approve decisions.')
+    const space = await this.assertSpaceAccess(current.space_id, 'manage')
     if (current.revision !== expectedRevision) throw revisionConflict(current.revision)
     if (current.status !== 'proposed' || current.type !== 'decision') {
       throw new VaultError('protected_status', 'Choose a proposed decision to approve.')
@@ -413,8 +525,8 @@ export class Vault {
       SET status = 'approved', revision = revision + 1, updated_at = ?, writer_id = ?
       WHERE id = ? AND space_id = ? AND revision = ? AND status = 'proposed'
       RETURNING *
-    `).bind(new Date().toISOString(), this.principal.id, id, current.space_id, expectedRevision).first<RecordRow>()
+    `).bind(new Date().toISOString(), spaceActor(this.principal, current.space_id), id, current.space_id, expectedRevision).first<RecordRow>()
     if (!next) throw revisionConflict((await this.read(id)).revision)
-    return toRecord({ ...next, writer: this.principal.label })
+    return toRecord({ ...next, writer: space.teamId ? this.principal.email ?? this.principal.label : this.principal.label })
   }
 }
