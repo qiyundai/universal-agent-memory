@@ -74,7 +74,7 @@ export function connectPage(endpoint: string, { id: space, title: spaceName }: {
     <section class="onboarding-step stack" aria-labelledby="connect-assistant">
       <div class="stack-tight">
         <h2 id="connect-assistant">Connect an assistant</h2>
-        <p>On Windows, the wizard finds installed assistants and guides you through sign-in. For browser setup, choose guided or manual setup.</p>
+        <p>On Windows, the wizard finds installed assistants and guides you through sign-in.</p>
       </div>
       <div><a class="button button-primary" href="${windowsDownloadPath}" download>Download Windows wizard</a></div>
       <details class="connect-disclosure">
@@ -97,7 +97,7 @@ export function connectPage(endpoint: string, { id: space, title: spaceName }: {
         <div class="connect-disclosure-body stack">
           <div class="field">
             <label for="mcp-url">MCP server URL</label>
-            <div class="onboarding-endpoint-field">
+            <div class="copy-field">
               <input class="input" id="mcp-url" type="url" value="${html(endpoint)}" readonly
                 autocapitalize="none" autocorrect="off" spellcheck="false">
               ${copyControl('mcp-url', 'Copy server URL')}
@@ -140,13 +140,14 @@ export function connectPage(endpoint: string, { id: space, title: spaceName }: {
               </div>
             </details>
           </div>
+          <div><a class="button button-quiet" href="${html(vaultUrl({ space, view: 'connections' }))}#create-agent-key">Set up with an agent key</a></div>
         </div>
       </details>
     </section>
     <section class="onboarding-step stack" aria-labelledby="seed-memory">
       <div class="stack-tight">
         <h2 id="seed-memory">Seed and verify</h2>
-        <p>After granting <strong>Read and write</strong> access, paste the command into a fresh chat. The assistant adds and verifies memories in this space.</p>
+        <p>To import existing memories, grant <strong>Read and write</strong> access and paste the seed command into a fresh chat. The assistant verifies what it saves.</p>
       </div>
       <div class="row connect-copy-actions">
         ${copyControl('uam-seed-prompt', 'Copy seed command', true)}
