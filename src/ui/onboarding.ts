@@ -1,5 +1,5 @@
 import seedPrompt from '../../integrations/windows-onboarding/seed-prompt.txt'
-import { copyTextPath, terminalSetup } from './connect-setup'
+import { copyTextPath, guidedSetupPrompt, terminalSetup } from './connect-setup'
 import { copyControl, document, html, vaultUrl, type SignOut } from './views'
 import { windowsDownloadPath } from './windows-download'
 
@@ -61,6 +61,7 @@ export function connectPage(endpoint: string, { id: space, title: spaceName }: {
   const seedCommand = seedPrompt.replace('{{RUN_ID}}', run)
     .replace('{{SOURCE}}', 'Identify your current assistant by name.')
     .replace('If the space is ambiguous, ask me to select it before writing.', `The intended space ID is ${space}. If the connection grants a different space, stop before writing.`)
+  const setupPrompt = guidedSetupPrompt(endpoint, space, new URL(vaultUrl({ space, view: 'connect' }), endpoint).href)
   const nextCommand = `${vaultUrl({ space, view: 'connect' })}&seed=${crypto.randomUUID()}#seed-memory`
   return document('Connect UAM', `<main id="main" class="onboarding-view onboarding-connect" data-enter>
     <header class="onboarding-connect-header">
@@ -73,9 +74,24 @@ export function connectPage(endpoint: string, { id: space, title: spaceName }: {
     <section class="onboarding-step stack" aria-labelledby="connect-assistant">
       <div class="stack-tight">
         <h2 id="connect-assistant">Connect an assistant</h2>
-        <p>On Windows, the wizard finds installed assistants and guides you through sign-in. Use manual setup for a browser or another device.</p>
+        <p>On Windows, the wizard finds installed assistants and guides you through sign-in. For browser setup, choose guided or manual setup.</p>
       </div>
       <div><a class="button button-primary" href="${windowsDownloadPath}" download>Download Windows wizard</a></div>
+      <details class="connect-disclosure">
+        <summary>Guided setup with ChatGPT or Claude</summary>
+        <div class="connect-disclosure-body stack">
+          <p>Paste this into a chat. The assistant can handle supported steps and guide you through the rest.</p>
+          <div class="row connect-copy-actions">
+            ${copyControl('uam-guided-prompt', 'Copy guided setup prompt', true)}
+            <a class="button button-quiet" href="https://chatgpt.com/" target="_blank" rel="noopener">Open ChatGPT</a>
+            <a class="button button-quiet" href="https://claude.ai/new" target="_blank" rel="noopener">Open Claude</a>
+          </div>
+          <div class="field">
+            <label for="uam-guided-prompt">Guided setup prompt</label>
+            <textarea class="input editor" id="uam-guided-prompt" rows="8" readonly>${html(setupPrompt)}</textarea>
+          </div>
+        </div>
+      </details>
       <details class="connect-disclosure">
         <summary>Manual setup</summary>
         <div class="connect-disclosure-body stack">
@@ -132,7 +148,7 @@ export function connectPage(endpoint: string, { id: space, title: spaceName }: {
         <h2 id="seed-memory">Seed and verify</h2>
         <p>After granting <strong>Read and write</strong> access, paste the command into a fresh chat. The assistant adds and verifies memories in this space.</p>
       </div>
-      <div class="row seed-actions">
+      <div class="row connect-copy-actions">
         ${copyControl('uam-seed-prompt', 'Copy seed command', true)}
         <a class="button button-quiet" href="${html(nextCommand)}">New command for another assistant</a>
       </div>

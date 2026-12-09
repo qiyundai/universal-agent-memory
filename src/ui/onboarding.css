@@ -47,8 +47,8 @@
   .onboarding-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
   .setup-copy { display: grid; justify-items: start; gap: var(--space-1); }
   .copy-status { min-block-size: 1lh; }
-  .seed-actions { row-gap: var(--space-1); }
-  .seed-actions > .copy-status { order: 1; flex-basis: 100%; min-block-size: 0; }
+  .connect-copy-actions { row-gap: var(--space-1); }
+  .connect-copy-actions > .copy-status { order: 1; flex-basis: 100%; min-block-size: 0; }
 
   @container onboarding (width < 23rem) {
     .onboarding-actions > .button { flex: 1 1 auto; }
