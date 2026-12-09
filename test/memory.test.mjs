@@ -159,6 +159,29 @@ test('hands off a decision and preserves approvals, provenance, and prior revisi
   assert.equal(proposal.writer, 'Codex')
 })
 
+test('ranks direct search evidence and labels one-word fallbacks', async () => {
+  const create = (path, title, markdown) => call('codex', 'create_memory', {
+    space_id: fixture.space, path, title, markdown, type: 'note',
+  })
+  const near = await create('notes/intake.md', 'Intake test', 'The violet gasket pressure stabilizes at eight bars.')
+  const scattered = await create('notes/review.md', 'Review journal',
+    `A violet marker fell from the shelf. ${'The visit lasted a full afternoon. '.repeat(8)}A gasket was left by the bench.`)
+  const exact = await create('notes/bench.md', 'Violet gasket', 'The equipment passed the inspection.')
+
+  const search = (query) => call('codex', 'search_memory', { space_id: fixture.space, query })
+  const direct = await search('violet gasket')
+  assert.deepEqual(direct.records.map(({ id }) => id), [exact.id, near.id, scattered.id])
+  assert.equal(direct.match_mode, undefined)
+  assert.equal((await search('notes/intake.md')).records[0].id, near.id)
+
+  const partial = await search('violet VIOLET gasket pressure readings')
+  assert.deepEqual(partial.records.map(({ id }) => id), [near.id])
+  assert.equal(partial.match_mode, 'partial')
+  assert.deepEqual(partial.related, [])
+  assert.deepEqual((await search('violet readings')).records, [])
+  assert.deepEqual((await search('violet readings warranty')).records, [])
+})
+
 test('rejects concurrent stale edits and enforces read-only and revocation', async () => {
   const payload = { record_id: fixture.stateId, expected_revision: 1, patch: { markdown: 'Glow test recorded.' } }
   assert.equal((await call('reader', 'update_memory', payload)).code, 'read_only')
@@ -238,7 +261,7 @@ test('proxies Site discovery and authorized calls to the same vault', async () =
 })
 
 test('retrieves linked evidence beyond text matches and retains backlinks across a rename', async () => {
-  const body = 'Night navigation depends on the [measured interval](evidence.md). `[[excluded]]`'
+  const body = `${'Elevated trail markers. '.repeat(30)}Night navigation depends on the [measured interval](evidence.md). \`[[excluded]]\``
   const source = await call('codex', 'create_memory', {
     space_id: fixture.space, path: 'navigation/index.md', title: 'Night navigation', type: 'topic', markdown: body,
   })
@@ -269,8 +292,59 @@ test('retrieves linked evidence beyond text matches and retains backlinks across
   assert.equal(incoming.related[0].id, source.id)
   assert.equal(incoming.related[0].direction, 'incoming')
   assert.equal((await call('codex', 'get_related_memory', { record_id: source.id })).related[0].path, 'notes/gearbox.md')
+  const afterRename = await call('codex', 'search_memory', query)
+  assert.equal(afterRename.related[0].path, 'notes/gearbox.md')
+  assert.match(afterRename.related[0].matched_passage, /Night navigation depends on the measured interval/)
+  assert.ok(afterRename.related[0].matched_passage.length <= 400)
   await call('codex', 'update_memory', { record_id: source.id, expected_revision: 1, patch: { markdown: 'Link removed.' } })
   assert.deepEqual((await call('codex', 'get_related_memory', { record_id: evidence.id })).related, [])
+})
+
+test('checks graph evidence before choosing an edge and ignores links in adjacent list items', async () => {
+  const source = await call('codex', 'create_memory', {
+    space_id: fixture.space, path: 'catalog/experiments.md', title: 'Stencil catalog', type: 'topic',
+    markdown: '- The [workshop chronicle](chronicle.md) collects travel notes.\n- For copper stencils, see [[catalog/ratios|the measurements]].',
+  })
+  const useful = await call('codex', 'create_memory', {
+    space_id: fixture.space, path: 'catalog/ratios.md', title: 'Spacing ratios', type: 'note',
+    markdown: 'Keep the rows eight millimeters apart.',
+  })
+  const unrelated = await call('codex', 'create_memory', {
+    space_id: fixture.space, path: 'catalog/chronicle.md', title: 'Workshop chronicle', type: 'note',
+    markdown: 'The field crew returned through the valley.',
+  })
+  const proposal = await call('codex', 'propose_relationship', {
+    space_id: fixture.space, source_id: source.id, source_revision: source.revision,
+    target_id: useful.id, target_revision: useful.revision, kind: 'relates_to', evidence: 'The files came from the same workshop.',
+  })
+  await owner('relationships', { relationship_id: proposal.id, status: 'accepted' })
+
+  const { related } = await call('codex', 'search_memory', { space_id: fixture.space, query: 'copper stencils' })
+  assert.deepEqual(related.map(({ id, seed_id, kind, direction, matched_passage }) =>
+    ({ id, seed_id, kind, direction, matched_passage })), [{
+    id: useful.id, seed_id: source.id, kind: 'links_to', direction: 'outgoing',
+    matched_passage: 'For copper stencils, see the measurements.',
+  }])
+  assert.ok((await call('codex', 'get_related_memory', { record_id: source.id })).related.some(({ id }) => id === unrelated.id))
+})
+
+test('shows relevant incoming edges and excludes all returned direct records', async () => {
+  const source = await call('codex', 'create_memory', {
+    space_id: fixture.space, path: 'joins/manual.md', title: 'Assembly manual', type: 'topic',
+    markdown: 'For rivet alignment, read the [assembly instructions](rivet.md).',
+  })
+  const target = await call('codex', 'create_memory', {
+    space_id: fixture.space, path: 'joins/rivet.md', title: 'Rivet alignment', type: 'note',
+    markdown: 'Secure the jig first.',
+  })
+  const query = { space_id: fixture.space, query: 'rivet alignment' }
+  const limited = await call('codex', 'search_memory', { ...query, limit: 1 })
+  assert.deepEqual(limited.records.map(({ id }) => id), [target.id])
+  assert.deepEqual(limited.related.map(({ id, seed_id, direction }) => ({ id, seed_id, direction })),
+    [{ id: source.id, seed_id: target.id, direction: 'incoming' }])
+  const full = await call('codex', 'search_memory', query)
+  assert.deepEqual(full.records.map(({ id }) => id), [target.id, source.id])
+  assert.deepEqual(full.related, [])
 })
 
 test('requires owner review to activate a typed relationship between scoped revisions', async () => {

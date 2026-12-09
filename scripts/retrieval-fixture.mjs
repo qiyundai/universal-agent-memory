@@ -1,0 +1,111 @@
+export const records = [
+  {
+    path: 'topics/arcade-projects.md',
+    title: 'Arcade projects',
+    markdown: '## Darts vs Squirts\n\nA third-person toy and plushie shooter with foam darts and water weapons. The toys play in an oversized recreation room.\n\n## Paper racers\n\nOrigami vehicles race downhill against a kitchen timer.',
+  },
+  {
+    path: 'projects/hush-harbor.md',
+    title: 'Hush Harbor',
+    markdown: 'A cooperative tabletop mystery about reconstructing a shipwreck. Each player has an incomplete logbook. The group compares witness accounts to find the missing lifeboat.',
+  },
+  {
+    path: 'projects/lantern-garden.md',
+    title: 'Lantern Garden',
+    markdown: '## Pollinator plan\n\nUse native flowers and ditch insecticides to give bees a clean food supply. Start the raised beds after the last spring frost.',
+  },
+  {
+    path: 'topics/side-experiments.md',
+    title: 'Workshop experiments',
+    markdown: '- An AI recipe subscription would turn surplus groceries into weeknight dinner ideas.\n- A bass pedal comparison with a squeaky power supply.\n- The [Tide Ledger memoir](../projects/tide-ledger.md) collects accounts from retired ferry operators.',
+  },
+  {
+    path: 'projects/tide-ledger.md',
+    title: 'Tide Ledger',
+    markdown: 'A memoir written from oral histories of retired ferry operators. The manuscript follows changes to the waterfront over four decades.',
+  },
+  {
+    path: 'notes/guidance-preferences.md',
+    title: 'Guidance preferences',
+    markdown: 'AI assistants should distinguish observed facts from conclusions.\n\nExplain the technique behind a cooking recipe before the individual steps.',
+  },
+  {
+    path: 'navigation/protocol.md',
+    title: 'Night navigation',
+    markdown: 'For night navigation, calibrate each beacon using the [measured interval](glow-gap.md).\n\nPrint the signal plan on waterproof paper.',
+  },
+  {
+    path: 'navigation/glow-gap.md',
+    title: 'Beacon timing measurement',
+    markdown: 'The test shaft made one turn in thirty-seven seconds. Repeat the measurement after replacing the drive belt.',
+  },
+  {
+    path: 'projects/tea-sampler.md',
+    title: 'Cedar Tea Sampler',
+    markdown: 'Steep the smoked black leaves for four minutes. Serve the roasted oolong after the citrus blend. Include an unsweetened option for every tasting.',
+  },
+  {
+    path: 'lab/moth-census.md',
+    title: 'Moth census',
+    markdown: 'Count moths weekly using a UV trap and a white sheet. Record the temperature and humidity next to each tally.',
+  },
+  {
+    path: 'projects/cloud-postcards.md',
+    title: 'Cloud Postcards',
+    markdown: 'People mail hand-drawn postcards to complete strangers. Each illustration depicts a moment worth remembering. The exchange avoids contact information on the public site.',
+  },
+  {
+    path: 'studio/rubber-stamps.md',
+    title: 'Rubber stamp workshop',
+    markdown: 'Oil-based block printing ink needs a longer drying time. Pine handles fit the small stamps. Clean the carved rubber with a damp cloth.',
+  },
+  {
+    path: 'field/freezer-kit.md',
+    title: 'Cold crate packing checklist',
+    markdown: 'For cold crate packing, follow the [foam lid measurements](lid-test.md).\n\nThe same field team keeps the [spare battery list](batteries.md) for their radio equipment.',
+  },
+  {
+    path: 'field/lid-test.md',
+    title: 'Foam lid measurements',
+    markdown: 'The prototype used a 24 mm foam insert with a double gasket. The sample warmed by only two degrees on the longest leg.',
+  },
+  {
+    path: 'field/batteries.md',
+    title: 'Spare batteries',
+    markdown: 'Replace the cells in the radio every ten days. Keep the used lithium packs in the marked bin until disposal.',
+  },
+  {
+    path: 'operations/tile-firing.md',
+    title: 'Kiln firing schedule',
+    markdown: 'Ceramic test tiles reach cone six at peak heat. Let the kiln cool overnight before removing pieces. Throw out cracked tiles before the glaze trial.',
+  },
+]
+
+export const queries = [
+  { id: 'exact-harbor', query: 'Hush Harbor', split: 'development', kind: 'exact', relevant: ['projects/hush-harbor.md'] },
+  { id: 'exact-census', query: 'Moth census', split: 'development', kind: 'exact', relevant: ['lab/moth-census.md'] },
+  { id: 'path-lid', query: 'field/lid-test.md', split: 'development', kind: 'exact', relevant: ['field/lid-test.md'] },
+  { id: 'toy-partial', query: 'toy shooter water guns', split: 'development', kind: 'paraphrase', relevant: ['topics/arcade-projects.md'] },
+  { id: 'moth-partial', query: 'moths UV trap insects', split: 'development', kind: 'paraphrase', relevant: ['lab/moth-census.md'] },
+  { id: 'garden-semantic', query: 'protecting beneficial insects by planting pesticide-free species', split: 'development', kind: 'paraphrase', relevant: ['projects/lantern-garden.md'] },
+  { id: 'tea-semantic', query: 'brewing instructions for a hot beverage flight', split: 'development', kind: 'paraphrase', relevant: ['projects/tea-sampler.md'] },
+  { id: 'absent-elevator', query: 'basement elevator inspection certificate', split: 'development', kind: 'negative', relevant: [] },
+  { id: 'absent-insecticide', query: 'native flowers indoor aphid moth infestation', split: 'development', kind: 'negative', relevant: [] },
+  { id: 'absent-pedal', query: 'bass pedal warranty', split: 'development', kind: 'negative', relevant: [] },
+  { id: 'graph-beacon', query: 'night navigation', split: 'development', kind: 'graph', relevant: ['navigation/protocol.md'], expectedRelated: ['navigation/glow-gap.md'] },
+  { id: 'graph-recipe', query: 'AI recipe', split: 'development', kind: 'graph', relevant: ['topics/side-experiments.md'], excludedRelated: ['projects/tide-ledger.md'] },
+  { id: 'exact-tea', query: 'Cedar Tea Sampler', split: 'held-out', kind: 'exact', relevant: ['projects/tea-sampler.md'] },
+  { id: 'exact-harbor-path', query: 'projects/cloud-postcards.md', split: 'held-out', kind: 'exact', relevant: ['projects/cloud-postcards.md'] },
+  { id: 'exact-darts', query: 'Darts vs Squirts', split: 'held-out', kind: 'exact', relevant: ['topics/arcade-projects.md'] },
+  { id: 'exact-kiln', query: 'Kiln firing schedule', split: 'held-out', kind: 'exact', relevant: ['operations/tile-firing.md'] },
+  { id: 'ink-partial', query: 'oil based printing ink curing', split: 'held-out', kind: 'paraphrase', relevant: ['studio/rubber-stamps.md'] },
+  { id: 'radio-partial', query: 'radio lithium packs recycling', split: 'held-out', kind: 'paraphrase', relevant: ['field/batteries.md'] },
+  { id: 'cards-semantic', query: 'exchange illustrated mail with people you do not know', split: 'held-out', kind: 'paraphrase', relevant: ['projects/cloud-postcards.md'] },
+  { id: 'clay-semantic', query: 'high temperature treatment of pottery', split: 'held-out', kind: 'paraphrase', relevant: ['operations/tile-firing.md'] },
+  { id: 'mystery-semantic', query: 'board game about solving a maritime disaster together', split: 'held-out', kind: 'paraphrase', relevant: ['projects/hush-harbor.md'] },
+  { id: 'memoir-semantic', query: 'book of recollections from former boat workers', split: 'held-out', kind: 'paraphrase', relevant: ['projects/tide-ledger.md'] },
+  { id: 'absent-strongbox', query: 'jewelry strongbox security keypad', split: 'held-out', kind: 'negative', relevant: [] },
+  { id: 'absent-caulk', query: 'cold crate silicone caulk leakage', split: 'held-out', kind: 'negative', relevant: [] },
+  { id: 'absent-insurance', query: 'radio equipment insurance', split: 'held-out', kind: 'negative', relevant: [] },
+  { id: 'graph-lid', query: 'cold crate packing', split: 'held-out', kind: 'graph', relevant: ['field/freezer-kit.md'], expectedRelated: ['field/lid-test.md'], excludedRelated: ['field/batteries.md'] },
+]

@@ -29,24 +29,44 @@ function localNotePath(input: string, from: string, wiki: boolean): string | und
   return undefined
 }
 
-export function linkedPaths(markdown: string, from: string): string[] {
-  const paths = new Map<string, string>()
-  function add(href: string, wiki: boolean) {
-    const path = localNotePath(href, from, wiki)
-    if (path) paths.set(path.toLowerCase(), path)
-  }
+export function markdownPassages(markdown: string, from: string) {
+  const passages: { text: string; paths: string[] }[] = []
   for (const token of markdownParser.parse(markdown, {})) {
+    if (token.type === 'fence' || token.type === 'code_block') {
+      passages.push({ text: token.content, paths: [] })
+    }
+    if (token.type !== 'inline') continue
+    const paths: string[] = []
+    let text = ''
+    function add(href: string, wiki: boolean) {
+      const path = localNotePath(href, from, wiki)
+      if (path) paths.push(path)
+    }
     for (const item of token.children ?? []) {
       if (item.type === 'link_open') {
         const href = item.attrGet('href')
         if (typeof href === 'string') add(href, false)
-      }
-      if (item.type === 'text') {
-        for (const match of item.content.matchAll(/\[\[([^\[\]\n]+)\]\]/g)) {
-          add(match[1]?.split('|', 1)[0] ?? '', true)
-        }
+      } else if (item.type === 'text') {
+        text += item.content.replace(/\[\[([^\[\]\n]+)\]\]/g, (_, reference: string) => {
+          const [href = '', label] = reference.split('|', 2)
+          add(href, true)
+          return label ?? href
+        })
+      } else if (item.type === 'code_inline' || item.type === 'image') {
+        text += item.content
+      } else if (item.type === 'softbreak' || item.type === 'hardbreak') {
+        text += ' '
       }
     }
+    passages.push({ text, paths })
+  }
+  return passages
+}
+
+export function linkedPaths(markdown: string, from: string): string[] {
+  const paths = new Map<string, string>()
+  for (const passage of markdownPassages(markdown, from)) {
+    for (const path of passage.paths) paths.set(path.toLowerCase(), path)
   }
   return [...paths.values()].slice(0, 40)
 }

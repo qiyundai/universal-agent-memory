@@ -67,7 +67,7 @@ export function memoryMcp(vault: Vault, oauth = false) {
 
     server.registerTool('search_memory', {
       title: 'Search memory',
-      description: 'Find current records in the selected space. Use a few specific words and read matches before relying on them.',
+      description: 'Find current records in the selected space. A partial result omits one query word, so check the note before relying on it. Related records are a starting point for following evidence.',
       inputSchema: z.object({
         space_id: recordId,
         query: z.string().trim().max(200),

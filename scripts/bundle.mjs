@@ -1,8 +1,8 @@
 import { readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-export function memoryBundle() {
-  const directory = resolve('.generated/build')
+export function memoryBundle(output = '.generated/build') {
+  const directory = resolve(output)
   const assets = readdirSync(directory).filter((name) => /\.(css|client\.js|woff2)$/.test(name))
   return {
     modulesRoot: directory,

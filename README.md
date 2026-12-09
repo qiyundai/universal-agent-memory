@@ -68,6 +68,8 @@ This runs TypeScript, Stylelint, both Worker builds, the D1 and MCP integration 
 
 [Feasibility evidence](docs/feasibility.md) · [Explorer design system](docs/design-system.md)
 
+See [retrieval evaluation](docs/retrieval.md) for the fictional search benchmark and offline semantic prototype.
+
 ## License
 
 Copyright © 2026 Qiyun Dai.
