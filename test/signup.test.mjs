@@ -148,10 +148,62 @@ test('requires authenticated form approval and gives each owner an isolated proj
   assert.equal((await signup(bob, bobForm)).status, 303)
   const [aliceProject, bobProject] = await projects(database)
   assert.deepEqual([aliceProject.owner_email, bobProject.owner_email], ['alice@example.com', 'bob@example.com'])
-  assert.deepEqual([aliceProject.title, bobProject.title], ['My Project', 'My Project'])
+  assert.deepEqual([aliceProject.title, bobProject.title], ['Personal', 'Personal'])
   assert.notEqual(aliceProject.id, bobProject.id)
   assert.equal((await bob.fetch(`/vault?space=${aliceProject.id}`)).status, 404)
   assert.equal((await alice.fetch(`/vault?space=${bobProject.id}`)).status, 404)
+})
+
+test('creates an additional space once, keeps Personal as the default, and preserves access boundaries', async (t) => {
+  const { database, browser } = await signupFixture(t, '2', ['alice', 'bob'])
+  const alice = browser('alice')
+  const bob = browser('bob')
+  for (const owner of [alice, bob]) assert.equal((await signup(owner, await signupForm(owner))).status, 303)
+  const [personal, other] = await projects(database)
+
+  const form = await alice.fetch(`/vault?space=${personal.id}&view=new-space`)
+  assert.equal(form.status, 200)
+  const requestId = (await form.text()).match(/name="request_id"\s+value="([^"]+)"/)?.[1]
+  assert.ok(requestId)
+  const create = (owner, fields = {}) => owner.fetch('/vault/action', {
+    method: 'POST', headers: { ...formHeaders, Origin: owner.origin },
+    body: new URLSearchParams({ intent: 'create_space', space: personal.id, request_id: requestId, title: 'Archive', ...fields }),
+  })
+  const invalid = await create(alice, { title: ' ' })
+  assert.equal(invalid.status, 400)
+  assert.match(await invalid.text(), /Enter a memory space name/)
+  assert.equal((await create(alice, { space: other.id })).status, 404)
+  const aliceResults = await Promise.all([create(alice), create(alice)])
+  const aliceLocation = aliceResults[0].headers.get('Location')
+  assert.ok(aliceLocation)
+  const aliceSpace = new URL(aliceLocation, alice.origin).searchParams.get('space')
+  assert.ok(aliceSpace)
+  assert.notEqual(aliceSpace, requestId)
+  for (const result of aliceResults) {
+    assert.equal(result.status, 303)
+    assert.equal(result.headers.get('Location'), aliceLocation)
+  }
+
+  const bobResult = await create(bob, { space: other.id })
+  assert.equal(bobResult.status, 303)
+  const bobLocation = bobResult.headers.get('Location')
+  assert.ok(bobLocation)
+  const bobSpace = new URL(bobLocation, bob.origin).searchParams.get('space')
+  assert.ok(bobSpace)
+  assert.notEqual(bobSpace, aliceSpace)
+  const bobRetry = await create(bob, { space: other.id, title: 'Retried name' })
+  assert.equal(bobRetry.status, 303)
+  assert.equal(bobRetry.headers.get('Location'), bobLocation)
+
+  for (const id of [aliceSpace, bobSpace]) {
+    const grants = await database.prepare('SELECT access FROM connection_spaces WHERE space_id = ?').bind(id).all()
+    assert.deepEqual(grants.results, [{ access: 'write' }])
+  }
+  assert.equal((await bob.fetch(`/vault?space=${aliceSpace}`)).status, 404)
+  assert.equal((await alice.fetch(`/vault?space=${bobSpace}`)).status, 404)
+  assert.match(await (await alice.fetch('/vault')).text(), /<h1[^>]*>Personal<\/h1>/)
+  assert.match(await (await alice.fetch(aliceLocation)).text(), /<h1[^>]*>Archive<\/h1>/)
+  assert.match(await (await bob.fetch(bobLocation)).text(), /<h1[^>]*>Archive<\/h1>/)
 })
 
 test('shares the last signup slot atomically between web and OAuth', async (t) => {
@@ -174,7 +226,7 @@ test('shares the last signup slot atomically between web and OAuth', async (t) =
   const stored = await projects(database)
   assert.equal(stored.length, 1)
   assert.equal(stored[0].owner_email, webSignup.status === 303 ? 'web@example.com' : 'oauth@example.com')
-  assert.equal(stored[0].title, 'My Project')
+  assert.equal(stored[0].title, 'Personal')
 })
 
 test('does not offer vault creation when signups are closed', async (t) => {

@@ -1,6 +1,6 @@
 import { zipSync, strToU8 } from 'fflate'
 import { issueColumns, recentOutcomes, reviewIssue, reviewOutcome, type StoredIssue, type StoredOutcome } from './checkup-findings'
-import { projectTitle, VaultError } from './contracts'
+import { projectTitle, recordId, VaultError } from './contracts'
 import { hashToken, requireSpace, type Vault } from './vault'
 import { linkedPaths } from './markdown'
 
@@ -22,9 +22,48 @@ type Revision = { revision: number; title: string; status: string; committed_at:
 type ExportedRevision = Revision & { record_id: string; space_id: string; path: string; type: string;
   markdown: string; sources: string }
 
+async function spaceIdForRequest(vaultId: string, nonce: string): Promise<string> {
+  const digest = await hashToken(JSON.stringify(['space', vaultId, nonce]))
+  const variant = ((Number.parseInt(digest.charAt(16), 16) & 3) | 8).toString(16)
+  return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-8${digest.slice(13, 16)}-${variant}${digest.slice(17, 20)}-${digest.slice(20, 32)}`
+}
+
 export class OwnerVault {
   constructor(readonly vault: Vault) {
     if (vault.principal.role !== 'owner') throw new VaultError('owner_required', 'The vault owner must sign in.')
+  }
+
+  async createSpace(requestId: string, title: string): Promise<string> {
+    const { db, principal } = this.vault
+    const nonce = recordId.parse(requestId).toLowerCase()
+    const name = projectTitle.parse(title)
+    const id = await spaceIdForRequest(principal.vault_id, nonce)
+    try {
+      const [created] = await db.batch([
+        db.prepare(`
+          INSERT INTO spaces (id, vault_id, title)
+          SELECT ?, vault_id, ? FROM connections
+          WHERE id = ? AND vault_id = ? AND role = 'owner' AND revoked_at IS NULL
+        `).bind(id, name, principal.id, principal.vault_id),
+        db.prepare(`
+          INSERT INTO connection_spaces (vault_id, connection_id, space_id, access)
+          SELECT c.vault_id, c.id, s.id, 'write'
+          FROM connections c JOIN spaces s ON s.vault_id = c.vault_id
+          WHERE c.id = ? AND c.vault_id = ? AND c.role = 'owner' AND c.revoked_at IS NULL AND s.id = ?
+        `).bind(principal.id, principal.vault_id, id),
+      ])
+      if (created?.meta.changes === 1) return id
+    } catch (error) {
+      if (!(error instanceof Error) || !/UNIQUE constraint failed: spaces\.(id|vault_id, spaces\.id)\b/.test(error.message)) throw error
+      const existing = await db.prepare(`
+        SELECT cs.space_id
+        FROM connection_spaces cs JOIN connections c ON c.id = cs.connection_id AND c.vault_id = cs.vault_id
+        WHERE c.id = ? AND c.vault_id = ? AND c.role = 'owner' AND c.revoked_at IS NULL
+          AND cs.space_id = ? AND cs.access = 'write'
+      `).bind(principal.id, principal.vault_id, id).first()
+      if (existing) return id
+    }
+    throw new VaultError('not_found', 'This memory space is unavailable.')
   }
 
   async renameProject(spaceId: string, title: string) {
@@ -32,7 +71,7 @@ export class OwnerVault {
     requireSpace(principal, spaceId, true)
     const result = await db.prepare('UPDATE spaces SET title = ? WHERE id = ? AND vault_id = ?')
       .bind(projectTitle.parse(title), spaceId, principal.vault_id).run()
-    if (!result.meta.changes) throw new VaultError('not_found', 'This project is unavailable.')
+    if (!result.meta.changes) throw new VaultError('not_found', 'This memory space is unavailable.')
   }
 
   async fileTree(spaceId: string) {

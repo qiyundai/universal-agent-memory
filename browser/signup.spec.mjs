@@ -74,7 +74,13 @@ test('creates a vault and reaches client setup from the onboarding URL', async (
       await page.getByRole('button', { name: `Copy ${shell} command` }).press('Enter')
       await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command)
     }
-    await expect(page.getByRole('status').last()).toHaveText('Copied')
+    const verification = page.getByRole('region', { name: 'Verify your connection' })
+    const prompt = await verification.getByRole('textbox', { name: 'Read-only test prompt' }).inputValue()
+    await verification.getByRole('button', { name: 'Copy test prompt' }).press('Enter')
+    await expect(verification.getByRole('status')).toHaveText('Copied')
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(prompt)
+    await expect(verification.getByRole('link', { name: 'Import memories' })).toBeVisible()
+    await expect(verification.getByRole('link', { name: 'Memory instructions' })).toBeVisible()
     await expectAccessiblePage(page, 390)
     await page.setViewportSize({ width: 1440, height: 900 })
     await expectAccessiblePage(page, 1440)
@@ -82,14 +88,22 @@ test('creates a vault and reaches client setup from the onboarding URL', async (
     await page.goto(issuer)
     await expect(page.getByRole('heading', { name: 'Connect UAM' })).toBeVisible()
     await page.getByRole('link', { name: 'Open your vault' }).click()
-    await expect(page).toHaveURL(`${issuer}/vault`)
-    await expect(page.getByRole('heading', { name: 'My Project', exact: true })).toBeVisible()
+    await expect(page).toHaveURL(new RegExp(`${issuer}/vault\\?space=`))
+    await expect(page.getByRole('heading', { name: 'Personal', exact: true })).toBeVisible()
     await expect(page.getByRole('navigation', { name: 'File tree' })).toBeVisible()
     await expect(page.getByText('No notes here yet.', { exact: true })).toBeVisible()
     const project = await database.prepare(`
       SELECT s.title FROM spaces s JOIN vaults v ON v.id = s.vault_id WHERE v.owner_email = ?
     `).bind('browser@example.com').first()
-    expect(project?.title).toBe('My Project')
+    expect(project?.title).toBe('Personal')
+
+    await page.getByLabel('Spaces and vault tools').click()
+    await page.getByRole('link', { name: 'New memory space' }).click()
+    await expectAccessiblePage(page, 1440)
+    await page.getByLabel('Memory space name').fill('Workshop')
+    await page.getByRole('button', { name: 'Create memory space' }).click()
+    await expect(page.getByRole('heading', { name: 'Workshop', exact: true })).toBeVisible()
+    await expect(page.getByText('No notes here yet.', { exact: true })).toBeVisible()
   } finally {
     await emulator.dispose()
   }

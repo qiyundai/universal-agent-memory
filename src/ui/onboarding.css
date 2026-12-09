@@ -132,10 +132,9 @@
 
   .onboarding-preview-note .identifier { color: var(--text-secondary); }
   .onboarding-preview-title { font-size: var(--text-heading); line-height: var(--leading-title); letter-spacing: var(--tracking-title); }
-  .onboarding-step, .onboarding-connect-footer { padding-block-start: var(--space-5); border-block-start: var(--border-thin) solid var(--line); }
+  .onboarding-step { padding-block-start: var(--space-5); border-block-start: var(--border-thin) solid var(--line); }
   .onboarding-step .connect-steps { padding-inline-start: var(--space-5); }
   .onboarding-step .connect-steps li { padding-inline-start: var(--space-1); }
-  .onboarding-connect-footer { color: var(--text-secondary); }
 
   .onboarding-step .setup-code {
     overflow-x: auto;

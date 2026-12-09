@@ -4,11 +4,11 @@ import { readBody, RequestTooLarge } from './http'
 import { onboardingLayout } from './ui/onboarding'
 import { html } from './ui/views'
 import {
-  authenticateOwner, createOAuthConnection, oauthScopes, provisionOAuthOwner, revokeOAuthConnection, type Principal,
+  authenticateOwner, createOAuthConnection, oauthScopes, personalSpaceTitle, provisionOAuthOwner, revokeOAuthConnection, type Principal,
 } from './vault'
 
 const [readScope, writeScope, offlineScope] = oauthScopes
-const newProject = 'new'
+const newSpace = 'new'
 
 function responseHeaders(headers = new Headers()) {
   headers.set('Cache-Control', 'no-store')
@@ -36,21 +36,21 @@ function redirect(location: string, headers = new Headers()) {
   return new Response(null, { status: 302, headers: responseHeaders(headers) })
 }
 
-function projectChoice(owner: Principal | null) {
-  if (!owner) return `<p>Start with an empty project named <strong>My Project</strong>.</p>
-    <input type="hidden" name="space" value="${newProject}">`
+function spaceChoice(owner: Principal | null) {
+  if (!owner) return `<p>Start with a private memory space named <strong>${html(personalSpaceTitle)}</strong>.</p>
+    <input type="hidden" name="space" value="${newSpace}">`
   if (owner.spaces.length === 1) {
     const [space] = owner.spaces
-    return space ? `<p>Project <strong>${html(space.title)}</strong></p>
+    return space ? `<p>Memory space <strong>${html(space.title)}</strong></p>
       <input type="hidden" name="space" value="${html(space.id)}">` : ''
   }
   const spaceLabel = (space: Principal['spaces'][number]) => html(space.title + (space.access === 'read' ? ' (read only)' : ''))
   if (owner.spaces.length > 5) return `<div class="field">
-    <label for="space">Project</label><select class="input" id="space" name="space" required>
-      <option value="">Choose a project</option>
+    <label for="space">Memory space</label><select class="input" id="space" name="space" required>
+      <option value="">Choose a memory space</option>
       ${owner.spaces.map((space) => `<option value="${html(space.id)}">${spaceLabel(space)}</option>`).join('')}
     </select></div>`
-  return `<fieldset class="onboarding-options stack-tight"><legend>Project</legend>
+  return `<fieldset class="onboarding-options stack-tight"><legend>Memory space</legend>
     ${owner.spaces.map((space) => `<label class="choice-row">
       <input type="radio" name="space" value="${html(space.id)}" required>
       <span>${spaceLabel(space)}</span>
@@ -76,7 +76,7 @@ function consentPage(details: ConsentDescription, handle: string, owner: Princip
     </div>
     <form method="post" action="/authorize" class="stack" aria-labelledby="onboarding-title">
       <input type="hidden" name="handle" value="${html(handle)}">
-      ${projectChoice(owner)}
+      ${spaceChoice(owner)}
       ${accessChoice}
       <p>You can revoke access anytime in Connections.</p>
       <div class="onboarding-actions">
@@ -108,7 +108,7 @@ export async function authorizeMcp(request: Request, env: Env & EmailAuthEnv, ct
       }
       const owner = await authenticateOwner(env.DB, email)
       if (!owner && maxVaults === 0) return notice('New UAM vaults are unavailable right now.', 403)
-      if (owner && !owner.spaces.length) return notice('No projects are available to connect.', 403)
+      if (owner && !owner.spaces.length) return notice('No memory spaces are available to connect.', 403)
       const { handle, headers } = await helpers.beginConsent(authorization)
       return consentPage(details, handle, owner, headers)
     }
@@ -133,27 +133,27 @@ export async function authorizeMcp(request: Request, env: Env & EmailAuthEnv, ct
     const selectedSpace = fields.get('space')
     const access = fields.get('access')
     if (!selectedSpace || (access !== 'read' && access !== 'write')) {
-      return notice('Choose a project and an access level before connecting.', 400)
+      return notice('Choose a memory space and an access level before connecting.', 400)
     }
     const approved = await helpers.approveConsent(request, handle)
     const requested = approved.request.scope
     if (access === 'write' && !mayRequestWrite(requested)) {
       return notice('This client requested read-only access. Start the connection again to continue.', 400)
     }
-    const selection = selectedSpace === newProject
+    const selection = selectedSpace === newSpace
       ? await provisionOAuthOwner(env.DB, email, maxVaults, emailMode)
       : { owner: await authenticateOwner(env.DB, email), projectId: selectedSpace }
-    if (selectedSpace === newProject && !selection && maxVaults !== null) {
+    if (selectedSpace === newSpace && !selection && maxVaults !== null) {
       return notice('New UAM vaults are unavailable right now. If you already have a vault, start the connection again.', 403)
     }
     const owner = selection?.owner
-    const project = owner?.spaces.find((space) => space.id === selection?.projectId)
-    if (!owner || !project || (access === 'write' && project.access !== 'write')) {
-      return notice('That project or access level is unavailable. Start the connection again.', 403)
+    const space = owner?.spaces.find((space) => space.id === selection?.projectId)
+    if (!owner || !space || (access === 'write' && space.access !== 'write')) {
+      return notice('That memory space or access level is unavailable. Start the connection again.', 403)
     }
     const details = await helpers.describeConsent(approved.request)
     const scope = [readScope, ...(access === 'write' ? [writeScope] : []), ...(requested.includes(offlineScope) ? [offlineScope] : [])]
-    const grant = await createOAuthConnection(env.DB, owner, email, project.id, details.clientName, access)
+    const grant = await createOAuthConnection(env.DB, owner, email, space.id, details.clientName, access)
     try {
       const { redirectTo } = await helpers.completeAuthorization({
         request: approved.request, userId: owner.id, metadata: {}, scope, props: grant, revokeExistingGrants: false,

@@ -1,13 +1,13 @@
 import { copyTextPath, terminalSetup } from './connect-setup'
-import { copyControl, document, html, type SignOut } from './views'
+import { copyControl, document, html, vaultUrl, type SignOut } from './views'
 
 type OnboardingOptions = { signOut?: SignOut; preview?: boolean; headingId?: string; heading?: string }
 
 function vaultPreview() {
-  return `<figure class="onboarding-preview" role="img" aria-label="Example project in Memory Vault, showing a file list and an open Markdown note." data-visual>
+  return `<figure class="onboarding-preview" role="img" aria-label="Example memory space showing a file list and an open Markdown note." data-visual>
     <div class="onboarding-preview-frame" aria-hidden="true">
       <div class="onboarding-preview-top">
-        <strong>Example project</strong>
+        <strong>Example memory space</strong>
         <span>Memory Vault</span>
       </div>
       <div class="onboarding-preview-workspace">
@@ -47,7 +47,7 @@ export function onboardingLayout(title: string, content: string, {
 }
 
 export function signupPage(email: string, csrf: string, signOut: SignOut) {
-  return onboardingLayout('Create your vault', `<p class="onboarding-lead">Start a private Markdown vault for your project notes and decisions.</p>
+  return onboardingLayout('Create your vault', `<p class="onboarding-lead">Start with a private memory space for your notes and decisions.</p>
     <p class="quiet">Signed in as ${html(email)}</p>
     <form class="onboarding-actions" action="/vault/signup" method="post" aria-labelledby="signup-title">
       <input type="hidden" name="csrf" value="${html(csrf)}">
@@ -55,14 +55,14 @@ export function signupPage(email: string, csrf: string, signOut: SignOut) {
     </form>`, { signOut, preview: true, headingId: 'signup-title' })
 }
 
-export function connectPage(endpoint: string, signOut: SignOut) {
+export function connectPage(endpoint: string, space: string, signOut: SignOut) {
   return document('Connect UAM', `<main id="main" class="onboarding-view onboarding-connect" data-enter>
     <header class="onboarding-connect-header">
       <div class="stack-tight">
         <h1>Connect UAM</h1>
-        <p class="onboarding-lead">Give an assistant access to a project in your private Markdown vault.</p>
+        <p class="onboarding-lead">Give an assistant access to one memory space in your vault.</p>
       </div>
-      <a href="/vault" class="button">Open your vault</a>
+      <a href="${html(vaultUrl({ space }))}" class="button">Open your vault</a>
     </header>
     <div class="field onboarding-endpoint">
       <label for="mcp-url">MCP server URL</label>
@@ -102,6 +102,19 @@ export function connectPage(endpoint: string, signOut: SignOut) {
         <p>In <strong>Settings → MCP servers</strong>, add the URL as <strong>Streamable HTTP</strong> if needed. Select <strong>Authenticate</strong> or run <code>codex mcp login uam</code> to open sign-in.</p>
       </section>
     </div>
-    <p class="onboarding-connect-footer">Choose a project and approve access when UAM asks.</p>
+    <section class="onboarding-step stack" aria-labelledby="verify-connection">
+      <h2 id="verify-connection">Verify your connection</h2>
+      <p>Choose a memory space and approve access when UAM asks. Then paste this prompt into a fresh chat with your connected assistant.</p>
+      <div class="field">
+        <label for="uam-verification-prompt">Read-only test prompt</label>
+        <textarea class="input editor" id="uam-verification-prompt" rows="3" readonly>Use UAM to tell me which memory space this connection can access and whether it contains any notes. Report only the space name and whether it is empty. Do not create or change anything.</textarea>
+      </div>
+      <div class="setup-copy">${copyControl('uam-verification-prompt', 'Copy test prompt')}</div>
+      <p>Add or import a note, then start another fresh chat and ask a question the note answers.</p>
+      <div class="row">
+        <a class="button" href="${html(vaultUrl({ space, view: 'import' }))}">Import memories</a>
+        <a class="button" href="${html(vaultUrl({ space, view: 'instructions' }))}">Memory instructions</a>
+      </div>
+    </section>
   </main><script src="${copyTextPath}?v=2" defer></script>`, signOut)
 }
