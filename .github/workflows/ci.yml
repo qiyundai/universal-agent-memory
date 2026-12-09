@@ -70,7 +70,13 @@ jobs:
           upload_output="$(mktemp)"
           trap 'rm -f -- "$config" "$upload_output"' EXIT
           mkdir -p .trial
-          printf '%s\n' "$UAM_WRANGLER_CONFIG" > "$config"
+          printf '%s\n' "$UAM_WRANGLER_CONFIG" | jq '
+            .rules |= ([{
+              type: "Text",
+              globs: ["**/Start-UAM.cmd", "**/UAM-Onboarding.ps1", "**/Onboarding.Core.ps1"],
+              fallthrough: true
+            }] + (. // []))
+          ' > "$config"
           unset UAM_WRANGLER_CONFIG
           jq -e '.name == "uam" and .vars.OAUTH_ISSUER == "https://uam.quietatlas.io" and
             (.d1_databases | any(.binding == "DB" and .database_name == "uam-vault"))' "$config" > /dev/null

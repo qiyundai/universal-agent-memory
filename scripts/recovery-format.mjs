@@ -5,7 +5,7 @@ import { constants, DatabaseSync } from 'node:sqlite'
 const durableTables = [
   'vaults', 'spaces', 'connections', 'connection_spaces', 'records', 'revisions', 'changes',
   'issues', 'checkups', 'reviewed_changes', 'checkup_outcomes', 'note_links', 'relationships',
-  'review_preferences', 'record_review_dates', 'issue_record_revisions',
+  'review_preferences', 'record_review_dates', 'issue_record_revisions', 'seed_batches', 'seed_entries',
 ]
 const temporaryAuthTables = ['signup_invites', 'email_login_challenges', 'email_login_sessions']
 const knownTables = new Set([...durableTables, ...temporaryAuthTables])

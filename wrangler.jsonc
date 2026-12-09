@@ -7,7 +7,7 @@
   "send_metrics": false,
   "preview_urls": false,
   "rules": [
-    { "type": "Text", "globs": ["**/*.css", "**/*.client.js"], "fallthrough": true },
+    { "type": "Text", "globs": ["**/*.css", "**/*.client.js", "**/Start-UAM.cmd", "**/UAM-Onboarding.ps1", "**/Onboarding.Core.ps1"], "fallthrough": true },
     { "type": "Data", "globs": ["**/*.woff2"], "fallthrough": true }
   ],
   "observability": {

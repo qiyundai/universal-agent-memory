@@ -5,6 +5,7 @@ import { queryRelatedRecords } from './graph'
 import type { ImportOrigin, ImportPreview, ReviewedImport } from './imports'
 import { linkedPaths } from './markdown'
 import { searchMatches, searchTerms } from './search'
+import type { SeedOrigin } from './seed'
 
 type Connection = {
   id: string
@@ -53,6 +54,7 @@ type RecordRow = {
   linked_paths?: string
   import_fingerprint?: string | null
   import_origin?: string | null
+  seed_origin?: string | null
 }
 
 type SourceReference = z.infer<typeof sourceReference>
@@ -238,9 +240,10 @@ export function requireSpace(principal: Principal, spaceId: string, write = fals
 }
 
 function toRecord(row: RecordRow) {
-  const { sources, linked_paths: _linkedPaths, import_fingerprint: _importFingerprint, import_origin, ...rest } = row
+  const { sources, linked_paths: _linkedPaths, import_fingerprint: _importFingerprint, import_origin, seed_origin, ...rest } = row
   return { ...rest, sources: JSON.parse(sources) as SourceReference[],
-    ...(import_origin ? { imported_from: JSON.parse(import_origin) as ImportOrigin } : {}) }
+    ...(import_origin ? { imported_from: JSON.parse(import_origin) as ImportOrigin } : {}),
+    ...(seed_origin ? { seeded_from: JSON.parse(seed_origin) as SeedOrigin } : {}) }
 }
 
 function revisionConflict(currentRevision: number): VaultError {
@@ -253,8 +256,8 @@ export function comparableMarkdown(value: string) {
   return value.replace(/\r\n?/g, '\n').replace(/\n+$/g, '')
 }
 
-const importMatch = `(r.import_fingerprint = ? OR
-  rtrim(replace(replace(r.markdown, char(13, 10), char(10)), char(13), char(10)), char(10)) = ?)`
+export const normalizedRecordMarkdown = 'rtrim(replace(replace(r.markdown, char(13, 10), char(10)), char(13), char(10)), char(10))'
+const importMatch = `(r.import_fingerprint = ? OR ${normalizedRecordMarkdown} = ?)`
 
 export class Vault {
   constructor(readonly db: D1Database, readonly principal: Principal) {}
@@ -313,7 +316,7 @@ export class Vault {
     if (revision === undefined || revision === current.revision) return toRecord(current)
     const historical = await this.db.prepare(`
       SELECT r.id, r.space_id, v.path, v.title, v.type, v.status, v.markdown, v.sources,
-             v.revision, r.created_at, v.committed_at AS updated_at, v.writer_id, c.label AS writer, r.import_origin
+             v.revision, r.created_at, v.committed_at AS updated_at, v.writer_id, c.label AS writer, r.import_origin, r.seed_origin
       FROM revisions v
       JOIN records r ON r.id = v.record_id
       JOIN connections c ON c.id = v.writer_id

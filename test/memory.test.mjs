@@ -241,6 +241,8 @@ test('proxies Site discovery and authorized calls to the same vault', async () =
   })
   const discover = await wire(await send(1, 'server/discover'), 1)
   assert.deepEqual(discover.result.supportedVersions, ['2026-07-28'])
+  assert.match(discover.result.instructions, /even if you already have relevant native memory/)
+  assert.match(discover.result.instructions, /without waiting for an explicit reminder/)
   const list = await wire(await send(2, 'tools/list'), 2)
   assert.equal(list.error, undefined, JSON.stringify(list))
   assert.ok(list.result.tools.some((tool) => tool.name === 'create_memory'))

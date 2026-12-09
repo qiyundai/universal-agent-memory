@@ -14,6 +14,7 @@ import { authenticate, authenticateOwner, provisionOAuthOwner, requireSpace, sig
 import { copyTextPath, copyTextScript } from './connect-setup'
 import { importResult, importReview, importUpload } from './imports'
 import { connectPage, signupPage } from './onboarding'
+import { windowsDownload, windowsDownloadPath } from './windows-download'
 import {
   connectionsPage, detail, document, editor, exportPage, html, loginPage, memoryInstructionsPage, newSpacePage, recordList, renameProjectPage, reviewPage, revisionPage, shell,
   vaultUrl, type SignOut, type VaultPage,
@@ -329,6 +330,7 @@ export async function explorer(request: Request, env: OAuthEnv, ctx: ExecutionCo
   if (request.method === 'GET' && url.pathname === '/vault/explorer.js') return asset(explorerScript, 'text/javascript; charset=utf-8')
   if (request.method === 'GET' && url.pathname === '/vault/fonts/dm-sans.woff2') return asset(dmSans, 'font/woff2')
   if (request.method === 'GET' && url.pathname === copyTextPath) return asset(copyTextScript, 'text/javascript; charset=utf-8')
+  if (request.method === 'GET' && url.pathname === windowsDownloadPath) return windowsDownload()
   const endpoint = env.OAUTH_KV && url.origin === env.OAUTH_ISSUER ? new URL('/mcp', connectOrigin).href : null
   const emailMode = emailAuthEnabled(env)
   if (emailMode && !endpoint) return json({ code: 'not_found' }, 404)
@@ -378,7 +380,8 @@ export async function explorer(request: Request, env: OAuthEnv, ctx: ExecutionCo
         const id = url.searchParams.get('space') ?? principal.personalSpaceId ?? principal.spaces[0]?.id
         const selected = principal.spaces.find((space) => space.id === id)
         if (!selected) return notice('Choose a space available to this owner.', 404)
-        return page(connectPage(endpoint, selected.id, signOut), 200, new Headers(), interactiveCsp)
+        const run = signupNonce.safeParse(url.searchParams.get('seed')).data ?? crypto.randomUUID()
+        return page(connectPage(endpoint, selected.id, run, signOut), 200, new Headers(), interactiveCsp)
       }
       return await ownerView(url, owner, signOut, endpoint)
     }

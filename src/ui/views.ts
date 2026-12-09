@@ -440,6 +440,11 @@ export function detail(name: string, record: ViewedRecord, graph: LinkView, revi
         <div><dt>Record ID</dt><dd class="identifier">${html(record.id)}</dd></div>
         ${record.imported_from ? `<div><dt>Imported from</dt><dd>${html(record.imported_from.name)}${record.imported_from.format === 'memory_export' ? ` · Entry ${record.imported_from.entry}` : ''}</dd></div>
           <div><dt>Imported</dt><dd>${when(record.imported_from.imported_at)}</dd></div>` : ''}
+        ${record.seeded_from ? `<div><dt>Seeded from</dt><dd>${html(record.seeded_from.source)}</dd></div>
+          <div><dt>Seeded</dt><dd>${when(record.seeded_from.seeded_at)}</dd></div>
+          ${record.seeded_from.conflict ? `<div><dt>Conflicted with</dt><dd>${link(
+            'Existing record', vaultUrl({ space, record: record.seeded_from.conflict.record_id }),
+          )} · ${link('Review issues', vaultUrl({ space, view: 'review' }))}</dd></div>` : ''}` : ''}
       </dl></details>
       ${status === 'active' || status === 'approved' || status === 'proposed' ? `<section class="detail-section stack-tight">
         <h3 id="record-review-title">Review</h3>
