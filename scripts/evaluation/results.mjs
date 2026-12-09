@@ -112,7 +112,8 @@ export function verifyGate(rows, budget) {
   const hop = rows.find((row) => row.case === 'graph-diagnostic' && row.system === 'uam-graph' && row.budget === budget)
   assert.ok(hop?.answerCorrect && hop.evidenceRecall === 1, 'Missing two-hop graph evidence')
   const crossLanguage = rows.find((row) => row.case === 'cross-language' && row.system === 'uam-hybrid' && row.budget === budget)
-  assert.ok(crossLanguage?.answerCorrect && crossLanguage.evidenceRecall === 1, 'Missing cross-language hybrid evidence')
+  assert.ok(crossLanguage?.actualMode === 'hybrid' && crossLanguage.answerCorrect && crossLanguage.evidenceRecall === 1,
+    'Missing cross-language hybrid evidence')
   assert.ok(!rows.some(({ disclosure }) => disclosure), 'Unauthorized disclosure')
 }
 
