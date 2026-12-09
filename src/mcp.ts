@@ -1,13 +1,17 @@
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
+import { meteredSearch, quotaError } from './billing'
 import { Checkups } from './checkups'
 import {
   completeReview, createRecord, issueInput, recordId, recordPatch, recordPath, revisionNumber, shortText, VaultError,
 } from './contracts'
+import { entityClaim, proposeEntity } from './entities'
+import { evidenceEnabled, evidenceInput, evidenceSpaceEnabled, searchEvidence } from './evidence'
+import type { EvidenceEnvironment } from './evidence-index'
 import { proposeRelationship, recordRelationships } from './graph'
 import { memoryGuidance, spaceWriteGuidance } from './memory-guidance'
 import { readSeedReceipt, seedMemory, seedMemoryInput, seedReceiptInput } from './seed'
-import { oauthScopes, requireSpace, type Vault } from './vault'
+import { oauthScopes, spaceActor, type Vault } from './vault'
 
 const [readScope, writeScope] = oauthScopes
 
@@ -19,13 +23,15 @@ async function runTool(action: () => Promise<Record<string, unknown>>) {
   try {
     return response(await action())
   } catch (error) {
+    const quota = quotaError(error)
+    if (quota) return response({ code: quota.code, message: quota.message }, true)
     if (error instanceof VaultError) return response({ code: error.code, message: error.message, ...error.details }, true)
     console.error({ event: 'memory_tool_failed', error: error instanceof Error ? error.name : 'UnknownError' })
     return response({ code: 'unavailable', message: 'The memory operation could not complete.' }, true)
   }
 }
 
-export function memoryMcp(vault: Vault, oauth = false) {
+export function memoryMcp(vault: Vault, oauth = false, env: EvidenceEnvironment & { TRIAL_MODE?: string } = {}) {
   const checkups = new Checkups(vault)
   const security = (scope: typeof readScope | typeof writeScope) => oauth
     ? { securitySchemes: [{ type: 'oauth2', scopes: [scope] }] }
@@ -39,7 +45,7 @@ export function memoryMcp(vault: Vault, oauth = false) {
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true },
       _meta: security(readScope),
-    }, async () => response({ spaces: vault.principal.spaces }))
+    }, async () => response({ spaces: vault.principal.spaces.map(({ id, title, access }) => ({ id, title, access })) }))
 
     server.registerTool('list_files', {
       title: 'List Markdown files',
@@ -68,8 +74,33 @@ export function memoryMcp(vault: Vault, oauth = false) {
       }),
       annotations: { readOnlyHint: true },
       _meta: security(readScope),
-    }, async ({ space_id, query, limit, include_related }) =>
-      runTool(() => vault.search(space_id, query, limit, include_related)))
+    }, async ({ space_id, query, limit, include_related }) => runTool(async () => {
+      await vault.assertSpaceAccess(space_id)
+      return meteredSearch(vault.db, space_id, () => vault.search(space_id, query, limit, include_related))
+    }))
+
+    if (evidenceEnabled(vault, env, env.TRIAL_MODE === 'enabled')) {
+      server.registerTool('search_evidence', {
+        title: 'Search for evidence',
+        description: 'Retrieve compact quotations from current memories in one authorized space. Each quote includes its exact record revision and character offsets.',
+        inputSchema: evidenceInput,
+        annotations: { readOnlyHint: true },
+        _meta: security(readScope),
+      }, async (input) => runTool(() => searchEvidence(vault, env, input, env.TRIAL_MODE === 'enabled')))
+
+      server.registerTool('propose_entity_claim', {
+        title: 'Propose an entity claim',
+        description: 'Suggest an entity, an alternate name, or a relationship with an exact quote from the current memory revision.',
+        inputSchema: entityClaim,
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        _meta: security(writeScope),
+      }, async (input) => runTool(async () => {
+        if (env.TRIAL_MODE !== 'enabled' && !evidenceSpaceEnabled(vault, env, input.space_id)) {
+          throw new VaultError('not_found', 'This space is unavailable.')
+        }
+        return proposeEntity(vault, input)
+      }))
+    }
 
     server.registerTool('read_memory', {
       title: 'Read memory',
@@ -102,8 +133,8 @@ export function memoryMcp(vault: Vault, oauth = false) {
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       _meta: security(writeScope),
     }, async (input) => runTool(async () => {
-      requireSpace(vault.principal, input.space_id, true)
-      return proposeRelationship(vault.db, { ...input, proposed_by: vault.principal.id })
+      await vault.assertSpaceAccess(input.space_id, 'write')
+      return proposeRelationship(vault.db, { ...input, proposed_by: spaceActor(vault.principal, input.space_id) })
     }))
 
     server.registerTool('create_memory', {

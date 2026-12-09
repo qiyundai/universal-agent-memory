@@ -40,7 +40,8 @@ test('creates a vault and reaches client setup from the onboarding URL', async (
       name: 'memory', modules: true, ...memoryBundle(), compatibilityDate: '2026-12-01',
       compatibilityFlags: ['nodejs_compat', 'global_fetch_strictly_public'],
       access: { aud: 'memory-signup-browser-test', identity: { email: 'browser@example.com' } },
-      bindings: { UAM_SIGNUP_LIMIT: '1', OAUTH_ISSUER: issuer },
+      bindings: { UAM_SIGNUP_LIMIT: '1', OAUTH_ISSUER: issuer, UAM_TEAMS: 'enabled',
+        UAM_TEAM_STAFF: 'browser@example.com,invitee@example.com' },
       d1Databases: ['DB'], kvNamespaces: ['OAUTH_KV'],
       ratelimits: { REQUEST_LIMIT: { namespace_id: '1001', simple: { limit: 120, period: 60 } } },
     }],
@@ -210,6 +211,19 @@ test('creates a vault and reaches client setup from the onboarding URL', async (
     await page.getByRole('button', { name: 'Create memory space' }).click()
     await expect(page.getByRole('heading', { name: 'Workshop', exact: true })).toBeVisible()
     await expect(page.getByText('No notes here yet.', { exact: true })).toBeVisible()
+
+    await page.setViewportSize({ width: 320, height: 800 })
+    await page.getByLabel('Spaces and vault tools').press('Enter')
+    await page.getByRole('link', { name: 'Teams', exact: true }).press('Enter')
+    await page.getByLabel('Team name').fill('Fieldwork')
+    await page.getByRole('button', { name: 'Create team' }).press('Enter')
+    await expect(page.getByRole('heading', { name: 'Fieldwork', exact: true })).toBeVisible()
+    await page.getByLabel('Email address').fill('invitee@example.com')
+    await page.getByRole('button', { name: 'Create invitation' }).press('Enter')
+    await expect(page.getByLabel('Invitation link')).toHaveValue(/\/vault\/teams\?invite=[a-f0-9]{64}$/)
+    await expectAccessiblePage(page, 320)
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await expectAccessiblePage(page, 1440)
   } finally {
     await emulator.dispose()
   }

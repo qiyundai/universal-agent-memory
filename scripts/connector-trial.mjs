@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { memoryBundle } from './bundle.mjs'
+import { connectorUsage } from './evaluation/adapters.mjs'
 import { fixtureSql, makeFixture } from './fixture.mjs'
 
 const { values } = parseArgs({ options: {
@@ -39,6 +40,7 @@ async function assertNoCodexInstructions() {
 
 function run(args, cwd, env = {}) {
   return new Promise((complete) => {
+    const started = performance.now()
     const child = spawn(executable, args, { cwd, env: { ...process.env, ...env }, windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'] })
     let stdout = ''
@@ -49,11 +51,11 @@ function run(args, cwd, env = {}) {
     child.stderr.setEncoding('utf8').on('data', (text) => { stderr += text })
     child.once('error', (error) => {
       clearTimeout(timeout)
-      complete({ code: null, stdout, stderr: error.message, expired })
+      complete({ code: null, stdout, stderr: error.message, expired, elapsedMs: performance.now() - started })
     })
     child.once('close', (code) => {
       clearTimeout(timeout)
-      complete({ code, stdout, stderr, expired })
+      complete({ code, stdout, stderr, expired, elapsedMs: performance.now() - started })
     })
   })
 }
@@ -82,11 +84,14 @@ function report(name, execution) {
   const tools = []
   const claudeCalls = new Map()
   const failures = []
+  const reportedUsage = []
   let answer = ''
   let session = ''
   for (const line of execution.stdout.split(/\r?\n/)) {
     if (!line.startsWith('{')) continue
     const event = JSON.parse(line)
+    const usage = connectorUsage(client, event)
+    if (usage) reportedUsage.push(usage)
     if (event.type === 'thread.started') session = event.thread_id
     if (event.type === 'item.completed') {
       if (event.item.type === 'mcp_tool_call' && event.item.server === 'uam') {
@@ -122,7 +127,10 @@ function report(name, execution) {
   if (execution.code !== 0 && execution.stderr) {
     failures.push(...redact(execution.stderr).trim().split(/\r?\n/).slice(-4))
   }
-  return { name, session, exitCode: execution.code, timedOut: execution.expired, tools, answer: redact(answer), failures }
+  return { name, session, exitCode: execution.code, timedOut: execution.expired, tools, answer: redact(answer), failures,
+    elapsedMs: execution.elapsedMs, reportedUsage, measuredTotalTokens: reportedUsage.length
+      ? reportedUsage.reduce((sum, usage) => sum + usage.total, 0) : null,
+  }
 }
 
 async function clientArguments(directory, endpoint) {

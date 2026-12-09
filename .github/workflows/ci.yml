@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version-file: .node-version
@@ -25,6 +26,26 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint:css
       - run: npm test
+      - name: Verify retrieval against the previous stable release
+        shell: bash
+        env:
+          WRANGLER_LOG: error
+        run: |
+          set -euo pipefail
+          stable=.generated/evaluation/stable
+          revision="$(node scripts/evaluation.mjs baseline-revision)"
+          mkdir -p "$stable"
+          git archive "$revision" | tar -x -C "$stable"
+          printf '%s\n' "$revision" > "$stable/.revision"
+          (cd "$stable" && npm ci && npm run build)
+          node scripts/evaluation.mjs ci --baseline "$stable" --out .generated/evaluation/ci
+      - name: Show competitive evaluation summary
+        if: always()
+        shell: bash
+        run: |
+          if test -f .generated/evaluation/ci/summary.md; then
+            cat .generated/evaluation/ci/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   deploy:
     name: Deploy UAM to Cloudflare

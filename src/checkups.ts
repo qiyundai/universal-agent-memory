@@ -2,7 +2,7 @@ import type { z } from 'zod'
 import { automaticFindings, issueColumns, recentOutcomes, reviewIssue, reviewOutcome, type StoredIssue, type StoredOutcome } from './checkup-findings'
 import { VaultError, type completeReview, type issueInput } from './contracts'
 import { relatedRecords } from './graph'
-import { hashToken, requireSpace, type Vault } from './vault'
+import { hashToken, spaceActor, spaceVault, type Vault } from './vault'
 
 type Checkup = {
   id: string
@@ -18,8 +18,7 @@ export class Checkups {
 
   async start(spaceId: string, delegateId: string) {
     const { principal, db } = this.vault
-    requireSpace(principal, spaceId, true)
-    if (principal.role !== 'owner') throw new VaultError('owner_required', 'The owner starts a checkup.')
+    const space = await this.vault.assertSpaceAccess(spaceId, 'manage')
     const id = crypto.randomUUID()
     const now = new Date().toISOString()
     const create = db.prepare(`
@@ -30,9 +29,15 @@ export class Checkups {
       JOIN connection_spaces cs ON cs.connection_id = c.id AND cs.vault_id = c.vault_id
       WHERE c.id = ? AND c.vault_id = ? AND cs.space_id = ?
         AND c.revoked_at IS NULL AND c.expires_at > ?
+        AND (? IS NULL OR EXISTS (
+          SELECT 1 FROM effective_team_spaces m
+          JOIN team_agent_bindings a ON a.team_id = m.team_id AND a.space_id = m.space_id AND a.connection_id = c.id
+          JOIN effective_team_spaces sponsor ON sponsor.membership_id = a.membership_id AND sponsor.space_id = m.space_id
+          WHERE m.membership_id = ? AND m.space_id = cs.space_id AND m.role = 'manager'
+        ))
       RETURNING *
-    `).bind(id, now, delegateId, principal.vault_id, spaceId, now)
-    const [created] = await db.batch<Checkup>([create, ...automaticFindings(db, id, principal.id, now)])
+    `).bind(id, now, delegateId, spaceVault(principal, spaceId), spaceId, now, space.membershipId ?? null, space.membershipId ?? null)
+    const [created] = await db.batch<Checkup>([create, ...automaticFindings(db, id, spaceActor(principal, spaceId), now)])
     const session = created?.results[0]
     if (!session) throw new VaultError('not_found', 'The connection is unavailable for this space.')
     return session
@@ -47,7 +52,8 @@ export class Checkups {
     `).bind(sessionId, principal.id, principal.role,
       JSON.stringify(principal.spaces.map((space) => space.id))).first<Checkup>()
     if (!session) throw new VaultError('not_found', 'Review session unavailable.')
-    requireSpace(principal, session.space_id, write)
+    const selected = principal.spaces.find((space) => space.id === session.space_id)
+    await this.vault.assertSpaceAccess(session.space_id, principal.role === 'owner' && selected?.teamId ? 'manage' : write ? 'write' : 'read')
     return session
   }
 
@@ -75,11 +81,13 @@ export class Checkups {
     ])
     const changes = changePage?.results.slice(0, limit) ?? []
     const recordIds = [...new Set(changes.map((change) => String(change.record_id)))].slice(0, 5)
+    const related = await relatedRecords(db, session.space_id, recordIds)
+    await this.session(sessionId)
     return {
       ...session,
       access: principal.spaces.find((space) => space.id === session.space_id)?.access,
       changes,
-      related: await relatedRecords(db, session.space_id, recordIds),
+      related,
       next_after: (changePage?.results.length ?? 0) > limit ? changes.at(-1)?.sequence : null,
       issues: ((issuePage?.results ?? []) as StoredIssue[]).map(reviewIssue),
       outcomes: ((history?.results ?? []) as StoredOutcome[]).map(reviewOutcome),
@@ -88,7 +96,7 @@ export class Checkups {
 
   async flag(input: z.infer<typeof issueInput>) {
     const { db, principal } = this.vault
-    requireSpace(principal, input.space_id, true)
+    await this.vault.assertSpaceAccess(input.space_id, 'write')
     const ids = [...new Set(input.record_ids)].sort()
     const recordIds = JSON.stringify(ids)
     const row = await db.prepare(`
@@ -98,7 +106,7 @@ export class Checkups {
       ON CONFLICT (space_id, kind, record_ids, reason) WHERE status IN ('open', 'deferred') DO NOTHING
       RETURNING id
     `).bind(crypto.randomUUID(), input.space_id, input.kind, recordIds, input.reason,
-      new Date().toISOString(), principal.id, input.space_id, recordIds, ids.length).first<{ id: string }>()
+      new Date().toISOString(), spaceActor(principal, input.space_id), input.space_id, recordIds, ids.length).first<{ id: string }>()
     if (row) return { issue_id: row.id, created: true }
     const duplicate = await db.prepare(`
       SELECT id FROM issues
@@ -156,7 +164,7 @@ export class Checkups {
       mutations.push(db.prepare(`
         UPDATE issues SET status = ?, closed_at = ?, closed_by = ?
         WHERE id = ? AND space_id = ? AND status IN ('open', 'deferred')
-      `).bind(outcome.status, now, principal.id, outcome.issue_id, session.space_id))
+      `).bind(outcome.status, now, spaceActor(principal, session.space_id), outcome.issue_id, session.space_id))
     }
     mutations.push(db.prepare(`
       INSERT INTO checkup_outcomes (id, checkup_id, completed_at, examined_sequences, summary, issue_outcomes)
@@ -172,6 +180,7 @@ export class Checkups {
         WHERE j.space_id = ? AND j.sequence <= ? AND examined.sequence IS NULL
       )
     `).bind(now, session.id, session.space_id, session.through_sequence))
+    await this.session(input.session_id, true)
     await db.batch(mutations)
     const current = await this.session(session.id)
     return { session_id: session.id, completed: Boolean(current.completed_at), examined: examined.length }

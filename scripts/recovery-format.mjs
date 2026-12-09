@@ -6,9 +6,14 @@ const durableTables = [
   'vaults', 'spaces', 'connections', 'connection_spaces', 'records', 'revisions', 'changes',
   'issues', 'checkups', 'reviewed_changes', 'checkup_outcomes', 'note_links', 'relationships',
   'review_preferences', 'record_review_dates', 'issue_record_revisions', 'seed_batches', 'seed_entries',
+  'teams', 'team_memberships', 'team_space_grants', 'team_agent_bindings',
+  'portability_imports', 'portability_import_entries', 'portability_assets',
+  'vault_entitlements', 'search_quota_months', 'billing_customers', 'billing_events',
+  'knowledge_entities', 'entity_claims',
 ]
-const temporaryAuthTables = ['signup_invites', 'email_login_challenges', 'email_login_sessions']
-const knownTables = new Set([...durableTables, ...temporaryAuthTables])
+const temporaryTables = ['signup_invites', 'email_login_challenges', 'email_login_sessions', 'team_invites',
+  'evidence_index_spaces', 'evidence_index_jobs', 'evidence_passages']
+const knownTables = new Set([...durableTables, ...temporaryTables])
 const migrationsPath = new URL('../migrations/', import.meta.url)
 const migrations = readdirSync(migrationsPath).filter((name) => name.endsWith('.sql')).sort().map((name) => ({
   name, sql: readFileSync(new URL(name, migrationsPath), 'utf8').replaceAll('\r\n', '\n'),
@@ -83,10 +88,11 @@ export function snapshotTables() {
   }
 }
 
-function importAuthorizer(tables) {
+function importAuthorizer(tables, available) {
   return (action, target, value, database) => {
     if (action === constants.SQLITE_SELECT) return constants.SQLITE_OK
-    if ((action === constants.SQLITE_INSERT || action === constants.SQLITE_READ) && database === 'main' && tables.has(target)) {
+    if (database === 'main' && ((action === constants.SQLITE_INSERT && tables.has(target))
+      || (action === constants.SQLITE_READ && available.has(target)))) {
       return constants.SQLITE_OK
     }
     if (action === constants.SQLITE_PRAGMA && target === 'defer_foreign_keys' && /^(true|on|1)$/i.test(value ?? '')) {
@@ -107,7 +113,7 @@ function loadRecoveryDump(sql, version) {
     const triggers = recoveryTriggers(db)
     db.exec('BEGIN; PRAGMA defer_foreign_keys = TRUE;')
     for (const { name } of triggers) db.exec('DROP TRIGGER ' + identifier(name))
-    db.setAuthorizer(importAuthorizer(tables))
+    db.setAuthorizer(importAuthorizer(tables, available))
     try {
       db.exec(sql)
     } finally {
@@ -210,7 +216,9 @@ export function serializeRecoveryDatabase(db) {
 }
 
 export function recoveryImportStatements(db, triggers, changeSequence) {
-  const counts = [...databaseTables(db), 'memory_fts'].map((table) => `EXISTS (SELECT 1 FROM ${identifier(table)})`).join(' OR ')
+  const virtualTables = db.prepare("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'virtual'").all()
+  const counts = [...databaseTables(db), ...virtualTables.map(({ name }) => name)]
+    .map((table) => `EXISTS (SELECT 1 FROM ${identifier(table)})`).join(' OR ')
   const guard = 'uam_recovery_target_check'
   return [
     'PRAGMA defer_foreign_keys = TRUE;',

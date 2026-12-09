@@ -63,7 +63,16 @@ async function prepare(options, key) {
     readLimited(options.backup, maxRecoveryArchiveBytes),
     readLimited(options.current, maxRecoveryArchiveBytes),
   ])
-  const { statements, report } = prepareRecovery(...backups, key, options['target-database-id'])
+  const { statements, attachments, report } = prepareRecovery(...backups, key, options['target-database-id'])
+  const manifest = options['attachment-manifest']
+  if (attachments.length && !manifest) {
+    throw new Error('Supply --attachment-manifest so retained attachment objects can be verified before restoring.')
+  }
+  if (manifest) {
+    if (resolve(manifest) === resolve(options.output)) throw new Error('Choose distinct SQL and attachment manifest paths.')
+    await writeFile(manifest, JSON.stringify({ targetDatabaseId: report.targetDatabaseId, attachments }, null, 2) + '\n',
+      { flag: 'wx', mode: 0o600 })
+  }
   await writeFile(options.output, statements.join('\n') + '\n', { flag: 'wx', mode: 0o600 })
   console.log(JSON.stringify(report))
 }
@@ -77,7 +86,8 @@ async function main() {
     args,
     options: command === 'snapshot'
       ? { config: { type: 'string' }, database: { type: 'string' }, mode: { type: 'string' }, output: { type: 'string' } }
-      : { backup: { type: 'string' }, current: { type: 'string' }, 'target-database-id': { type: 'string' }, output: { type: 'string' } },
+      : { backup: { type: 'string' }, current: { type: 'string' }, 'target-database-id': { type: 'string' },
+        output: { type: 'string' }, 'attachment-manifest': { type: 'string' } },
   }).values
   const key = recoveryKey(process.env.UAM_RECOVERY_KEY)
   try {

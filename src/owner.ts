@@ -1,7 +1,8 @@
 import { zipSync, strToU8 } from 'fflate'
 import { issueColumns, recentOutcomes, reviewIssue, reviewOutcome, type StoredIssue, type StoredOutcome } from './checkup-findings'
 import { projectTitle, recordId, VaultError } from './contracts'
-import { hashToken, requireSpace, type Vault } from './vault'
+import { createTeamAgent } from './team-access'
+import { hashToken, spaceActor, spaceVault, type Vault } from './vault'
 import { linkedPaths } from './markdown'
 
 export type Listing = {
@@ -68,14 +69,14 @@ export class OwnerVault {
 
   async renameProject(spaceId: string, title: string) {
     const { db, principal } = this.vault
-    requireSpace(principal, spaceId, true)
+    await this.vault.assertSpaceAccess(spaceId, 'manage')
     const result = await db.prepare('UPDATE spaces SET title = ? WHERE id = ? AND vault_id = ?')
-      .bind(projectTitle.parse(title), spaceId, principal.vault_id).run()
+      .bind(projectTitle.parse(title), spaceId, spaceVault(principal, spaceId)).run()
     if (!result.meta.changes) throw new VaultError('not_found', 'This memory space is unavailable.')
   }
 
   async fileTree(spaceId: string) {
-    requireSpace(this.vault.principal, spaceId)
+    await this.vault.assertSpaceAccess(spaceId)
     const { results } = await this.vault.db.prepare(`
       SELECT id, path, title, type FROM records WHERE space_id = ?
       ORDER BY path COLLATE NOCASE, id LIMIT 500
@@ -84,7 +85,7 @@ export class OwnerVault {
   }
 
   async listing(spaceId: string, folder: string, query: string, status: string, page: number) {
-    requireSpace(this.vault.principal, spaceId)
+    await this.vault.assertSpaceAccess(spaceId)
     const prefix = folder ? `${folder}/` : ''
     const terms = (query.match(/[\p{L}\p{N}]+/gu) ?? []).slice(0, 12)
     const match = terms.length
@@ -118,20 +119,24 @@ export class OwnerVault {
     return (await this.vault.db.prepare(`
       SELECT v.revision, v.title, v.status, v.committed_at, c.label AS writer
       FROM revisions v JOIN connections c ON c.id = v.writer_id
+      JOIN records r ON r.id = v.record_id JOIN spaces s ON s.id = r.space_id
+      LEFT JOIN vault_entitlements e ON e.vault_id = s.vault_id
       WHERE v.record_id = ? AND (? = 0 OR v.revision < ?)
+      AND (v.revision = r.revision OR e.history_days IS NULL
+        OR julianday(v.committed_at) >= julianday('now') - e.history_days)
       ORDER BY v.revision DESC LIMIT 30
     `).bind(id, after, after).all<Revision>()).results
   }
 
   async restore(id: string, expected: number, previous: number) {
     const record = await this.vault.read(id, previous)
-    requireSpace(this.vault.principal, record.space_id, true)
+    await this.vault.assertSpaceAccess(record.space_id, 'manage')
     await this.applyRevision(record, expected)
   }
 
   async archive(id: string, expected: number) {
     const record = await this.vault.read(id)
-    requireSpace(this.vault.principal, record.space_id, true)
+    await this.vault.assertSpaceAccess(record.space_id, 'manage')
     await this.applyRevision({ ...record, status: 'archived' }, expected)
   }
 
@@ -143,21 +148,21 @@ export class OwnerVault {
       WHERE id = ? AND space_id = ? AND revision = ?
         AND NOT EXISTS (SELECT 1 FROM records WHERE space_id = ? AND path = ? AND id <> ?)
     `).bind(record.path, record.title, record.markdown, JSON.stringify(record.sources), record.status,
-      new Date().toISOString(), this.vault.principal.id, JSON.stringify(linkedPaths(record.markdown, record.path)),
+      new Date().toISOString(), spaceActor(this.vault.principal, record.space_id), JSON.stringify(linkedPaths(record.markdown, record.path)),
       record.id, record.space_id, expected, record.space_id, record.path, record.id).run()
     if (!result.meta.changes) throw new VaultError('revision_conflict', 'Reload the file. Its revision or path changed.')
   }
 
   async delete(id: string, expected: number) {
     const record = await this.vault.read(id)
-    requireSpace(this.vault.principal, record.space_id, true)
+    await this.vault.assertSpaceAccess(record.space_id, 'manage')
     const { db, principal } = this.vault
     const [entry, , , removed] = await db.batch([
       db.prepare(`
         INSERT INTO changes (space_id, record_id, revision, kind, committed_at, writer_id)
         SELECT space_id, id, revision + 1, 'deleted', ?, ?
         FROM records WHERE id = ? AND space_id = ? AND revision = ?
-      `).bind(new Date().toISOString(), principal.id, id, record.space_id, expected),
+      `).bind(new Date().toISOString(), spaceActor(principal, record.space_id), id, record.space_id, expected),
       db.prepare(`
         DELETE FROM checkup_outcomes
         WHERE checkup_id IN (SELECT id FROM checkups WHERE space_id = ?1)
@@ -185,7 +190,8 @@ export class OwnerVault {
   }
 
   async issues(spaceId: string) {
-    requireSpace(this.vault.principal, spaceId)
+    const space = await this.vault.assertSpaceAccess(spaceId)
+    if (space.teamId) await this.vault.assertSpaceAccess(spaceId, 'manage')
     return (await this.vault.db.prepare(`
       SELECT ${issueColumns} FROM issues i WHERE i.space_id = ? AND i.status IN ('open', 'deferred')
       ORDER BY i.reported_at DESC, i.id LIMIT 50
@@ -193,7 +199,8 @@ export class OwnerVault {
   }
 
   async reviewOverview(spaceId: string) {
-    requireSpace(this.vault.principal, spaceId)
+    const space = await this.vault.assertSpaceAccess(spaceId)
+    if (space.teamId) await this.vault.assertSpaceAccess(spaceId, 'manage')
     const { db } = this.vault
     const [counts, settings, history] = await db.batch<Record<string, unknown>>([
       db.prepare(`
@@ -217,7 +224,7 @@ export class OwnerVault {
   }
 
   async reviewDate(spaceId: string, recordId: string) {
-    requireSpace(this.vault.principal, spaceId)
+    await this.vault.assertSpaceAccess(spaceId)
     const row = await this.vault.db.prepare(`
       SELECT due.review_on FROM record_review_dates due JOIN records r ON r.id = due.record_id
       WHERE r.space_id = ? AND r.id = ?
@@ -226,8 +233,8 @@ export class OwnerVault {
   }
 
   async setReviewDate(spaceId: string, recordId: string, revision: number, date: string) {
-    const { db, principal } = this.vault
-    requireSpace(principal, spaceId, true)
+    const { db } = this.vault
+    await this.vault.assertSpaceAccess(spaceId, 'manage')
     const current = 'SELECT id FROM records WHERE space_id = ?1 AND id = ?2 AND revision = ?3'
     const update = date ? db.prepare(`
       INSERT INTO record_review_dates (record_id, review_on)
@@ -241,7 +248,7 @@ export class OwnerVault {
   }
 
   async setReviewPreferences(spaceId: string, weekly: boolean, threshold: number) {
-    requireSpace(this.vault.principal, spaceId, true)
+    await this.vault.assertSpaceAccess(spaceId, 'manage')
     await this.vault.db.prepare(`
       INSERT INTO review_preferences (space_id, weekly, change_threshold, configured_at)
       VALUES (?, ?, ?, ?)
@@ -251,38 +258,48 @@ export class OwnerVault {
   }
 
   async resolveIssue(spaceId: string, id: string, status: 'resolved' | 'dismissed' | 'deferred') {
-    requireSpace(this.vault.principal, spaceId, true)
+    await this.vault.assertSpaceAccess(spaceId, 'manage')
     const result = await this.vault.db.prepare(`
       UPDATE issues SET status = ?, closed_at = ?, closed_by = ?
       WHERE id = ? AND space_id = ? AND status IN ('open', 'deferred')
-    `).bind(status, new Date().toISOString(), this.vault.principal.id, id, spaceId).run()
+    `).bind(status, new Date().toISOString(), spaceActor(this.vault.principal, spaceId), id, spaceId).run()
     if (!result.meta.changes) throw new VaultError('not_found', 'This issue is unavailable.')
   }
 
   async connections(spaceId: string) {
-    requireSpace(this.vault.principal, spaceId)
+    const space = await this.vault.assertSpaceAccess(spaceId)
     return (await this.vault.db.prepare(`
       SELECT c.id, c.label, c.expires_at, c.revoked_at, cs.access
       FROM connections c JOIN connection_spaces cs ON cs.connection_id = c.id AND cs.vault_id = c.vault_id
+      LEFT JOIN team_agent_bindings a ON a.connection_id = c.id
       WHERE cs.space_id = ? AND cs.vault_id = ? AND c.role = 'agent'
+        AND (? IS NULL OR a.membership_id = ?)
       ORDER BY c.revoked_at IS NOT NULL, c.label, c.id LIMIT 50
-    `).bind(spaceId, this.vault.principal.vault_id).all<{
+    `).bind(spaceId, spaceVault(this.vault.principal, spaceId),
+      space.teamId && space.role !== 'manager' ? space.membershipId : null, space.membershipId ?? null).all<{
       id: string; label: string; expires_at: string; revoked_at: string | null; access: 'read' | 'write'
     }>()).results
   }
 
   async createConnection(spaceId: string, label: string, access: 'read' | 'write') {
-    requireSpace(this.vault.principal, spaceId, true)
+    const space = await this.vault.assertSpaceAccess(spaceId, access)
     const { db, principal } = this.vault
     const id = crypto.randomUUID()
     const bytes = crypto.getRandomValues(new Uint8Array(32))
     const token = `uam_${btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')}`
     const expires = new Date(Date.now() + 30 * 86_400_000).toISOString()
+    const tokenHash = await hashToken(token)
+    if (space.teamId) {
+      const created = await createTeamAgent(db, { id, member: space.membershipId, human: principal.id, team: space.teamId,
+        space: spaceId, label, tokenHash, expires, access })
+      if (!created) throw new VaultError('not_found', 'This memory space is unavailable.')
+      return token
+    }
     await db.batch([
       db.prepare(`
         INSERT INTO connections (id, vault_id, label, role, token_hash, expires_at)
         VALUES (?, ?, ?, 'agent', ?, ?)
-      `).bind(id, principal.vault_id, label, await hashToken(token), expires),
+      `).bind(id, principal.vault_id, label, tokenHash, expires),
       db.prepare('INSERT INTO connection_spaces (vault_id, connection_id, space_id, access) VALUES (?, ?, ?, ?)')
         .bind(principal.vault_id, id, spaceId, access),
     ])
@@ -291,8 +308,20 @@ export class OwnerVault {
 
   async revokeConnection(spaceId: string, id: string) {
     const { db, principal } = this.vault
-    requireSpace(principal, spaceId)
-    const canWrite = principal.spaces.some((space) => space.id === spaceId && space.access === 'write')
+    const space = await this.vault.assertSpaceAccess(spaceId)
+    if (space.teamId) {
+      const result = await db.prepare(`
+        UPDATE connections SET revoked_at = ?1 WHERE id = ?2 AND vault_id = ?3 AND revoked_at IS NULL
+          AND EXISTS (
+            SELECT 1 FROM team_agent_bindings a JOIN effective_team_spaces g ON g.space_id = a.space_id AND g.team_id = a.team_id
+            WHERE a.connection_id = ?2 AND a.space_id = ?4 AND g.membership_id = ?5
+              AND (g.role = 'manager' OR a.membership_id = g.membership_id)
+          )
+      `).bind(new Date().toISOString(), id, space.teamId, spaceId, space.membershipId).run()
+      if (!result.meta.changes) throw new VaultError('not_found', 'The connection has already been revoked or is unavailable.')
+      return
+    }
+    const canWrite = space.access === 'write'
     const result = await db.prepare(`
       UPDATE connections SET revoked_at = ?
       WHERE id = ? AND vault_id = ? AND role = 'agent' AND revoked_at IS NULL
@@ -300,13 +329,13 @@ export class OwnerVault {
         AND EXISTS (SELECT 1 FROM connection_spaces WHERE connection_id = ? AND space_id = ?)
     `).bind(new Date().toISOString(), id, principal.vault_id, canWrite, id, spaceId).run()
     if (!result.meta.changes) {
-      requireSpace(principal, spaceId, true)
+      await this.vault.assertSpaceAccess(spaceId, 'write')
       throw new VaultError('not_found', 'The connection has already been revoked or is unavailable.')
     }
   }
 
   async export(spaceIds: string[], includeHistory = false) {
-    for (const spaceId of spaceIds) requireSpace(this.vault.principal, spaceId)
+    await Promise.all(spaceIds.map((spaceId) => this.vault.assertExportSpace(spaceId)))
     const scopes = JSON.stringify(spaceIds)
     const [records, noteLinks, typed, revisions] = await this.vault.db.batch<Record<string, unknown>>([
       this.vault.db.prepare(`
@@ -353,6 +382,7 @@ export class OwnerVault {
       relationships: [...(noteLinks?.results ?? []), ...(typed?.results ?? [])],
       ...(includeHistory ? { history: { records: history } } : {}),
     }, null, 2) + '\n')
+    await Promise.all(spaceIds.map((spaceId) => this.vault.assertExportSpace(spaceId)))
     return Uint8Array.from(zipSync(entries, { level: 0 })).buffer
   }
 }

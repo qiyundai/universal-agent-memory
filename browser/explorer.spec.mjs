@@ -1,7 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises'
 import { AxeBuilder } from '@axe-core/playwright'
 import { expect, test } from '@playwright/test'
-import { unzipSync, strFromU8 } from 'fflate'
+import { unzipSync, strFromU8, strToU8, zipSync } from 'fflate'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { memoryBundle } from '../scripts/bundle.mjs'
 import { fixtureSql, makeFixture } from '../scripts/fixture.mjs'
@@ -24,6 +24,7 @@ test.beforeAll(async () => {
       compatibilityFlags: ['nodejs_compat'],
       bindings: { TRIAL_MODE: 'enabled' },
       d1Databases: ['DB'],
+      r2Buckets: ['PORTABILITY_BUCKET'],
       ratelimits: { REQUEST_LIMIT: { namespace_id: '1001', simple: { limit: 120, period: 60 } } },
     }],
   }))
@@ -59,6 +60,34 @@ async function ownerLogin(page, token = fixture.clients.owner.token, spaceTitle 
   await page.getByRole('button', { name: 'Open vault' }).click()
   await expect(page.getByRole('heading', { name: spaceTitle })).toBeVisible()
 }
+
+test('previews an Obsidian vault and opens its imported note and attachment', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await ownerLogin(page, fixture.clients.secondOwner.token, 'Second Account')
+  await page.goto(new URL(`/vault?space=${fixture.otherSpace}&view=import`, base).href)
+  await page.getByLabel('Source', { exact: true }).selectOption('obsidian')
+  const buffer = Buffer.from(zipSync({
+    'Workbench/Sketch.md': strToU8('# Portable sketch\n\n[[Reference|Open the reference]]\n\n![[fixture.png|Sketch image]]'),
+    'Workbench/Reference.md': strToU8('# Portable reference\n\nReference content.'),
+    'Workbench/fixture.png': strToU8('fictional media'),
+  }))
+  await page.getByLabel('ZIP archive', { exact: true }).setInputFiles({ name: 'vault.zip', mimeType: 'application/zip', buffer })
+  await page.getByRole('button', { name: 'Preview import', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Review import' })).toBeVisible()
+  await expect(page.getByRole('checkbox', { name: 'Portable sketch' })).toBeChecked()
+  const accessibility = await new AxeBuilder({ page }).include('main').analyze()
+  expect(accessibility.violations.map(({ id }) => id)).toEqual([])
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  await page.getByRole('button', { name: 'Import selected notes' }).click()
+  await page.getByRole('main').getByRole('link', { name: 'Portable sketch' }).click()
+  await expect(page.locator('.note-heading').getByRole('heading', { name: 'Portable sketch' })).toBeVisible()
+  const attachment = await page.getByRole('link', { name: 'Sketch image' }).getAttribute('href')
+  const download = await page.request.get(new URL(attachment, base).href)
+  expect(download.status()).toBe(200)
+  expect(await download.text()).toBe('fictional media')
+  await page.getByRole('link', { name: 'Open the reference' }).click()
+  await expect(page.locator('.note-heading').getByRole('heading', { name: 'Portable reference' })).toBeVisible()
+})
 
 for (const [name, width, height] of [['desktop', 1440, 900], ['phone', 390, 844]]) {
   test(`renders accessible file details on ${name}`, async ({ page }) => {
@@ -548,7 +577,7 @@ test('edits, restores, exports, and deletes the same canonical Markdown', async 
   await page.keyboard.press('Escape')
   await page.getByLabel('Spaces and vault tools').click()
   await page.getByRole('link', { name: 'Export options' }).click()
-  await page.getByRole('checkbox', { name: 'Include revision history' }).check()
+  await page.getByRole('form', { name: 'Export options' }).getByRole('checkbox', { name: 'Include revision history' }).check()
   const downloaded = page.waitForEvent('download')
   await page.getByRole('button', { name: 'Download ZIP' }).click()
   const archive = unzipSync(await readFile(await (await downloaded).path()))

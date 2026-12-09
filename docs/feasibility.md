@@ -34,6 +34,8 @@ Claude Code `2.1.312` stopped before its first tool call because its OAuth sessi
 
 Run the trial with an authenticated Codex home free of `AGENTS.md` and `AGENTS.override.md`. Set `UAM_TRIAL_CODEX_HOME` to that directory. The script starts a loopback Worker with disposable fictional records and writes tool traces and revision checks to `.generated/connector-trial-*/results.json`.
 
+The trace includes elapsed time and token totals when the client reports them. Codex reports turn totals and Claude Code reports invocation totals. The trace does not reconstruct individual model calls from those aggregates.
+
 ```powershell
 npm run build
 node scripts/connector-trial.mjs --client codex --codex-home "$env:UAM_TRIAL_CODEX_HOME"

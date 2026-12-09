@@ -3,9 +3,10 @@ import type { OAuthHelpers, OAuthResourceContext } from '@cloudflare/workers-oau
 import type { EmailAuthEnv } from './email-auth'
 import { json, readBody } from './http'
 import { authorizeMcp } from './oauth-consent'
+import type { TeamEnvironment } from './team-access'
 import { authenticateOAuthConnection, oauthScopes, signupLimit, Vault } from './vault'
 
-export type OAuthEnv = Env & EmailAuthEnv & {
+export type OAuthEnv = Env & EmailAuthEnv & TeamEnvironment & {
   OAUTH_KV?: KVNamespace
   OAUTH_ISSUER?: string
   OAUTH_CIMD?: string
@@ -62,7 +63,7 @@ export async function handleOAuth(
     },
     clientIdMetadataDocumentEnabled: env.OAUTH_CIMD === 'enabled',
     async tokenExchangeCallback({ env, props, scope }) {
-      if (!await authenticateOAuthConnection(env.DB, props, scope)) {
+      if (!await authenticateOAuthConnection(env.DB, props, scope, env)) {
         throw new OAuthError('invalid_grant', { description: 'The vault connection is unavailable.' })
       }
     },
@@ -72,7 +73,7 @@ export async function handleOAuth(
         if (!auth.scope.includes('mcp:read') && !auth.scope.includes('mcp:write')) {
           return insufficientScope(auth, ['mcp:read'])
         }
-        const principal = await authenticateOAuthConnection(env.DB, props, auth.scope)
+        const principal = await authenticateOAuthConnection(env.DB, props, auth.scope, env)
         if (!principal) {
           const metadata = new URL(protectedResourcePath, issuer).href
           return json({ code: 'unauthenticated' }, 401, new Headers({
