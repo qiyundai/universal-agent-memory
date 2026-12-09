@@ -241,11 +241,27 @@ test('proxies Site discovery and authorized calls to the same vault', async () =
   })
   const discover = await wire(await send(1, 'server/discover'), 1)
   assert.deepEqual(discover.result.supportedVersions, ['2026-07-28'])
-  assert.match(discover.result.instructions, /even if you already have relevant native memory/)
-  assert.match(discover.result.instructions, /without waiting for an explicit reminder/)
+  const { instructions } = discover.result
+  const initialization = await wire(await memory.fetch('https://memory.test/mcp', {
+    method: 'POST',
+    headers: { ...jsonHeaders, ...auth('codex') },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+      protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '0.1.0' },
+    } }),
+  }), 1)
+  assert.equal(initialization.result.instructions, instructions)
+  assert.match(instructions, /even if you already have relevant native memory/)
+  assert.match(instructions, /without waiting for an explicit reminder/)
+  assert.match(instructions, /privacy and confidentiality boundary/)
+  assert.match(instructions, /personal details in work spaces and to confidential work details in personal or unrelated spaces/)
   const list = await wire(await send(2, 'tools/list'), 2)
   assert.equal(list.error, undefined, JSON.stringify(list))
-  assert.ok(list.result.tools.some((tool) => tool.name === 'create_memory'))
+  const writeDescriptions = ['create_memory', 'update_memory', 'seed_memory']
+    .map((name) => list.result.tools.find((tool) => tool.name === name)?.description)
+  for (const guidance of [instructions, ...writeDescriptions]) {
+    assert.match(guidance, /withhold it and ask the user where it belongs/)
+    assert.match(guidance, /explicit user authorization for the specific information and destination/)
+  }
   const args = { name: 'read_memory', arguments: { record_id: fixture.stateId } }
   assert.equal((await send(3, 'tools/call', args)).status, 403)
   assert.equal((await send(4, 'tools/call', args, {

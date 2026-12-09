@@ -5,7 +5,7 @@ import {
   completeReview, createRecord, issueInput, recordId, recordPatch, recordPath, revisionNumber, shortText, VaultError,
 } from './contracts'
 import { proposeRelationship, recordRelationships } from './graph'
-import { memoryGuidance } from './memory-guidance'
+import { memoryGuidance, spaceWriteGuidance } from './memory-guidance'
 import { readSeedReceipt, seedMemory, seedMemoryInput, seedReceiptInput } from './seed'
 import { oauthScopes, requireSpace, type Vault } from './vault'
 
@@ -108,7 +108,7 @@ export function memoryMcp(vault: Vault, oauth = false) {
 
     server.registerTool('create_memory', {
       title: 'Create memory',
-      description: 'Save a meaningful decision, correction, durable preference, verified change, or reusable lesson with provenance when authorized. Search for an existing record first. Keep new decisions proposed until the owner approves them.',
+      description: `Save a meaningful decision, correction, durable preference, verified change, or reusable lesson with provenance when authorized. ${spaceWriteGuidance} Search for an existing record first. Keep new decisions proposed until the owner approves them.`,
       inputSchema: createRecord,
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       _meta: security(writeScope),
@@ -116,7 +116,7 @@ export function memoryMcp(vault: Vault, oauth = false) {
 
     server.registerTool('update_memory', {
       title: 'Update memory',
-      description: 'Record a durable change to an existing active note or proposed decision when authorized. Read its latest revision and supply the fields to change.',
+      description: `Record a durable change to an existing active note or proposed decision when authorized. ${spaceWriteGuidance} Read its latest revision and supply the fields to change.`,
       inputSchema: z.object({ record_id: recordId, expected_revision: revisionNumber, patch: recordPatch }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       _meta: security(writeScope),
@@ -124,7 +124,7 @@ export function memoryMcp(vault: Vault, oauth = false) {
 
     server.registerTool('seed_memory', {
       title: 'Seed initial memories',
-      description: 'When the user asks to seed UAM, submit a batch of durable notes to the authorized writable space. Use stable run, batch, and entry IDs for retries. Include provenance and identify existing matches or conflicts with evidence.',
+      description: `When the user asks to seed UAM, submit a batch of durable notes to the authorized writable space. ${spaceWriteGuidance} Use stable run, batch, and entry IDs for retries. Include provenance and identify existing matches or conflicts with evidence.`,
       inputSchema: seedMemoryInput,
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
       _meta: security(writeScope),
