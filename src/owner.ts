@@ -22,6 +22,12 @@ type Revision = { revision: number; title: string; status: string; committed_at:
 type ExportedRevision = Revision & { record_id: string; space_id: string; path: string; type: string;
   markdown: string; sources: string }
 
+async function spaceIdForRequest(vaultId: string, nonce: string): Promise<string> {
+  const digest = await hashToken(JSON.stringify(['space', vaultId, nonce]))
+  const variant = ((Number.parseInt(digest.charAt(16), 16) & 3) | 8).toString(16)
+  return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-8${digest.slice(13, 16)}-${variant}${digest.slice(17, 20)}-${digest.slice(20, 32)}`
+}
+
 export class OwnerVault {
   constructor(readonly vault: Vault) {
     if (vault.principal.role !== 'owner') throw new VaultError('owner_required', 'The vault owner must sign in.')
@@ -29,8 +35,9 @@ export class OwnerVault {
 
   async createSpace(requestId: string, title: string): Promise<string> {
     const { db, principal } = this.vault
-    const id = recordId.parse(requestId).toLowerCase()
+    const nonce = recordId.parse(requestId).toLowerCase()
     const name = projectTitle.parse(title)
+    const id = await spaceIdForRequest(principal.vault_id, nonce)
     try {
       const [created] = await db.batch([
         db.prepare(`

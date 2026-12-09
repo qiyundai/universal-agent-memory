@@ -172,18 +172,38 @@ test('creates an additional space once, keeps Personal as the default, and prese
   const invalid = await create(alice, { title: ' ' })
   assert.equal(invalid.status, 400)
   assert.match(await invalid.text(), /Enter a memory space name/)
-  assert.equal((await create(alice, { request_id: other.id })).status, 404)
-  for (const result of await Promise.all([create(alice), create(alice)])) {
+  assert.equal((await create(alice, { space: other.id })).status, 404)
+  const aliceResults = await Promise.all([create(alice), create(alice)])
+  const aliceLocation = aliceResults[0].headers.get('Location')
+  assert.ok(aliceLocation)
+  const aliceSpace = new URL(aliceLocation, alice.origin).searchParams.get('space')
+  assert.ok(aliceSpace)
+  assert.notEqual(aliceSpace, requestId)
+  for (const result of aliceResults) {
     assert.equal(result.status, 303)
-    assert.equal(result.headers.get('Location'), `/vault?space=${requestId}`)
+    assert.equal(result.headers.get('Location'), aliceLocation)
   }
 
-  const grants = await database.prepare('SELECT access FROM connection_spaces WHERE space_id = ?').bind(requestId).all()
-  assert.deepEqual(grants.results, [{ access: 'write' }])
-  assert.equal((await create(bob, { space: other.id })).status, 404)
-  assert.equal((await bob.fetch(`/vault?space=${requestId}`)).status, 404)
+  const bobResult = await create(bob, { space: other.id })
+  assert.equal(bobResult.status, 303)
+  const bobLocation = bobResult.headers.get('Location')
+  assert.ok(bobLocation)
+  const bobSpace = new URL(bobLocation, bob.origin).searchParams.get('space')
+  assert.ok(bobSpace)
+  assert.notEqual(bobSpace, aliceSpace)
+  const bobRetry = await create(bob, { space: other.id, title: 'Retried name' })
+  assert.equal(bobRetry.status, 303)
+  assert.equal(bobRetry.headers.get('Location'), bobLocation)
+
+  for (const id of [aliceSpace, bobSpace]) {
+    const grants = await database.prepare('SELECT access FROM connection_spaces WHERE space_id = ?').bind(id).all()
+    assert.deepEqual(grants.results, [{ access: 'write' }])
+  }
+  assert.equal((await bob.fetch(`/vault?space=${aliceSpace}`)).status, 404)
+  assert.equal((await alice.fetch(`/vault?space=${bobSpace}`)).status, 404)
   assert.match(await (await alice.fetch('/vault')).text(), /<h1[^>]*>Personal<\/h1>/)
-  assert.match(await (await alice.fetch(`/vault?space=${requestId}`)).text(), /<h1[^>]*>Archive<\/h1>/)
+  assert.match(await (await alice.fetch(aliceLocation)).text(), /<h1[^>]*>Archive<\/h1>/)
+  assert.match(await (await bob.fetch(bobLocation)).text(), /<h1[^>]*>Archive<\/h1>/)
 })
 
 test('shares the last signup slot atomically between web and OAuth', async (t) => {
