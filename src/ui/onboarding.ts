@@ -1,5 +1,7 @@
+import seedPrompt from '../../integrations/windows-onboarding/seed-prompt.txt'
 import { copyTextPath, terminalSetup } from './connect-setup'
 import { copyControl, document, html, vaultUrl, type SignOut } from './views'
+import { windowsDownloadPath } from './windows-download'
 
 type OnboardingOptions = { signOut?: SignOut; preview?: boolean; headingId?: string; heading?: string }
 
@@ -55,7 +57,11 @@ export function signupPage(email: string, csrf: string, signOut: SignOut) {
     </form>`, { signOut, preview: true, headingId: 'signup-title' })
 }
 
-export function connectPage(endpoint: string, space: string, signOut: SignOut) {
+export function connectPage(endpoint: string, space: string, run: string, signOut: SignOut) {
+  const seedCommand = seedPrompt.replace('{{RUN_ID}}', run)
+    .replace('{{SOURCE}}', 'Identify your current assistant by name.')
+    .replace('If the space is ambiguous, ask me to select it before writing.', `The intended space ID is ${space}. If the connection grants a different space, stop before writing.`)
+  const nextCommand = `${vaultUrl({ space, view: 'connect' })}&seed=${crypto.randomUUID()}#seed-memory`
   return document('Connect UAM', `<main id="main" class="onboarding-view onboarding-connect" data-enter>
     <header class="onboarding-connect-header">
       <div class="stack-tight">
@@ -86,6 +92,7 @@ export function connectPage(endpoint: string, space: string, signOut: SignOut) {
       <section class="onboarding-step stack" aria-labelledby="terminal-setup">
         <h2 id="terminal-setup">Set up from a terminal</h2>
         <p>Use one command for Codex and Claude Code. Run it where you use those apps and approve access in the browser.</p>
+        <div><a class="button" href="${windowsDownloadPath}" download>Download Windows wizard</a></div>
         ${terminalSetup(endpoint).map(({ id, label, command }) => `<div class="setup-command stack-tight">
           <h3 id="${id}-label">${label}</h3>
           <pre class="setup-code" tabindex="0" role="region" aria-labelledby="${id}-label"><code id="${id}-command">${html(command)}</code></pre>
@@ -102,15 +109,30 @@ export function connectPage(endpoint: string, space: string, signOut: SignOut) {
         <p>In <strong>Settings → MCP servers</strong>, add the URL as <strong>Streamable HTTP</strong> if needed. Select <strong>Authenticate</strong> or run <code>codex mcp login uam</code> to open sign-in.</p>
       </section>
     </div>
+    <section class="onboarding-step stack" aria-labelledby="seed-memory">
+      <h2 id="seed-memory">Seed and verify</h2>
+      <p>With <strong>Read and write</strong> access, paste this command into a fresh chat. It saves durable notes from the memory the assistant can access and reads back the saved records.</p>
+      <div class="row">
+        <div class="setup-copy">${copyControl('uam-seed-prompt', 'Copy seed command')}</div>
+        <a class="button button-quiet" href="${html(nextCommand)}">New command for another assistant</a>
+      </div>
+      <p class="quiet">Reuse the pasted command if an upload is interrupted.</p>
+      <details class="stack-tight">
+        <summary>View seed command</summary>
+        <div class="field">
+          <label for="uam-seed-prompt">Seed command</label>
+          <textarea class="input editor" id="uam-seed-prompt" rows="8" readonly>${html(seedCommand)}</textarea>
+        </div>
+      </details>
+    </section>
     <section class="onboarding-step stack" aria-labelledby="verify-connection">
       <h2 id="verify-connection">Verify your connection</h2>
-      <p>Choose a memory space and approve access when UAM asks. Then paste this prompt into a fresh chat with your connected assistant.</p>
+      <p>For a read-only connection, paste this prompt into a fresh chat with your connected assistant.</p>
       <div class="field">
         <label for="uam-verification-prompt">Read-only test prompt</label>
         <textarea class="input editor" id="uam-verification-prompt" rows="3" readonly>Use UAM to tell me which memory space this connection can access and whether it contains any notes. Report only the space name and whether it is empty. Do not create or change anything.</textarea>
       </div>
       <div class="setup-copy">${copyControl('uam-verification-prompt', 'Copy test prompt')}</div>
-      <p>Add or import a note, then start another fresh chat and ask a question the note answers.</p>
       <div class="row">
         <a class="button" href="${html(vaultUrl({ space, view: 'import' }))}">Import memories</a>
         <a class="button" href="${html(vaultUrl({ space, view: 'instructions' }))}">Memory instructions</a>

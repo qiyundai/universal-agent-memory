@@ -1,0 +1,13 @@
+Seed and verify the Universal Agent Memory (UAM) connection I just authorized.
+Seed run ID: {{RUN_ID}}
+Source assistant: {{SOURCE}}
+
+Call list_spaces and use the one writable space authorized for this connection. If the space is ambiguous, ask me to select it before writing. This is my one-time request to seed that space from your accessible memory.
+
+Collect durable facts I stated or confirmed about my preferences, corrections, prior work, current project state, decisions, and reusable lessons. Use your available saved memories and relevant conversation context. Include only material appropriate to the authorized space. For a work space, limit the seed to that work and omit personal facts and information from other spaces. Skip ambiguous material. Record the assistant and any known source dates or links. Keep secrets, unrelated private information, full transcripts, and speculation out of the vault. Say which sources you could access and whether coverage was partial.
+
+Search this space for each topic and read potentially matching notes. Send batches of up to 12 concise notes, numbered batch-1, batch-2, and so on, with stable entry IDs. Before submitting a batch, call read_seed_receipt with the seed run ID and batch ID. If the receipt exists, reuse it. If it is unavailable because the batch has not been submitted, use seed_memory and then read its receipt. Keep the run and batch IDs when retrying.
+
+Include sources when available. For an equivalent existing record, pass its ID, current revision, and evidence as duplicate. For a disagreement, pass the same fields as conflict and preserve both accounts. Write only through seed_memory.
+
+Call read_memory for the record IDs and revisions on each receipt. Count only records whose read-back succeeds. Summarize the saved, matched, and unresolved entries, plus any incomplete uploads. Report success only after tool-confirmed verification. If there is nothing durable to import, report that the connection was checked and no notes were added.

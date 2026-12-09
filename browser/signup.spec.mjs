@@ -2,6 +2,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { AxeBuilder } from '@axe-core/playwright'
 import { expect, test } from '@playwright/test'
+import { strFromU8, unzipSync } from 'fflate'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { memoryBundle } from '../scripts/bundle.mjs'
 
@@ -62,6 +63,14 @@ test('creates a vault and reaches client setup from the onboarding URL', async (
     await expect(chatgpt.getByRole('listitem').first()).toContainText('On a computer')
     await expect(chatgpt.getByRole('listitem').last()).toContainText('same account and workspace')
     await expect(page.getByRole('link', { name: 'Open Claude Connectors' })).toHaveAttribute('href', /^https:\/\/claude\.ai\/customize\/connectors\b/)
+    const windowsDownload = page.getByRole('link', { name: 'Download Windows wizard' })
+    const packageUrl = await windowsDownload.getAttribute('href')
+    const windowsPackage = await context.request.get(new URL(packageUrl, issuer).href)
+    expect(windowsPackage.ok()).toBe(true)
+    expect(windowsPackage.headers()['content-disposition']).toContain('uam-onboarding-windows.zip')
+    const files = unzipSync(new Uint8Array(await windowsPackage.body()))
+    expect(Object.keys(files).sort()).toEqual(['Onboarding.Core.ps1', 'Start-UAM.cmd', 'UAM-Onboarding.ps1', 'seed-prompt.txt'])
+    expect(strFromU8(files['seed-prompt.txt'])).toContain('read_seed_receipt')
     await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: issuer })
     await page.getByRole('button', { name: 'Copy server URL' }).press('Enter')
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(`${issuer}/mcp`)
@@ -74,6 +83,13 @@ test('creates a vault and reaches client setup from the onboarding URL', async (
       await page.getByRole('button', { name: `Copy ${shell} command` }).press('Enter')
       await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(command)
     }
+    const seeding = page.getByRole('region', { name: 'Seed and verify' })
+    await seeding.getByRole('button', { name: 'Copy seed command' }).press('Enter')
+    const seedCommand = await page.evaluate(() => navigator.clipboard.readText())
+    expect(seedCommand).toMatch(/Seed run ID: [a-f0-9-]{36}/)
+    expect(seedCommand).toContain('The intended space ID is')
+    expect(seedCommand).toContain('read_seed_receipt')
+    expect(seedCommand).not.toContain('{{RUN_ID}}')
     const verification = page.getByRole('region', { name: 'Verify your connection' })
     const prompt = await verification.getByRole('textbox', { name: 'Read-only test prompt' }).inputValue()
     await verification.getByRole('button', { name: 'Copy test prompt' }).press('Enter')
@@ -82,6 +98,13 @@ test('creates a vault and reaches client setup from the onboarding URL', async (
     await expect(verification.getByRole('link', { name: 'Import memories' })).toBeVisible()
     await expect(verification.getByRole('link', { name: 'Memory instructions' })).toBeVisible()
     await expectAccessiblePage(page, 390)
+    await seeding.getByRole('link', { name: 'New command for another assistant' }).click()
+    await seeding.getByRole('button', { name: 'Copy seed command' }).press('Enter')
+    const nextSeed = await page.evaluate(() => navigator.clipboard.readText())
+    expect(nextSeed).not.toEqual(seedCommand)
+    await page.reload()
+    await seeding.getByRole('button', { name: 'Copy seed command' }).press('Enter')
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toEqual(nextSeed)
     await page.setViewportSize({ width: 1440, height: 900 })
     await expectAccessiblePage(page, 1440)
 

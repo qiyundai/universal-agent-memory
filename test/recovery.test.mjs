@@ -185,3 +185,53 @@ test('captures current import provenance and revision-linked review data', () =>
     db.close()
   }
 })
+
+test('restores seed receipts within retained scope and redacts records deleted since the backup', () => {
+  const fixture = makeFixture()
+  const key = archiveKey()
+  const source = randomUUID()
+  const deleted = randomUUID()
+  const backup = createRecoveryDatabase()
+  const current = createRecoveryDatabase()
+  const target = createRecoveryDatabase()
+  try {
+    for (const db of [backup, current]) {
+      fixtureDatabase(db, fixture)
+      insertNote(db, fixture, deleted, 'seeded-marker.md', 'An old seed claim.')
+      for (const [space, recordIds] of [[fixture.space, [fixture.stateId, deleted]], [fixture.privateSpace, [fixture.privateId]]]) {
+        const entryIds = recordIds.map((_, index) => String(index))
+        db.prepare(`INSERT INTO seed_batches (id, space_id, run_id, batch_id, source_hash, request_hash, entry_ids, created_at, writer_id)
+          VALUES (?, ?, 'run', 'first', ?, ?, ?, ?, ?)`)
+          .run(randomUUID(), space, '1'.repeat(64), '2'.repeat(64), JSON.stringify(entryIds), before, fixture.clients.owner.id)
+        for (const [index, record] of recordIds.entries()) {
+          db.prepare(`INSERT INTO seed_entries (space_id, run_id, entry_id, batch_id, request_hash, title, source, sources,
+            record_id, revision, status, created)
+            VALUES (?, 'run', ?, 'first', ?, 'Seeded fixture', 'Codex', ?, ?, 1, 'created', 1)`)
+            .run(space, entryIds[index], '3'.repeat(64), JSON.stringify([{ label: 'Fixture', url: 'https://example.invalid' }]), record)
+        }
+      }
+    }
+    current.prepare('DELETE FROM records WHERE id = ?').run(deleted)
+    current.prepare('DELETE FROM connection_spaces WHERE connection_id = ? AND space_id = ?')
+      .run(fixture.clients.owner.id, fixture.privateSpace)
+
+    const { statements } = prepareRecovery(snapshot(backup, key, source, before),
+      snapshot(current, key, source, after), key, randomUUID(), restored)
+    applyRecovery(target, statements)
+    const batches = target.prepare('SELECT space_id FROM seed_batches').all()
+    assert.deepEqual(batches.map(({ space_id }) => space_id), [fixture.space])
+    const receipts = target.prepare('SELECT title, source, sources, redacted FROM seed_entries ORDER BY entry_id').all()
+    assert.equal(receipts.length, 2)
+    assert.equal(receipts[0].source, 'Codex')
+    assert.equal(receipts[0].redacted, 0)
+    assert.equal(receipts[1].title, '')
+    assert.equal(receipts[1].source, '')
+    assert.equal(receipts[1].sources, '[]')
+    assert.equal(receipts[1].redacted, 1)
+    assert.equal(target.prepare('PRAGMA foreign_key_check').get(), undefined)
+  } finally {
+    backup.close()
+    current.close()
+    target.close()
+  }
+})

@@ -83,6 +83,13 @@ function applyOmissions(db) {
     DELETE FROM changes WHERE sequence IN (SELECT sequence FROM excluded_changes);
     DELETE FROM issues WHERE id IN (SELECT id FROM excluded_issues);
     DELETE FROM checkups WHERE space_id IN (SELECT id FROM excluded_spaces);
+    DELETE FROM seed_entries WHERE space_id IN (SELECT id FROM excluded_spaces);
+    DELETE FROM seed_batches WHERE space_id IN (SELECT id FROM excluded_spaces);
+    UPDATE seed_entries SET title = '', source = '', sources = '[]', association = NULL, redacted = 1
+    WHERE record_id IN (SELECT id FROM excluded_records)
+      OR json_extract(association, '$.record_id') IN (SELECT id FROM excluded_records);
+    UPDATE records SET seed_origin = json_remove(seed_origin, '$.conflict')
+    WHERE json_extract(seed_origin, '$.conflict.record_id') IN (SELECT id FROM excluded_records);
     DELETE FROM records WHERE id IN (SELECT id FROM excluded_records);
     DELETE FROM review_preferences WHERE space_id IN (SELECT id FROM excluded_spaces);
     DELETE FROM connection_spaces;

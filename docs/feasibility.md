@@ -24,6 +24,22 @@ Run this check for ChatGPT, Claude, and Codex with separate credentials for a fi
 
 On December 8, Codex CLI passed explicit discovery, ordinary recall, and the unrelated-request control using the onboarding Worker on loopback. A fresh write-scoped session saved a fictional decision as proposed. A separate read-only session recalled its content and proposed status. Both used the opt-in instructions with native memory disabled. Claude Code's expired OAuth session blocked its test before tool use. ChatGPT client validation requires an isolated hosted trial that the client can reach.
 
+#### Connector-only trial
+
+With the revised server guidance, Codex CLI `0.174.0-alpha.17` passed four fresh fictional chats with no global or project instructions and native memory disabled. A question about Harbor Sketch triggered `list_spaces`, `search_memory`, and `read_memory`. An arithmetic question triggered zero vault calls. A plain correction triggered `update_memory` without asking to save or remember anything. The vault recorded the existing note at revision 2, and a new read-only chat retrieved the corrected fact.
+
+A separate Codex chat ran the packaged seed command with two fictional facts available in the conversation. It submitted one batch, read the receipt, and read both saved records at their exact revision 1. Independent read-only calls confirmed both facts. The test exercised the upload and verification flow using the supplied chat context.
+
+Claude Code `2.1.312` stopped before its first tool call because its OAuth session had expired and could not be refreshed. ChatGPT still needs a separate hosted trial. These results cover Codex against the local Worker.
+
+Run the trial with an authenticated Codex home free of `AGENTS.md` and `AGENTS.override.md`. Set `UAM_TRIAL_CODEX_HOME` to that directory. The script starts a loopback Worker with disposable fictional records and writes tool traces and revision checks to `.generated/connector-trial-*/results.json`.
+
+```powershell
+npm run build
+node scripts/connector-trial.mjs --client codex --codex-home "$env:UAM_TRIAL_CODEX_HOME"
+node scripts/connector-trial.mjs --client codex --codex-home "$env:UAM_TRIAL_CODEX_HOME" --seed-only
+```
+
 After one-time project setup, use a normal phone brainstorming chat to settle a fictional decision. Ask Codex to work on the project in a fresh session and check that it uses the saved decision before working and records the outcome. Ask for the status in a new phone chat and verify that it uses the updated state. Check each revision in the vault. Track any tool confirmations and explicit save or recall commands. The handoff passes when ordinary project prompts trigger both recall and capture.
 
 For the form workflow, give Codex read-only access to an owner-approved fictional profile. Ask it to fill a sample form in a fresh session. Verify that it uses the relevant fields and can find the source for the registration number. Use an unrelated prompt as a control and verify zero profile access and zero vault writes.

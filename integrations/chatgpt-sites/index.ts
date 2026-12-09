@@ -1,4 +1,5 @@
 import { json, readBody, RequestTooLarge } from '../../src/http'
+import { memoryGuidance } from '../../src/memory-guidance'
 
 interface SiteBindings {
   VAULT_MCP_URL?: string
@@ -47,7 +48,10 @@ async function fetch(request: Request, env: SiteBindings): Promise<Response> {
     return json({
       jsonrpc: '2.0',
       id: message.id,
-      result: { supportedVersions: [protocol], capabilities: { tools: {} }, serverInfo: { name: siteName, version: '0.1.0' } },
+      result: {
+        supportedVersions: [protocol], capabilities: { tools: {} }, serverInfo: { name: siteName, version: '0.1.0' },
+        instructions: memoryGuidance,
+      },
     })
   }
   if (message.method !== 'tools/list' && message.method !== 'tools/call') {
