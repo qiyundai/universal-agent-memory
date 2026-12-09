@@ -226,7 +226,7 @@ test('keeps Cloudflare Access signup working when email sign-in is disabled', as
   assert.equal((await fetch('/auth/login')).status, 404)
   const approve = await signupApproval(fetch, '')
   assert.equal((await approve()).status, 303)
-  assert.deepEqual(await projects(database), [{ owner_email: friend, title: 'My Project' }])
+  assert.deepEqual(await projects(database), [{ owner_email: friend, title: 'Personal' }])
   assert.equal(await redeemed(database, friend), null)
 })
 
@@ -271,7 +271,7 @@ test('requires the requesting browser, consumes the code once, and resumes OAuth
   assert.equal(`${next.origin}${next.pathname}`, callback)
   assert.equal(next.searchParams.get('state'), 'email sign-in')
   assert.ok(next.searchParams.get('code'))
-  assert.deepEqual(await projects(database), [{ owner_email: friend, title: 'My Project' }])
+  assert.deepEqual(await projects(database), [{ owner_email: friend, title: 'Personal' }])
   assert.ok(await redeemed(database, friend))
 
   const logout = await form(fetch, '/auth/logout', {}, session)
@@ -302,7 +302,7 @@ test('rechecks the invitation at provisioning and shares redemption across web s
   const [signedUp, connected] = await Promise.all([signup(), oauth()])
   assert.equal(signedUp.status, 303)
   assert.ok([302, 403].includes(connected.status))
-  assert.deepEqual(await projects(database), [{ owner_email: friend, title: 'My Project' }])
+  assert.deepEqual(await projects(database), [{ owner_email: friend, title: 'Personal' }])
   assert.ok(await redeemed(database, friend))
 })
 

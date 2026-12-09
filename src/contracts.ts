@@ -18,9 +18,9 @@ export const sources = z.array(sourceReference).max(12)
 export const title = z.string().trim().min(1).max(160)
 export const projectTitleLimit = 160
 export const projectTitle = z.string().trim()
-  .min(1, 'Enter a project name.')
+  .min(1, 'Enter a memory space name.')
   .max(projectTitleLimit, `Use ${projectTitleLimit} characters or fewer.`)
-  .refine((name) => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(name), 'Use a single line for the project name.')
+  .refine((name) => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(name), 'Use a single line for the memory space name.')
 export const markdown = z.string().max(24_000)
 export const shortText = z.string().trim().min(1).max(400)
 

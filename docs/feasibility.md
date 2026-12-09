@@ -20,6 +20,8 @@ The next acceptance gate is a hosted trial with fictional data. Build the Sites 
 
 ### Automatic handoff
 
+Run this check for ChatGPT, Claude, and Codex with separate credentials for a fictional space. Where supported, turn off native memory in the test account and use fresh sessions. First use the **Connect UAM** test prompt to verify explicit discovery. Then ask ordinary questions without naming UAM and check tool traces, read revisions, and written revisions separately from the assistant's answers. Record the client, setup instructions used, native memory setting, and any required confirmations. An unrelated prompt should cause zero vault calls. Report unavailable client or memory settings separately from tested outcomes.
+
 After one-time project setup, use a normal phone brainstorming chat to settle a fictional decision. Ask Codex to work on the project in a fresh session and check that it uses the saved decision before working and records the outcome. Ask for the status in a new phone chat and verify that it uses the updated state. Check each revision in the vault. Track any tool confirmations and explicit save or recall commands. The handoff passes when ordinary project prompts trigger both recall and capture.
 
 For the form workflow, give Codex read-only access to an owner-approved fictional profile. Ask it to fill a sample form in a fresh session. Verify that it uses the relevant fields and can find the source for the registration number. Use an unrelated prompt as a control and verify zero profile access and zero vault writes.

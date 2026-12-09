@@ -342,7 +342,7 @@ test('gives a first-time Access user a private starting project', async () => {
   `).bind(ownerEmail).all()
   assert.equal(projects.length, 1)
   const [project] = projects
-  assert.equal(project.title, 'My Project')
+  assert.equal(project.title, 'Personal')
   assert.deepEqual((await toolResult(tokens.access_token, 'list_spaces')).spaces.map(({ id }) => id), [project.id])
   assert.equal((await toolResult(tokens.access_token, 'read_memory', { record_id: fixture.stateId })).code, 'not_found')
 })
