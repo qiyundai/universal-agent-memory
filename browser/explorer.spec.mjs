@@ -9,6 +9,7 @@ import { fixtureSql, makeFixture } from '../scripts/fixture.mjs'
 const fixture = makeFixture()
 let emulator
 let base
+let browserClientNumber = 0
 
 test.beforeAll(async () => {
   emulator = new Miniflare(convertV4MiniflareOptions({
@@ -45,6 +46,11 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   await emulator?.dispose()
+})
+
+test.beforeEach(async ({ context }) => {
+  browserClientNumber += 1
+  await context.setExtraHTTPHeaders({ 'CF-Connecting-IP': `2001:db8::${browserClientNumber.toString(16)}` })
 })
 
 async function ownerLogin(page, token = fixture.clients.owner.token, spaceTitle = 'Harbor Sketch') {
