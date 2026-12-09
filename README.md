@@ -8,7 +8,7 @@ For an OAuth-enabled deployment, add the same `https://<vault-host>/mcp` URL in 
 
 On Windows, download the wizard from **Connect UAM** for setup with detected clients. After granting **Read and write**, use **Copy seed command** in a fresh chat to save durable memories from sources the assistant can access and verify the saved records. Retrying a batch uses the same run and batch IDs. The assistant reports unresolved conflicts and coverage limits. There is a separate test prompt for read-only connections and a reviewed file upload under **Import memories**.
 
-UAM sends recall and write-back guidance over MCP. **Connections → Memory instructions** offers an optional space-specific block for clients that benefit from project guidance. [Codex project instructions](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Claude Code project instructions](https://code.claude.com/docs/en/memory)
+UAM provides recall and write-back guidance in its MCP server instructions when the assistant connects.
 
 To enable OAuth on the Worker, create a Cloudflare KV namespace and bind it as `OAUTH_KV`. Set `OAUTH_ISSUER` to the exact HTTPS origin of the deployment, such as `https://vault.example.com`, and disable `TRIAL_MODE`. Clients use automatic registration (DCR) by default. Set `OAUTH_CIMD` to `enabled` only after verifying the deployed Worker can fetch the target clients’ metadata documents. The `global_fetch_strictly_public` compatibility flag enables that lookup. The same `/mcp` endpoint accepts existing project keys.
 

@@ -16,7 +16,7 @@ import { importResult, importReview, importUpload } from './imports'
 import { connectPage, signupPage } from './onboarding'
 import { windowsDownload, windowsDownloadPath } from './windows-download'
 import {
-  connectionsPage, detail, document, editor, exportPage, html, loginPage, memoryInstructionsPage, newSpacePage, recordList, renameProjectPage, reviewPage, revisionPage, shell,
+  connectionsPage, detail, document, editor, exportPage, html, loginPage, newSpacePage, recordList, renameProjectPage, reviewPage, revisionPage, shell,
   vaultUrl, type SignOut, type VaultPage,
 } from './views'
 import tokensCss from './tokens.css'
@@ -256,8 +256,7 @@ async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, endpoint
       content: importUpload(space.id, vault.principal.spaces) }, signOut)
   }
   if (view === 'instructions') {
-    return workspacePage(owner, space.id, { view: 'instructions', title: 'Memory instructions',
-      content: memoryInstructionsPage(space.id, space.title) }, signOut)
+    return redirect(vaultUrl({ space: space.id, view: 'connections' }))
   }
   if (view === 'export') {
     return workspacePage(owner, space.id, { view: 'export', title: 'Export options',

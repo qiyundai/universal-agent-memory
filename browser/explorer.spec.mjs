@@ -136,21 +136,18 @@ test('searches the current space from a keyboard shortcut', async ({ page }) => 
   await expect(library.getByRole('link', { name: /Harbor Sketch state/ })).toHaveCount(0)
 })
 
-test('copies instructions for the selected project without credentials', async ({ page, context }) => {
+test('opens Connections and redirects old instruction links to the same space', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
-  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: base.origin })
   await ownerLogin(page)
   await page.getByLabel('Spaces and vault tools').click()
   await page.getByRole('link', { name: 'Connections' }).click()
-  await page.getByRole('link', { name: 'Memory instructions' }).click()
-  const instructions = page.getByRole('textbox', { name: 'Instructions for Harbor Sketch' })
-  const text = await instructions.inputValue()
-  expect(text).toContain(fixture.space)
-  expect(text).not.toContain(fixture.clients.owner.token)
+  const connections = page.getByRole('heading', { name: 'Connections', exact: true })
+  await expect(connections).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Memory instructions' })).toHaveCount(0)
+  await page.goto(new URL(`/vault?space=${fixture.space}&view=instructions`, base).href)
+  await expect(page).toHaveURL(new URL(`/vault?space=${fixture.space}&view=connections`, base).href)
+  await expect(connections).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
-  await page.getByRole('button', { name: 'Copy memory instructions' }).press('Enter')
-  await expect(page.getByRole('status')).toHaveText('Copied')
-  await expect.poll(() => page.evaluate(async () => (await navigator.clipboard.readText()).replaceAll('\r\n', '\n'))).toBe(text)
 })
 
 test('edits, restores, exports, and deletes the same canonical Markdown', async ({ page }) => {
