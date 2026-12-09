@@ -1,9 +1,9 @@
 import { VaultError } from './contracts'
+import { markdownPassages } from './markdown'
+import { searchWords } from './search'
 import type { Vault } from './vault'
 
-export async function relatedRecords(db: D1Database, spaceId: string, recordIds: string[], limit = 5) {
-  if (recordIds.length === 0) return []
-  const { results } = await db.prepare(`
+const candidateEdges = `
     WITH seeds AS (
       SELECT id FROM records
       WHERE space_id = ?1 AND id IN (SELECT value FROM json_each(?2))
@@ -33,7 +33,12 @@ export async function relatedRecords(db: D1Database, spaceId: string, recordIds:
         WHERE e.space_id = ?1 AND e.status = 'accepted'
         ORDER BY e.target_id, e.source_id, e.kind LIMIT 80
       )
-    ), ranked AS (
+    )`
+
+export async function relatedRecords(db: D1Database, spaceId: string, recordIds: string[], limit = 5) {
+  if (recordIds.length === 0) return []
+  const { results } = await db.prepare(`
+    ${candidateEdges}, ranked AS (
       SELECT r.id, r.path, r.title, r.type, r.status, r.revision, r.updated_at,
              c.seed_id, c.kind, c.direction, c.evidence, c.priority,
              ROW_NUMBER() OVER (PARTITION BY r.id ORDER BY c.priority, c.seed_id, c.kind) AS choice
@@ -47,6 +52,79 @@ export async function relatedRecords(db: D1Database, spaceId: string, recordIds:
     LIMIT ?3
   `).bind(spaceId, JSON.stringify(recordIds), limit).all()
   return results
+}
+
+type RelatedEdge = {
+  id: string
+  path: string
+  title: string
+  type: string
+  status: string
+  revision: number
+  seed_id: string
+  kind: string
+  direction: 'outgoing' | 'incoming'
+  evidence: string
+}
+
+function passageExcerpt(text: string, terms: string[]): string {
+  const passage = text.trim().replace(/\s+/gu, ' ')
+  if (passage.length <= 400) return passage
+  let start = 0
+  for (const token of passage.matchAll(/[\p{L}\p{N}]+/gu)) {
+    if (!searchWords(token[0]).some((word) => terms.includes(word))) continue
+    start = Math.max(0, token.index - 80)
+    break
+  }
+  const end = start + 396
+  return (start ? '… ' : '') + passage.slice(start, end).trim() + (end < passage.length ? ' …' : '')
+}
+
+export async function queryRelatedRecords(db: D1Database, spaceId: string, seedIds: string[],
+  directIds: string[], terms: string[]) {
+  if (seedIds.length === 0 || terms.length === 0) return []
+  const { results: edges } = await db.prepare(`
+    ${candidateEdges}
+    SELECT r.id, r.path, r.title, r.type, r.status, r.revision,
+           c.seed_id, c.kind, c.direction, c.evidence
+    FROM candidates c JOIN records r ON r.id = c.candidate_id AND r.space_id = ?1
+    WHERE r.status NOT IN ('archived', 'superseded') AND r.id NOT IN (SELECT value FROM json_each(?3))
+    ORDER BY c.priority, r.updated_at DESC, r.id, c.seed_id, c.kind, c.direction, c.evidence
+  `).bind(spaceId, JSON.stringify(seedIds), JSON.stringify(directIds)).all<RelatedEdge>()
+  if (edges.length === 0) return []
+
+  const candidateIds = [...new Set(edges.map(({ id }) => id))]
+  const match = `space_id:"${spaceId}" AND markdown:(${terms.map((term) => `"${term}"`).join(' AND ')})`
+  const { results: notes } = await db.prepare(`
+    SELECT r.id, r.path, r.markdown FROM records r
+    WHERE r.space_id = ?1 AND r.id IN (SELECT value FROM json_each(?2))
+    UNION ALL
+    SELECT r.id, r.path, r.markdown FROM memory_fts JOIN records r ON r.rowid = memory_fts.rowid
+    WHERE r.space_id = ?1 AND r.id IN (SELECT value FROM json_each(?3)) AND memory_fts MATCH ?4
+  `).bind(spaceId, JSON.stringify(seedIds), JSON.stringify(candidateIds), match)
+    .all<{ id: string; path: string; markdown: string }>()
+
+  const words = terms.flatMap(searchWords)
+  function matches(text: string) {
+    const present = new Set(searchWords(text))
+    return words.every((word) => present.has(word))
+  }
+  const passages = new Map(notes.map((note) =>
+    [note.id, markdownPassages(note.markdown, note.path).filter(({ text }) => matches(text))]))
+  const related = new Map<string, RelatedEdge & { matched_passage: string }>()
+  for (const edge of edges) {
+    if (related.has(edge.id)) continue
+    const sourceId = edge.direction === 'outgoing' ? edge.seed_id : edge.id
+    const targetPath = edge.evidence.toLowerCase()
+    const edgeMatch = edge.kind === 'links_to'
+      ? passages.get(sourceId)?.find(({ paths }) => paths.some((path) => path.toLowerCase() === targetPath))?.text
+      : matches(edge.evidence) ? edge.evidence : undefined
+    const passage = edgeMatch ?? [edge.title, edge.path].find(matches) ?? passages.get(edge.id)?.[0]?.text
+    if (!passage) continue
+    related.set(edge.id, { ...edge, matched_passage: passageExcerpt(passage, words) })
+    if (related.size === 5) break
+  }
+  return [...related.values()]
 }
 
 export async function proposeRelationship(db: D1Database, input: {

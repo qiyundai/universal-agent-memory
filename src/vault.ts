@@ -1,9 +1,10 @@
 import { z } from 'zod'
 import { recordId, recordPath, VaultError } from './contracts'
 import type { createRecord, recordPatch, sourceReference } from './contracts'
-import { relatedRecords } from './graph'
+import { queryRelatedRecords } from './graph'
 import type { ImportOrigin, ImportPreview, ReviewedImport } from './imports'
 import { linkedPaths } from './markdown'
+import { searchMatches, searchTerms } from './search'
 
 type Connection = {
   id: string
@@ -280,7 +281,7 @@ export class Vault {
 
   async search(spaceId: string, query: string, limit: number, includeRelated = true) {
     requireSpace(this.principal, spaceId)
-    const terms = (query.match(/[\p{L}\p{N}]+/gu) ?? []).slice(0, 12)
+    const terms = searchTerms(query)
     if (!terms.length) {
       const { results } = await this.db.prepare(`
         SELECT id, path, title, type, status, revision, updated_at, substr(markdown, 1, 240) AS excerpt
@@ -291,20 +292,11 @@ export class Vault {
       `).bind(spaceId, limit).all()
       return { records: results, related: [] }
     }
-    const match = `space_id:"${spaceId}" AND {title path markdown}:(${terms.map((term) => `"${term}"`).join(' AND ')})`
-    const { results } = await this.db.prepare(`
-      SELECT r.id, r.path, r.title, r.type, r.status, r.revision, r.updated_at,
-             snippet(memory_fts, 3, '', '', ' … ', 24) AS excerpt
-      FROM memory_fts
-      JOIN records r ON r.rowid = memory_fts.rowid
-      WHERE memory_fts MATCH ? AND r.space_id = ? AND r.status NOT IN ('archived', 'superseded')
-      ORDER BY (lower(r.title) = lower(?)) DESC, r.updated_at DESC, r.id
-      LIMIT ?
-    `).bind(match, spaceId, query, limit).all<{ id: string }>()
-    const related = includeRelated
-      ? await relatedRecords(this.db, spaceId, results.slice(0, 5).map((record) => record.id))
-      : []
-    return { records: results, related }
+    const { records, partial } = await searchMatches(this.db, spaceId, query, terms, limit)
+    if (partial) return { records, related: [], match_mode: 'partial' }
+    const ids = records.map((record) => record.id)
+    const related = includeRelated ? await queryRelatedRecords(this.db, spaceId, ids.slice(0, 5), ids, terms) : []
+    return { records, related }
   }
 
   async read(id: string, revision?: number) {
