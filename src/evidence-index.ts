@@ -7,13 +7,19 @@ export type EvidenceEnvironment = {
   UAM_VECTORS?: {
     query(vector: number[], options: { namespace: string; topK: number }): Promise<{ matches: { id: string; score: number }[] }>
     upsert(vectors: { id: string; namespace: string; values: number[] }[]): Promise<unknown>
+    getByIds(ids: string[]): Promise<{ id: string; namespace?: string }[]>
     deleteByIds(ids: string[]): Promise<unknown>
   }
 }
 
-type Job = { space_id: string; record_id: string; revision: number; attempts: number; lease: string }
+type Job = { space_id: string; record_id: string; revision: number; attempts: number; lease: string; submitted_at: number | null }
+type IndexPassage = Offsets & { id: string; text: string }
+type VectorIndex = NonNullable<EvidenceEnvironment['UAM_VECTORS']>
 export type Offsets = { start: number; end: number }
 export const encoder = new TextEncoder()
+const embeddingBatchSize = 16
+const visibilityPollMs = 30_000
+const resubmitAfterMs = 15 * 60_000
 
 export function pilotVaults(env: EvidenceEnvironment): string[] {
   return (env.UAM_PILOT_VAULTS ?? '').split(',').map((id) => id.trim().toLowerCase())
@@ -76,9 +82,9 @@ async function queueBackfill(db: D1Database, scopes: string[]) {
     const lastId = batch.results.at(-1)?.id
     await db.batch([
       db.prepare(`
-        INSERT OR IGNORE INTO evidence_index_jobs (space_id, record_id, revision)
-        SELECT space_id, id, revision FROM records WHERE space_id = ? AND id > ? AND id <= ?
-      `).bind(space_id, cursor ?? '', lastId ?? ''),
+        INSERT OR IGNORE INTO evidence_index_jobs (space_id, record_id, revision, available_at)
+        SELECT space_id, id, revision, ? FROM records WHERE space_id = ? AND id > ? AND id <= ?
+      `).bind(Date.now(), space_id, cursor ?? '', lastId ?? ''),
       db.prepare(`
         UPDATE evidence_index_spaces SET cursor = ?, backfill_done = ?
         WHERE space_id = ? AND cursor IS ?
@@ -87,57 +93,110 @@ async function queueBackfill(db: D1Database, scopes: string[]) {
   }
 }
 
+async function queueUnconfirmedPassages(db: D1Database, scopes: string[]) {
+  const now = Date.now()
+  await db.prepare(`
+    INSERT OR IGNORE INTO evidence_index_jobs (space_id, record_id, revision, available_at, submitted_at)
+    SELECT DISTINCT p.space_id, p.record_id, p.revision, ?1, ?1
+    FROM evidence_passages p
+    JOIN records r ON r.id = p.record_id AND r.space_id = p.space_id AND r.revision = p.revision
+    JOIN spaces s ON s.id = p.space_id
+    WHERE p.materialized_at IS NULL AND r.status NOT IN ('archived', 'superseded')
+      AND s.vault_id IN (SELECT value FROM json_each(?2))
+      AND NOT EXISTS (SELECT 1 FROM evidence_index_jobs j WHERE j.space_id = p.space_id AND j.record_id = p.record_id)
+    LIMIT 300
+  `).bind(now, JSON.stringify(scopes)).run()
+}
+
 const currentJob = `EXISTS (SELECT 1 FROM evidence_index_jobs
   WHERE space_id = ?1 AND record_id = ?2 AND revision = ?3 AND lease = ?4)`
 
-async function processJob(db: D1Database, env: EvidenceEnvironment, job: Job) {
-  const { space_id, record_id, revision, lease } = job
-  const key = [space_id, record_id, revision, lease] as const
-  const vectors = env.UAM_VECTORS
-  if (!vectors) return
-  const note = await db.prepare(`
-    SELECT title, markdown FROM records WHERE id = ? AND space_id = ? AND revision = ?
-    AND status NOT IN ('archived', 'superseded')
-  `).bind(record_id, space_id, revision).first<{ title: string; markdown: string }>()
+async function missingPassages(vectors: VectorIndex, space: string, passages: IndexPassage[]) {
+  const missing: IndexPassage[] = []
+  for (let offset = 0; offset < passages.length; offset += embeddingBatchSize) {
+    const batch = passages.slice(offset, offset + embeddingBatchSize)
+    const visible = new Set((await vectors.getByIds(batch.map(({ id }) => id)))
+      .filter(({ namespace }) => !namespace || namespace === space).map(({ id }) => id))
+    missing.push(...batch.filter(({ id }) => !visible.has(id)))
+  }
+  return missing
+}
+
+async function publishPassages(db: D1Database, vectors: VectorIndex, key: readonly [string, string, number, string], passages: IndexPassage[]) {
   const previous = await db.prepare(`
-    SELECT id FROM evidence_passages WHERE space_id = ? AND record_id = ? AND revision <> ?
-  `).bind(space_id, record_id, revision).all<{ id: string }>()
-  const passages = await Promise.all((note ? passageOffsets(note.markdown) : []).map(async ({ start, end }) => ({
-    id: await hashToken(JSON.stringify([space_id, record_id, revision, start, end])),
-    text: note?.markdown.slice(start, end) ?? '', start, end,
-  })))
+    SELECT id FROM evidence_passages
+    WHERE space_id = ?1 AND record_id = ?2 AND revision <= abs(?3) - ?5 AND ${currentJob}
+  `).bind(...key, Number(passages.length > 0)).all<{ id: string }>()
+  if (previous.results.length) await vectors.deleteByIds(previous.results.map(({ id }) => id))
+  await db.batch([
+    db.prepare(`
+      DELETE FROM evidence_passages WHERE space_id = ?1 AND record_id = ?2 AND revision <= abs(?3) AND ${currentJob}
+    `).bind(...key),
+    db.prepare(`
+      INSERT INTO evidence_passages (id, space_id, record_id, revision, start_offset, end_offset, materialized_at)
+      SELECT json_extract(value, '$.id'), ?1, ?2, ?3, json_extract(value, '$.start'), json_extract(value, '$.end'), ?6
+      FROM json_each(?5) WHERE ${currentJob}
+    `).bind(...key, JSON.stringify(passages.map(({ id, start, end }) => ({ id, start, end }))), Date.now()),
+    db.prepare(`
+      INSERT INTO evidence_fts (rowid, space_id, title, body)
+      SELECT p.rowid, ?1, r.title, json_extract(j.value, '$.text')
+      FROM json_each(?5) j JOIN evidence_passages p ON p.id = json_extract(j.value, '$.id')
+      JOIN records r ON r.id = ?2 AND r.space_id = ?1 AND r.revision = ?3
+      WHERE ${currentJob}
+    `).bind(...key, JSON.stringify(passages)),
+    db.prepare(`
+      DELETE FROM evidence_index_jobs WHERE space_id = ?1 AND record_id = ?2 AND revision = ?3 AND lease = ?4
+    `).bind(...key),
+  ])
+}
+
+async function processJob(db: D1Database, env: EvidenceEnvironment, vectors: VectorIndex, job: Job) {
+  const { space_id, record_id, revision, lease, submitted_at } = job
+  const key = [space_id, record_id, revision, lease] as const
   try {
-    for (let offset = 0; offset < passages.length; offset += 16) {
-      const batch = passages.slice(offset, offset + 16)
-      const values = await embedEvidence(env, batch.map(({ text }) => `${note?.title}\n${text}`))
-      await vectors.upsert(batch.map(({ id }, index) => ({ id, namespace: space_id, values: values[index]! })))
-    }
-    if (previous.results.length) await vectors.deleteByIds(previous.results.map(({ id }) => id))
-    const [, ...rest] = await db.batch([
-      db.prepare(`
-        DELETE FROM evidence_passages WHERE space_id = ?1 AND record_id = ?2 AND ${currentJob}
-      `).bind(...key),
-      db.prepare(`
-        INSERT INTO evidence_passages (id, space_id, record_id, revision, start_offset, end_offset)
+    const note = await db.prepare(`
+      SELECT title, markdown FROM records WHERE id = ? AND space_id = ? AND revision = ?
+      AND status NOT IN ('archived', 'superseded')
+    `).bind(record_id, space_id, revision).first<{ title: string; markdown: string }>()
+    const passages = note ? await Promise.all(passageOffsets(note.markdown).map(async ({ start, end }) => ({
+      id: await hashToken(JSON.stringify([space_id, record_id, revision, start, end])),
+      text: note.markdown.slice(start, end), start, end,
+    }))) : []
+    let missing = submitted_at === null ? passages : await missingPassages(vectors, space_id, passages)
+    if (note && missing.length && (submitted_at === null || Date.now() - submitted_at >= resubmitAfterMs)) {
+      const entries: Parameters<VectorIndex['upsert']>[0] = []
+      for (let offset = 0; offset < missing.length; offset += embeddingBatchSize) {
+        const batch = missing.slice(offset, offset + embeddingBatchSize)
+        const values = await embedEvidence(env, batch.map(({ text }) => `${note.title}\n${text}`))
+        entries.push(...batch.map(({ id }, index) => ({ id, namespace: space_id, values: values[index]! })))
+      }
+      await db.prepare(`
+        INSERT OR IGNORE INTO evidence_passages (id, space_id, record_id, revision, start_offset, end_offset)
         SELECT json_extract(value, '$.id'), ?1, ?2, ?3, json_extract(value, '$.start'), json_extract(value, '$.end')
         FROM json_each(?5) WHERE ${currentJob}
-      `).bind(...key, JSON.stringify(passages.map(({ id, start, end }) => ({ id, start, end })))),
-      db.prepare(`
-        INSERT INTO evidence_fts (rowid, space_id, title, body)
-        SELECT p.rowid, ?1, r.title, json_extract(j.value, '$.text')
-        FROM json_each(?5) j JOIN evidence_passages p ON p.id = json_extract(j.value, '$.id')
-        JOIN records r ON r.id = ?2 AND r.revision = ?3
-        WHERE ${currentJob}
-      `).bind(...key, JSON.stringify(passages)),
-      db.prepare(`
-        DELETE FROM evidence_index_jobs WHERE space_id = ?1 AND record_id = ?2 AND revision = ?3 AND lease = ?4
-      `).bind(...key),
-    ])
-    if (!rest.at(-1)?.meta.changes && passages.length) {
-      const current = await db.prepare('SELECT revision FROM records WHERE space_id = ? AND id = ?')
-        .bind(space_id, record_id).first<number>('revision')
-      if (current !== revision) await vectors.deleteByIds(passages.map(({ id }) => id))
+      `).bind(...key, JSON.stringify(missing.map(({ id, start, end }) => ({ id, start, end })))).run()
+      if (!(await db.prepare(`SELECT 1 WHERE ${currentJob}`).bind(...key).first())) return
+      await vectors.upsert(entries)
+      const acknowledged = await db.prepare(`
+        UPDATE evidence_index_jobs SET submitted_at = ?5
+        WHERE space_id = ?1 AND record_id = ?2 AND revision = ?3 AND lease = ?4
+      `).bind(...key, Date.now()).run()
+      if (!acknowledged.meta.changes) {
+        const current = await db.prepare('SELECT revision FROM records WHERE space_id = ? AND id = ?')
+          .bind(space_id, record_id).first<number>('revision')
+        if (current !== revision) await vectors.deleteByIds(entries.map(({ id }) => id))
+        return
+      }
+      missing = await missingPassages(vectors, space_id, missing)
     }
+    if (missing.length) {
+      await db.prepare(`
+        UPDATE evidence_index_jobs SET available_at = ?5, lease = NULL, attempts = 0
+        WHERE space_id = ?1 AND record_id = ?2 AND revision = ?3 AND lease = ?4
+      `).bind(...key, Date.now() + visibilityPollMs).run()
+      return
+    }
+    await publishPassages(db, vectors, key, passages)
   } catch {
     const wait = Math.min(3600, 20 * 2 ** Math.min(job.attempts, 8))
     await db.prepare(`
@@ -150,8 +209,10 @@ async function processJob(db: D1Database, env: EvidenceEnvironment, job: Job) {
 
 export async function evidenceIndexTick(db: D1Database, env: EvidenceEnvironment) {
   const scopes = pilotVaults(env)
-  if (!env.UAM_EMBEDDINGS || !env.UAM_VECTORS || !scopes.length) return
+  const vectors = env.UAM_VECTORS
+  if (!env.UAM_EMBEDDINGS || !vectors || !scopes.length) return
   await queueBackfill(db, scopes)
+  await queueUnconfirmedPassages(db, scopes)
   const configured = Number(env.UAM_INDEX_JOBS_PER_TICK ?? '8')
   const batchSize = Number.isSafeInteger(configured) ? Math.max(1, Math.min(configured, 64)) : 8
   const now = Date.now()
@@ -163,9 +224,9 @@ export async function evidenceIndexTick(db: D1Database, env: EvidenceEnvironment
       WHERE j.available_at <= ? AND s.vault_id IN (SELECT value FROM json_each(?))
       ORDER BY j.available_at, j.space_id, j.record_id LIMIT ?
     )
-    RETURNING space_id, record_id, revision, attempts, lease
+    RETURNING space_id, record_id, revision, attempts, lease, submitted_at
   `).bind(crypto.randomUUID(), now + 900_000, now, JSON.stringify(scopes), batchSize).all<Job>()
   for (let start = 0; start < results.length; start += 8) {
-    await Promise.all(results.slice(start, start + 8).map((job) => processJob(db, env, job)))
+    await Promise.all(results.slice(start, start + 8).map((job) => processJob(db, env, vectors, job)))
   }
 }
