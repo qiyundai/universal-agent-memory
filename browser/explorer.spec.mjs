@@ -136,8 +136,9 @@ test('searches the current space from a keyboard shortcut', async ({ page }) => 
   await expect(library.getByRole('link', { name: /Harbor Sketch state/ })).toHaveCount(0)
 })
 
-test('opens Connections and redirects old instruction links to the same space', async ({ page }) => {
+test('opens Connections in the selected space and shows a new agent key once', async ({ page, context }) => {
   await page.setViewportSize({ width: 390, height: 844 })
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: base.origin })
   await ownerLogin(page)
   await page.getByLabel('Spaces and vault tools').click()
   await page.getByRole('link', { name: 'Connections' }).click()
@@ -145,9 +146,46 @@ test('opens Connections and redirects old instruction links to the same space', 
   await expect(connections).toBeVisible()
   await expect(page.getByRole('link', { name: 'Memory instructions' })).toHaveCount(0)
   await page.goto(new URL(`/vault?space=${fixture.space}&view=instructions`, base).href)
-  await expect(page).toHaveURL(new URL(`/vault?space=${fixture.space}&view=connections`, base).href)
+  const connectionsUrl = new URL(`/vault?space=${fixture.space}&view=connections`, base).href
+  await expect(page).toHaveURL(connectionsUrl)
   await expect(connections).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+
+  await expect(page.getByRole('heading', { name: 'Create an agent key' })).toBeVisible()
+  const guideSummary = page.locator('summary').filter({ hasText: /^How to use an agent key$/ })
+  const guide = guideSummary.locator('..')
+  const endpoint = guide.getByLabel('MCP server URL', { exact: true })
+  await expect(endpoint).toBeHidden()
+  await guideSummary.press('Enter')
+  await expect(endpoint).toBeVisible()
+  await expect(endpoint).not.toBeEditable()
+  await expect(endpoint).toHaveValue(`${base.origin}/mcp`)
+  await expect(guide).toContainText('Authorization: Bearer')
+  await expect(guide).toContainText('API key')
+  await expect(guide).toContainText('UAM_AGENT_KEY')
+  await guide.getByRole('button', { name: 'Copy server URL' }).press('Enter')
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(`${base.origin}/mcp`)
+  await page.setViewportSize({ width: 320, height: 720 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
+
+  await page.getByLabel(/^(Agent )?name$/i).fill('Browser test agent')
+  await page.getByLabel('Access', { exact: true }).selectOption('write')
+  await page.getByRole('button', { name: 'Create key', exact: true }).press('Enter')
+  const issuedKey = page.getByLabel('Agent key', { exact: true })
+  await expect(issuedKey).toBeVisible()
+  await expect(issuedKey).not.toBeEditable()
+  const key = await issuedKey.inputValue()
+  expect(key).toMatch(/^uam_[a-zA-Z0-9_-]{43}$/)
+  await expect(endpoint).toBeVisible()
+  expect(await guide.evaluate((element, value) => element.outerHTML.includes(value), key)).toBe(false)
+  await page.getByRole('button', { name: 'Copy agent key', exact: true }).press('Enter')
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(key)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
+
+  await page.goto(connectionsUrl)
+  await expect(page.getByText('Browser test agent', { exact: true })).toBeVisible()
+  await expect(issuedKey).toHaveCount(0)
+  expect((await page.content()).includes(key)).toBe(false)
 })
 
 test('edits, restores, exports, and deletes the same canonical Markdown', async ({ page }) => {

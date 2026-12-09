@@ -119,7 +119,11 @@ test('creates a vault and reaches client setup from the onboarding URL', async (
     await guidedSetup.press('Enter')
     await expect(guidedPrompt).toBeHidden()
 
-    await page.locator('summary').filter({ hasText: /^Manual setup$/ }).press('Enter')
+    const manualSetup = page.locator('summary').filter({ hasText: /^Manual setup$/ })
+    const keySetup = page.getByRole('link', { name: 'Set up with an agent key', exact: true })
+    await manualSetup.press('Enter')
+    await expect(keySetup).toBeVisible()
+    await expect(keySetup).toHaveAttribute('href', `/vault?space=${selectedSpace}&view=connections#create-agent-key`)
     await expect(page.getByLabel('MCP server URL')).toBeVisible()
     await expect(page.getByLabel('MCP server URL')).toHaveValue(`${issuer}/mcp`)
     await page.getByRole('button', { name: 'Copy server URL' }).press('Enter')
@@ -178,6 +182,13 @@ test('creates a vault and reaches client setup from the onboarding URL', async (
     await page.evaluate(() => navigator.clipboard.writeText(''))
     await copySeed.press('Enter')
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toEqual(nextSeed)
+    await expectAccessiblePage(page, 1440)
+
+    await manualSetup.press('Enter')
+    await keySetup.press('Enter')
+    await expect(page).toHaveURL(`${issuer}/vault?space=${selectedSpace}&view=connections#create-agent-key`)
+    await expect(page.getByRole('heading', { name: 'Create an agent key' })).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Connect with OAuth' })).toHaveAttribute('href', `/vault?space=${selectedSpace}&view=connect`)
     await expectAccessiblePage(page, 1440)
 
     await page.goto(issuer)

@@ -17,7 +17,7 @@ import { connectPage, signupPage } from './onboarding'
 import { windowsDownload, windowsDownloadPath } from './windows-download'
 import {
   connectionsPage, detail, document, editor, exportPage, html, loginPage, newSpacePage, recordList, renameProjectPage, reviewPage, revisionPage, shell,
-  vaultUrl, type SignOut, type VaultPage,
+  vaultUrl, type ConnectionSetup, type SignOut, type VaultPage,
 } from './views'
 import tokensCss from './tokens.css'
 import explorerCss from './explorer.css'
@@ -136,7 +136,7 @@ async function saveImport(request: Request, owner: OwnerVault, signOut: SignOut)
     content: importResult(space, records, skipped) }, signOut)
 }
 
-async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut, oauth: boolean) {
+async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut, connectionSetup: ConnectionSetup) {
   const { vault } = owner
   const fields = new URLSearchParams(await readBody(request, 200_000))
   const space = recordId.parse(fields.get('space'))
@@ -183,7 +183,7 @@ async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut
     const access = z.enum(['read', 'write']).parse(fields.get('access'))
     const token = await owner.createConnection(space, label, access)
     return workspacePage(owner, space, { view: 'connections', title: 'Connections',
-      content: connectionsPage(space, await owner.connections(space), token, oauth) }, signOut)
+      content: connectionsPage(space, await owner.connections(space), connectionSetup, token) }, signOut)
   }
   if (intent === 'revoke_connection') {
     await owner.revokeConnection(space, recordId.parse(fields.get('connection')))
@@ -240,7 +240,7 @@ async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut
   return redirect(location)
 }
 
-async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, endpoint: string | null) {
+async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, connectionSetup: ConnectionSetup) {
   const { vault } = owner
   const params = url.searchParams
   const spaceId = params.get('space') ?? vault.principal.personalSpaceId ?? vault.principal.spaces[0]?.id ?? ''
@@ -283,7 +283,7 @@ async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, endpoint
   }
   if (view === 'connections') {
     return workspacePage(owner, space.id, { view: 'connections', title: 'Connections',
-      content: connectionsPage(space.id, await owner.connections(space.id), undefined, Boolean(endpoint)) }, signOut)
+      content: connectionsPage(space.id, await owner.connections(space.id), connectionSetup) }, signOut)
   }
   const folder = (params.get('folder') ?? '').slice(0, 240)
   if (view === 'new') return workspacePage(owner, space.id, { view: 'files', title: 'New note', folder,
@@ -330,10 +330,13 @@ export async function explorer(request: Request, env: OAuthEnv, ctx: ExecutionCo
   if (request.method === 'GET' && url.pathname === '/vault/fonts/dm-sans.woff2') return asset(dmSans, 'font/woff2')
   if (request.method === 'GET' && url.pathname === copyTextPath) return asset(copyTextScript, 'text/javascript; charset=utf-8')
   if (request.method === 'GET' && url.pathname === windowsDownloadPath) return windowsDownload()
-  const endpoint = env.OAUTH_KV && url.origin === env.OAUTH_ISSUER ? new URL('/mcp', connectOrigin).href : null
+  const connectionSetup = {
+    endpoint: new URL('/mcp', connectOrigin).href,
+    oauth: Boolean(env.OAUTH_KV && url.origin === env.OAUTH_ISSUER),
+  }
   const emailMode = emailAuthEnabled(env)
-  if (emailMode && !endpoint) return json({ code: 'not_found' }, 404)
-  const limit = endpoint ? signupLimit(env.UAM_SIGNUP_LIMIT) ?? (emailMode ? 0 : null) : null
+  if (emailMode && !connectionSetup.oauth) return json({ code: 'not_found' }, 404)
+  const limit = connectionSetup.oauth ? signupLimit(env.UAM_SIGNUP_LIMIT) ?? (emailMode ? 0 : null) : null
   if (url.pathname === '/') return limit === null ? json({ code: 'not_found' }, 404) : redirect(connectUrl)
   const local = !emailMode && localTrial(url, env)
   const signOut = emailMode ? 'email' : local ? 'trial' : false
@@ -361,7 +364,7 @@ export async function explorer(request: Request, env: OAuthEnv, ctx: ExecutionCo
     }
     if (principal?.role !== 'owner') return page(loginPage(local), 401)
     const owner = new OwnerVault(new Vault(env.DB, principal))
-    if (request.method === 'POST' && url.pathname === '/vault/action') return await ownerAction(request, owner, signOut, Boolean(endpoint))
+    if (request.method === 'POST' && url.pathname === '/vault/action') return await ownerAction(request, owner, signOut, connectionSetup)
     if (request.method === 'POST' && url.pathname === '/vault/import/preview') return await uploadImport(request, owner, signOut)
     if (request.method === 'POST' && url.pathname === '/vault/import/save') return await saveImport(request, owner, signOut)
     if (request.method === 'GET' && url.pathname === '/vault/export') {
@@ -375,14 +378,14 @@ export async function explorer(request: Request, env: OAuthEnv, ctx: ExecutionCo
       })
     }
     if (request.method === 'GET' && url.pathname === '/vault') {
-      if (endpoint && url.searchParams.get('view') === 'connect') {
+      if (connectionSetup.oauth && url.searchParams.get('view') === 'connect') {
         const id = url.searchParams.get('space') ?? principal.personalSpaceId ?? principal.spaces[0]?.id
         const selected = principal.spaces.find((space) => space.id === id)
         if (!selected) return notice('Choose a space available to this owner.', 404)
         const run = signupNonce.safeParse(url.searchParams.get('seed')).data ?? crypto.randomUUID()
-        return page(connectPage(endpoint, selected, run, signOut), 200, new Headers(), interactiveCsp)
+        return page(connectPage(connectionSetup.endpoint, selected, run, signOut), 200, new Headers(), interactiveCsp)
       }
-      return await ownerView(url, owner, signOut, endpoint)
+      return await ownerView(url, owner, signOut, connectionSetup)
     }
     return notice('This page is unavailable.', 404)
   } catch (error) {

@@ -4,6 +4,7 @@ import type { ReviewRevision } from '../checkup-findings'
 import type { OwnerVault, Listing, TreeFile } from '../owner'
 import type { Principal, Vault } from '../vault'
 import type { recordRelationships } from '../graph'
+import { copyTextPath } from './connect-setup'
 
 const statuses = {
   active: 'Active', proposed: 'Proposed', approved: 'Approved',
@@ -91,7 +92,7 @@ export function document(title: string, content: string, signOut: SignOut = fals
   <title>${html(title)} | UAM</title>
   <link rel="stylesheet" href="/vault/tokens.css?v=3">
   <link rel="stylesheet" href="/vault/explorer.css?v=4">
-  <link rel="stylesheet" href="/vault/onboarding.css?v=3">
+  <link rel="stylesheet" href="/vault/onboarding.css?v=4">
   ${toolbar ? '<script src="/vault/explorer.js" defer></script>' : ''}
 </head>
 <body>
@@ -502,19 +503,54 @@ export function reviewPage(space: string, issues: Awaited<ReturnType<OwnerVault[
     </section>`
 }
 
+export type ConnectionSetup = { endpoint: string; oauth: boolean }
+
 export function connectionsPage(space: string, connections: Awaited<ReturnType<OwnerVault['connections']>>,
-  token?: string, oauth = false) {
+  { endpoint, oauth }: ConnectionSetup, token?: string) {
   return `<h1 class="view-title">Connections</h1>
-    ${oauth ? `<div>${link('Connect an assistant with OAuth', vaultUrl({ space, view: 'connect' }), 'button button-primary')}</div>` : ''}
-    ${token ? `<section class="panel panel-body stack"><h2>New agent key</h2><p>Copy this key into the agent’s credential settings. It is shown once.</p>
-      <label class="field" for="issued-key">Agent key<input class="input editor" id="issued-key" readonly value="${html(token)}" autocomplete="off"></label></section>` : ''}
-    <section class="panel panel-body stack"><h2>Add an agent</h2>
+    ${oauth && !token ? `<div>${link('Connect with OAuth', vaultUrl({ space, view: 'connect' }), 'button button-primary')}</div>` : ''}
+    ${token ? `<section class="panel panel-body stack agent-key-panel">
+      <div class="stack-tight"><h2>New agent key</h2><p>Copy the key now. UAM shows it only once.</p></div>
+      <div class="field">
+        <label for="issued-key">Agent key</label>
+        <div class="copy-field">
+          <input class="input editor" id="issued-key" readonly value="${html(token)}" autocomplete="off" spellcheck="false">
+          ${copyControl('issued-key', 'Copy agent key', true)}
+        </div>
+      </div>
+    </section>` : ''}
+    <section id="create-agent-key" class="panel panel-body stack agent-key-panel">
+      <div class="stack-tight"><h2>Create an agent key</h2><p>For MCP clients that accept a bearer token. The key grants access to this memory space.</p></div>
       <form method="post" action="/vault/action" class="inline-form inline-form-pair">
         ${input('intent', 'create_connection')}${input('space', space)}
         <label class="field" for="label">Name<input class="input" id="label" name="label" maxlength="80" required></label>
         <div class="field"><label for="access">Access</label><select class="input" id="access" name="access"><option value="read">Read only</option><option value="write">Read and write</option></select></div>
         <button class="button${oauth ? '' : ' button-primary'}" type="submit">Create key</button>
       </form>
+      <details class="connect-disclosure"${token ? ' open' : ''}>
+        <summary>How to use an agent key</summary>
+        <div class="connect-disclosure-body stack">
+          <p>Add a <strong>Streamable HTTP</strong> MCP server in your client using this URL.</p>
+          <div class="field">
+            <label for="agent-key-url">MCP server URL</label>
+            <div class="copy-field">
+              <input class="input" id="agent-key-url" type="url" value="${html(endpoint)}" readonly spellcheck="false">
+              ${copyControl('agent-key-url', 'Copy server URL')}
+            </div>
+          </div>
+          <div class="stack-tight">
+            <h3>Claude</h3>
+            <p>For a personal connection, add a custom connector under <strong>Customize → Connectors</strong>. Choose <strong>API key</strong> and send it as <strong>Authorization: Bearer</strong>. Paste the key as issued.</p>
+          </div>
+          <div class="stack-tight">
+            <h3>Codex CLI</h3>
+            <p>Set <code>UAM_AGENT_KEY</code> to your key in the environment that launches Codex, then run this command.</p>
+            <pre class="setup-code"><code>codex mcp add uam-key --url ${html(endpoint)} --bearer-token-env-var UAM_AGENT_KEY</code></pre>
+          </div>
+          <p>For other clients, use the <code>Authorization</code> header with <code>Bearer YOUR_KEY</code>. Store the key in the client’s credential settings.</p>
+          <p>To verify, ask the assistant which UAM memory space it can access.</p>
+        </div>
+      </details>
     </section>
     <section class="panel panel-body stack"><h2>Agent keys</h2>
       ${connections.length ? `<ul class="review-list" role="list">${connections.map((item) => `<li class="connection-row"><div>
@@ -522,5 +558,5 @@ export function connectionsPage(space: string, connections: Awaited<ReturnType<O
         ${item.revoked_at ? ' · Revoked' : ` · Expires ${when(item.expires_at)}`}</p></div>
         ${item.revoked_at ? '' : action('Revoke', 'revoke_connection', { space, connection: item.id })}</li>`).join('')}</ul>` :
         '<p class="quiet">No agent keys in this space</p>'}
-    </section>`
+    </section><script src="${copyTextPath}?v=2" defer></script>`
 }

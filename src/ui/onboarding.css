@@ -21,11 +21,12 @@
   .onboarding-connect { max-inline-size: 48rem; grid-template-columns: minmax(0, 1fr); }
   .onboarding-connect-header { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: var(--space-4); }
   .onboarding-connect-header > * { min-inline-size: 0; }
-  .onboarding-endpoint-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2) var(--space-3); }
-  .onboarding-endpoint-field > .button { justify-self: start; }
-  .onboarding-endpoint-field > .copy-status { grid-column: 1 / -1; }
-  @container onboarding (min-width: 30rem) {
-    .onboarding-endpoint-field { grid-template-columns: minmax(0, 1fr) auto; }
+  .agent-key-panel { container-type: inline-size; }
+  .copy-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2) var(--space-3); }
+  .copy-field > .button { justify-self: start; }
+  .copy-field > .copy-status { grid-column: 1 / -1; min-block-size: 0; }
+  @container (min-width: 30rem) {
+    .copy-field { grid-template-columns: minmax(0, 1fr) auto; }
   }
 
   @media (min-width: 54rem) {
@@ -130,6 +131,7 @@
   .onboarding-preview-title { font-size: var(--text-heading); line-height: var(--leading-title); letter-spacing: var(--tracking-title); }
   .onboarding-step { padding-block-start: var(--space-5); border-block-start: var(--border-thin) solid var(--line); }
   .connect-disclosure > summary {
+    box-sizing: border-box;
     min-block-size: var(--control-height);
     padding-block: var(--space-2);
     cursor: pointer;
@@ -142,7 +144,7 @@
   .onboarding-step .connect-steps { padding-inline-start: var(--space-5); }
   .onboarding-step .connect-steps li { padding-inline-start: var(--space-1); }
 
-  .onboarding-step .setup-code {
+  .setup-code {
     overflow-x: auto;
     overscroll-behavior-inline: contain;
     padding: var(--space-3);
@@ -152,6 +154,8 @@
     font-size: var(--text-small);
     white-space: pre;
   }
+
+  .agent-key-panel .setup-code { white-space: pre-wrap; overflow-wrap: anywhere; }
 
   @media (prefers-reduced-motion: no-preference) {
     .onboarding-view[data-enter], .onboarding-intro[data-enter] { animation: onboarding-enter 180ms ease-out both; }
