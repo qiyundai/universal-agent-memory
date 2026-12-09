@@ -64,7 +64,7 @@ test('approves a project in Chrome and returns to the OAuth client', async ({ pa
 
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(authorize.href)
-    await expect(page.getByText('Project My Project')).toBeVisible()
+    await expect(page.getByText('Memory space Personal')).toBeVisible()
   } finally {
     await emulator.dispose()
     await close(callbackServer)

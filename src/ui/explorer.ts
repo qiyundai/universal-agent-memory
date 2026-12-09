@@ -15,7 +15,7 @@ import { copyTextPath, copyTextScript } from './connect-setup'
 import { importResult, importReview, importUpload } from './imports'
 import { connectPage, signupPage } from './onboarding'
 import {
-  connectionsPage, detail, document, editor, exportPage, html, loginPage, projectInstructionsPage, recordList, renameProjectPage, reviewPage, revisionPage, shell,
+  connectionsPage, detail, document, editor, exportPage, html, loginPage, memoryInstructionsPage, newSpacePage, recordList, renameProjectPage, reviewPage, revisionPage, shell,
   vaultUrl, type SignOut, type VaultPage,
 } from './views'
 import tokensCss from './tokens.css'
@@ -139,18 +139,33 @@ async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut
   const { vault } = owner
   const fields = new URLSearchParams(await readBody(request, 200_000))
   const space = recordId.parse(fields.get('space'))
-  requireSpace(vault.principal, space, true)
-  const spaceName = vault.principal.spaces.find((grant) => grant.id === space)?.title ?? 'Project'
   const intent = fields.get('intent')
+  const spaceName = vault.principal.spaces.find((grant) => grant.id === space)?.title ?? 'Memory space'
+  if (intent === 'create_space') {
+    requireSpace(vault.principal, space)
+    const requestId = recordId.parse(fields.get('request_id'))
+    const title = fields.get('title') ?? ''
+    try {
+      const created = await owner.createSpace(requestId, title)
+      return redirect(vaultUrl({ space: created }))
+    } catch (error) {
+      if (!(error instanceof z.ZodError)) throw error
+      return workspacePage(owner, space, { view: 'new-space', title: 'New memory space',
+        content: newSpacePage(space, spaceName, requestId, {
+          value: title.slice(0, projectTitleLimit), message: error.issues[0]?.message ?? 'Check the space name.',
+        }) }, signOut, 400)
+    }
+  }
+  requireSpace(vault.principal, space, true)
   if (intent === 'rename_project') {
     const value = fields.get('title') ?? ''
     try {
       await owner.renameProject(space, value)
     } catch (error) {
       if (!(error instanceof z.ZodError)) throw error
-      return workspacePage(owner, space, { view: 'rename', title: 'Rename project',
+      return workspacePage(owner, space, { view: 'rename', title: 'Rename memory space',
         content: renameProjectPage(space, spaceName, {
-          value: value.slice(0, projectTitleLimit), message: error.issues[0]?.message ?? 'Check the project name.',
+          value: value.slice(0, projectTitleLimit), message: error.issues[0]?.message ?? 'Check the space name.',
         }) }, signOut, 400)
     }
     return redirect(vaultUrl({ space }))
@@ -227,24 +242,28 @@ async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut
 async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, endpoint: string | null) {
   const { vault } = owner
   const params = url.searchParams
-  const spaceId = params.get('space') ?? vault.principal.spaces[0]?.id ?? ''
+  const spaceId = params.get('space') ?? vault.principal.personalSpaceId ?? vault.principal.spaces[0]?.id ?? ''
   const space = vault.principal.spaces.find((grant) => grant.id === spaceId)
   if (!space) return notice('Choose a space available to this owner.', 404)
   const view = params.get('view') ?? 'files'
+  if (view === 'new-space') {
+    return workspacePage(owner, space.id, { view, title: 'New memory space',
+      content: newSpacePage(space.id, space.title, crypto.randomUUID()) }, signOut)
+  }
   if (view === 'import') {
     return workspacePage(owner, space.id, { view: 'import', title: 'Import memories',
       content: importUpload(space.id, vault.principal.spaces) }, signOut)
   }
   if (view === 'instructions') {
-    return workspacePage(owner, space.id, { view: 'instructions', title: 'Project memory instructions',
-      content: projectInstructionsPage(space.id, space.title) }, signOut)
+    return workspacePage(owner, space.id, { view: 'instructions', title: 'Memory instructions',
+      content: memoryInstructionsPage(space.id, space.title) }, signOut)
   }
   if (view === 'export') {
     return workspacePage(owner, space.id, { view: 'export', title: 'Export options',
       content: exportPage(space.id, space.title) }, signOut)
   }
   if (view === 'rename') {
-    return workspacePage(owner, space.id, { view: 'rename', title: 'Rename project',
+    return workspacePage(owner, space.id, { view: 'rename', title: 'Rename memory space',
       content: renameProjectPage(space.id, space.title) }, signOut)
   }
   if (view === 'review') {
@@ -257,7 +276,7 @@ async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, endpoint
     ])
     if (session && session.space_id !== space.id) return notice('This checkup belongs to a different space.', 404)
     const prompt = session
-      ? `Run a UAM checkup for ${space.title}. Session ${session.id}. Read each exact revision you examine, check related evidence, and acknowledge only the changes you actually reviewed.`
+      ? `Run a UAM checkup for ${space.title}. Session ${session.id}. Read each exact revision you examine, check related evidence, and propose missing relationships when the current records support them. Acknowledge only the changes you actually reviewed.`
       : undefined
     return workspacePage(owner, space.id, { view: 'review', title: 'Memory Checkup',
       content: reviewPage(space.id, issues, connections, overview, prompt) }, signOut)
@@ -356,7 +375,10 @@ export async function explorer(request: Request, env: OAuthEnv, ctx: ExecutionCo
     }
     if (request.method === 'GET' && url.pathname === '/vault') {
       if (endpoint && url.searchParams.get('view') === 'connect') {
-        return page(connectPage(endpoint, signOut), 200, new Headers(), interactiveCsp)
+        const id = url.searchParams.get('space') ?? principal.personalSpaceId ?? principal.spaces[0]?.id
+        const selected = principal.spaces.find((space) => space.id === id)
+        if (!selected) return notice('Choose a space available to this owner.', 404)
+        return page(connectPage(endpoint, selected.id, signOut), 200, new Headers(), interactiveCsp)
       }
       return await ownerView(url, owner, signOut, endpoint)
     }

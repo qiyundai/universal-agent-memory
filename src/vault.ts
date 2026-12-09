@@ -18,9 +18,10 @@ type SpaceGrant = {
   access: 'read' | 'write'
 }
 
-export type Principal = Connection & { spaces: SpaceGrant[] }
+export type Principal = Connection & { spaces: SpaceGrant[]; personalSpaceId: string | null }
 
 export const oauthScopes = ['mcp:read', 'mcp:write', 'offline_access'] as const
+export const personalSpaceTitle = 'Personal'
 const [oauthRead, oauthWrite] = oauthScopes
 const oauthOwnerEmail = z.email().max(254)
 
@@ -127,9 +128,9 @@ export async function provisionOAuthOwner(db: D1Database, ownerEmail: string, li
       ON CONFLICT (owner_email) DO NOTHING
     `).bind(vaultId, email.data, email.data, limit, limit, ...inviteBindings),
     db.prepare(`
-      INSERT INTO spaces (id, vault_id, title)
-      SELECT ?, id, 'My Project' FROM vaults WHERE id = ?
-    `).bind(spaceId, vaultId),
+      INSERT INTO spaces (id, vault_id, title, is_personal)
+      SELECT ?, id, ?, 1 FROM vaults WHERE id = ?
+    `).bind(spaceId, personalSpaceTitle, vaultId),
     db.prepare(`
       INSERT INTO connections (id, vault_id, label, role, token_hash, expires_at)
       SELECT ?, id, 'Vault owner', 'owner', ?, ? FROM vaults WHERE id = ?
@@ -178,7 +179,7 @@ export async function createOAuthConnection(db: D1Database, owner: Principal, ow
     `).bind(grant.spaceId, access, grant.connectionId),
   ])
   if (connection?.meta.changes !== 1 || space?.meta.changes !== 1) {
-    throw new VaultError('not_found', 'The selected project is unavailable for connection.')
+    throw new VaultError('not_found', 'The selected memory space is unavailable for connection.')
   }
   return grant
 }
@@ -204,7 +205,7 @@ export async function authenticateOAuthConnection(db: D1Database, props: unknown
     .first<Connection & { space_id: string; title: string; access: SpaceGrant['access'] }>()
   if (!row) return null
   const { space_id: id, title, access, ...connection } = row
-  return { ...connection, spaces: [{ id, title, access: canWrite ? access : 'read' }] }
+  return { ...connection, spaces: [{ id, title, access: canWrite ? access : 'read' }], personalSpaceId: null }
 }
 
 export async function revokeOAuthConnection(db: D1Database, grant: OAuthGrant): Promise<void> {
@@ -215,14 +216,16 @@ export async function revokeOAuthConnection(db: D1Database, grant: OAuthGrant): 
 }
 
 async function grantSpaces(db: D1Database, connection: Connection): Promise<Principal> {
-  const { results: spaces } = await db.prepare(`
-    SELECT s.id, s.title, cs.access
+  const { results: grants } = await db.prepare(`
+    SELECT s.id, s.title, cs.access, s.is_personal
     FROM connection_spaces cs
     JOIN spaces s ON s.id = cs.space_id AND s.vault_id = cs.vault_id
     WHERE cs.connection_id = ? AND cs.vault_id = ?
     ORDER BY s.title, s.id
-  `).bind(connection.id, connection.vault_id).all<SpaceGrant>()
-  return { ...connection, spaces }
+  `).bind(connection.id, connection.vault_id).all<SpaceGrant & { is_personal: number }>()
+  const spaces = grants.map(({ id, title, access }) => ({ id, title, access }))
+  const personalSpaceId = connection.role === 'owner' ? grants.find((space) => space.is_personal === 1)?.id ?? null : null
+  return { ...connection, spaces, personalSpaceId }
 }
 
 export function requireSpace(principal: Principal, spaceId: string, write = false): void {
