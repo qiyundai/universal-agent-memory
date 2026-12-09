@@ -161,17 +161,14 @@ export function connectPage(endpoint: string, { id: space, title: spaceName }: {
         </div>
       </details>
       <details class="connect-disclosure">
-        <summary>Read-only check and more options</summary>
+        <summary>Read-only check and import</summary>
         <div class="connect-disclosure-body stack">
           <div class="field">
             <label for="uam-verification-prompt">Read-only test prompt</label>
             <textarea class="input editor" id="uam-verification-prompt" rows="3" readonly>Use UAM to tell me which memory space this connection can access and whether it contains any notes. Report only the space name and whether it is empty. Do not create or change anything.</textarea>
           </div>
           <div class="setup-copy">${copyControl('uam-verification-prompt', 'Copy test prompt')}</div>
-          <div class="row">
-            <a class="button button-quiet" href="${html(vaultUrl({ space, view: 'import' }))}">Import memories</a>
-            <a class="button button-quiet" href="${html(vaultUrl({ space, view: 'instructions' }))}">Memory instructions</a>
-          </div>
+          <div><a class="button button-quiet" href="${html(vaultUrl({ space, view: 'import' }))}">Import memories</a></div>
         </div>
       </details>
     </section>
