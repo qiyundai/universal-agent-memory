@@ -4,14 +4,13 @@ import type { EmailAuthEnv } from './email-auth'
 import { json, readBody } from './http'
 import { authorizeMcp } from './oauth-consent'
 import type { TeamEnvironment } from './team-access'
-import { authenticateOAuthConnection, oauthScopes, signupLimit, Vault } from './vault'
+import { authenticateOAuthConnection, oauthScopes, type OwnerSignupEnvironment, Vault } from './vault'
 
-export type OAuthEnv = Env & EmailAuthEnv & TeamEnvironment & {
+export type OAuthEnv = Env & EmailAuthEnv & TeamEnvironment & OwnerSignupEnvironment & {
   OAUTH_KV?: KVNamespace
   OAUTH_ISSUER?: string
   OAUTH_CIMD?: string
   OAUTH_PROVIDER?: OAuthHelpers
-  UAM_SIGNUP_LIMIT?: string
 }
 
 const authorizationPath = '/authorize'
@@ -87,7 +86,7 @@ export async function handleOAuth(
       async fetch(request, env, ctx) {
         if (new URL(request.url).pathname !== authorizationPath) return json({ code: 'not_found' }, 404)
         if (!env.OAUTH_PROVIDER) return json({ code: 'oauth_unavailable' }, 503)
-        return authorizeMcp(request, env, ctx, env.OAUTH_PROVIDER, signupLimit(env.UAM_SIGNUP_LIMIT))
+        return authorizeMcp(request, env, ctx, env.OAUTH_PROVIDER)
       },
     },
   })

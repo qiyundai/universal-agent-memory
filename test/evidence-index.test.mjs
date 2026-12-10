@@ -63,7 +63,7 @@ function vectorFixture() {
   }
 }
 
-async function openIndex(t, { legacy = false } = {}) {
+async function openIndex(t, { legacy = false, budgets } = {}) {
   const fixture = makeFixture()
   const provider = vectorFixture()
   const bundle = memoryBundle()
@@ -87,7 +87,7 @@ async function openIndex(t, { legacy = false } = {}) {
           },
         }
         if (new URL(request.url).pathname === '/tick') {
-          await new Promise((resolve) => app.scheduled(null, bindings, { waitUntil: (task) => resolve(task) }))
+          await new Promise((resolve) => app.scheduled({ scheduledTime: Date.now() }, bindings, { waitUntil: (task) => resolve(task) }))
           return new Response(null, { status: 204 })
         }
         return app.fetch(request, bindings, context)
@@ -98,7 +98,7 @@ async function openIndex(t, { legacy = false } = {}) {
     host: '127.0.0.1', cf: false, telemetry: { enabled: false },
     workers: ['memory', 'restored'].map((name) => ({
       name, ...bundle, compatibilityDate: '2026-12-01', compatibilityFlags: ['nodejs_compat'],
-      bindings: { TRIAL_MODE: 'enabled', UAM_PILOT_VAULTS: fixture.vault },
+      bindings: budgets ?? { TRIAL_MODE: 'enabled', UAM_PILOT_VAULTS: fixture.vault },
       serviceBindings: { PROVIDER: provider.fetch },
       d1Databases: { DB: 'evidence-index-fixture' },
       ratelimits: { REQUEST_LIMIT: { namespace_id: '1001', simple: { limit: 120, period: 60 } } },
@@ -113,8 +113,10 @@ async function openIndex(t, { legacy = false } = {}) {
   const seed = fixtureSql(fixture).trim().split(/;\n/).map((statement) => db.prepare(statement))
   await db.batch(seed)
   await db.prepare('DELETE FROM records WHERE id IN (?, ?)').bind(fixture.stateId, fixture.privateId).run()
+  if (budgets) await db.prepare("INSERT INTO vault_entitlements VALUES (?, 'free', 1500000000, 5000, 3, 30, 3000)")
+    .bind(fixture.vault).run()
   let sequence = 0
-  async function call(name, args, role = 'owner') {
+  async function call(name, args, role = 'owner', expectedError) {
     const id = ++sequence
     const reply = await worker.fetch(origin + '/mcp', {
       method: 'POST',
@@ -124,6 +126,7 @@ async function openIndex(t, { legacy = false } = {}) {
       },
       body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
     })
+    if (reply.status === 429 && expectedError === 'quota_reached') return reply.json()
     assert.equal(reply.status, 200)
     const body = await reply.text()
     const event = reply.headers.get('Content-Type')?.includes('text/event-stream')
@@ -131,7 +134,7 @@ async function openIndex(t, { legacy = false } = {}) {
     const message = JSON.parse(event)
     assert.equal(message.id, id)
     assert.ok(message.result?.structuredContent, body)
-    assert.equal(message.result.structuredContent.code, undefined, body)
+    assert.equal(message.result.structuredContent.code, expectedError, body)
     return message.result.structuredContent
   }
   return {
@@ -243,4 +246,39 @@ test('roll-forward verifies previously acknowledged passages even if the prior W
   const result = await search('vidrio')
   assert.equal(result.mode, 'hybrid')
   assert.equal(result.evidence[0].excerpt, replacement)
+})
+
+test('managed Free caps searchable passages and hybrid requests while preserving lexical search', async (t) => {
+  const { db, fixture, provider, call, create, search, tick } = await openIndex(t, { budgets: {
+    UAM_FREE_VAULT_LIMIT: '2', UAM_FREE_SEARCHES_PER_DAY: '3', UAM_EMBEDDING_BYTES_PER_DAY: '4000',
+    UAM_FREE_REQUESTS_PER_DAY: '12', UAM_FREE_REQUESTS_PER_VAULT_PER_DAY: '6',
+    UAM_VECTOR_PASSAGE_LIMIT: '1', UAM_VECTOR_QUERIES_PER_MONTH: '1',
+  } })
+  const note = await create(replacement)
+  await call('create_memory', { space_id: fixture.space, path: 'crates.md', type: 'note',
+    title: 'Steel crates', markdown: 'The spare crates are stored down the hall. '.repeat(30) })
+  await tick()
+  assert.equal(provider.submissions.length, 1)
+  assert.equal(provider.submissions[0].length, 1)
+  assert.equal(await db.prepare('SELECT count(*) AS passages FROM evidence_passages').first('passages'), 1)
+
+  provider.materialize()
+  await db.prepare('UPDATE evidence_index_jobs SET available_at = 0').run()
+  await tick('restored')
+  const hybrid = await search('vidrio')
+  assert.equal(hybrid.mode, 'hybrid')
+  assert.equal(hybrid.evidence[0].record_id, note.id)
+  const fallback = await search('quai')
+  assert.equal(fallback.mode, 'lexical')
+  assert.equal(fallback.evidence[0].excerpt, replacement)
+  assert.equal(provider.embeddings.length, 2)
+
+  const query = { space_id: fixture.space, query: 'crates' }
+  await call('search_memory', query)
+  await call('search_evidence', query, 'reader', 'quota_reached')
+  assert.equal(await db.prepare('SELECT used FROM search_quota_months WHERE vault_id = ?').bind(fixture.vault).first('used'), 3)
+  assert.equal(await db.prepare("SELECT used FROM hosted_usage WHERE resource = 'free_searches'").first('used'), 3)
+  const blocked = await call('search_memory', query, 'reader', 'quota_reached')
+  assert.match(blocked.message, /Free usage has reached its daily limit/)
+  assert.equal(await db.prepare("SELECT used FROM hosted_usage WHERE resource = 'free_requests'").first('used'), 6)
 })

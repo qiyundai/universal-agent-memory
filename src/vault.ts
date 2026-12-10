@@ -1,8 +1,9 @@
 import { z } from 'zod'
-import { revisionAvailable } from './billing'
+import { freePlanEntitlement, privatePlanCount, revisionAvailable } from './billing'
 import { recordId, recordPath, VaultError } from './contracts'
 import type { createRecord, recordPatch, sourceReference } from './contracts'
 import { queryRelatedRecords } from './graph'
+import { budgetLimit, managedFree, type HostedUsageEnvironment } from './hosted-usage'
 import type { ImportOrigin, ImportPreview, ReviewedImport } from './imports'
 import { linkedPaths } from './markdown'
 import { searchMatches, searchTerms } from './search'
@@ -109,10 +110,21 @@ export async function authenticateOwner(db: D1Database, address: string,
   return { ...principal, spaces: [...principal.spaces, ...shared.map((grant) => toTeamGrant(grant))], teamEnabled: true, email }
 }
 
-export function signupLimit(value: string | undefined): number | null {
+export type OwnerSignupEnvironment = Pick<HostedUsageEnvironment, 'UAM_FREE_VAULT_LIMIT'> & { UAM_SIGNUP_LIMIT?: string }
+
+function signupLimit(value: string | undefined): number | null {
   if (value === undefined) return null
   return /^\d{1,4}$/.test(value) ? Number(value) : 0
 }
+
+export function ownerSignupPolicy(env: OwnerSignupEnvironment, emailMode: boolean) {
+  const freeVaultLimit = managedFree(env) ? budgetLimit(env.UAM_FREE_VAULT_LIMIT) : null
+  const vaultLimit = signupLimit(env.UAM_SIGNUP_LIMIT) ?? (emailMode && freeVaultLimit === null ? 0 : null)
+  const closed = vaultLimit === 0 || freeVaultLimit === 0 || (freeVaultLimit !== null && !emailMode)
+  return { vaultLimit, freeVaultLimit, closed, requireInvite: emailMode }
+}
+
+export type OwnerSignupPolicy = ReturnType<typeof ownerSignupPolicy>
 
 export async function canSignInWithEmail(db: D1Database, address: string): Promise<boolean> {
   const email = oauthOwnerEmail.safeParse(address.trim().toLowerCase())
@@ -131,26 +143,27 @@ export async function canSignInWithEmail(db: D1Database, address: string): Promi
   return available !== null
 }
 
-export async function provisionOAuthOwner(db: D1Database, ownerEmail: string, limit: number | null = null,
-  requireInvite = false): Promise<{ owner: Principal; projectId: string } | null> {
+export async function provisionOAuthOwner(db: D1Database, ownerEmail: string,
+  policy: OwnerSignupPolicy): Promise<{ owner: Principal; projectId: string } | null> {
   const email = oauthOwnerEmail.safeParse(ownerEmail.trim().toLowerCase())
-  if (!email.success || limit === 0) return null
+  if (!email.success || policy.closed) return null
   const vaultId = crypto.randomUUID()
   const spaceId = crypto.randomUUID()
   const ownerId = crypto.randomUUID()
   const now = new Date().toISOString()
-  const inviteFilter = requireInvite ? `AND EXISTS (
-    SELECT 1 FROM signup_invites WHERE email = ? AND redeemed_at IS NULL AND julianday(expires_at) > julianday(?)
-  )` : ''
-  const inviteBindings = requireInvite ? [email.data, now] : []
   const statements = [
     db.prepare(`
       INSERT INTO vaults (id, owner_email)
-      SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM vaults WHERE lower(trim(owner_email)) = ?)
-        AND (? IS NULL OR (SELECT COUNT(*) FROM vaults v WHERE NOT EXISTS (SELECT 1 FROM teams t WHERE t.id = v.id)) < ?)
-        ${inviteFilter}
+      SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM vaults WHERE lower(trim(owner_email)) = ?2)
+        AND (?3 IS NULL OR (SELECT COUNT(*) FROM vaults v WHERE NOT EXISTS (SELECT 1 FROM teams t WHERE t.id = v.id)) < ?3)
+        AND (?4 IS NULL OR (${privatePlanCount}) < ?4)
+        AND (?5 = 0 OR EXISTS (
+          SELECT 1 FROM signup_invites WHERE email = ?2 AND redeemed_at IS NULL AND julianday(expires_at) > julianday(?6)
+        ))
       ON CONFLICT (owner_email) DO NOTHING
-    `).bind(vaultId, email.data, email.data, limit, limit, ...inviteBindings),
+      RETURNING id
+    `).bind(vaultId, email.data, policy.vaultLimit, policy.freeVaultLimit, Number(policy.requireInvite), now),
+    ...(policy.freeVaultLimit === null ? [] : [freePlanEntitlement(db, vaultId)]),
     db.prepare(`
       INSERT INTO spaces (id, vault_id, title, is_personal)
       SELECT ?, id, ?, 1 FROM vaults WHERE id = ?
@@ -164,14 +177,14 @@ export async function provisionOAuthOwner(db: D1Database, ownerEmail: string, li
       SELECT vault_id, id, ?, 'write' FROM connections WHERE id = ? AND vault_id = ?
     `).bind(spaceId, ownerId, vaultId),
   ]
-  if (requireInvite) {
+  if (policy.requireInvite) {
     statements.push(db.prepare(`
       UPDATE signup_invites SET redeemed_at = ? WHERE email = ?
         AND EXISTS (SELECT 1 FROM vaults WHERE id = ? AND owner_email = ?)
     `).bind(now, email.data, vaultId, email.data))
   }
-  const [created] = await db.batch(statements)
-  if (created?.meta.changes !== 1) return null
+  const [created] = await db.batch<{ id: string }>(statements)
+  if (created?.results[0]?.id !== vaultId) return null
   const owner = await authenticateOwner(db, email.data)
   return owner?.id === ownerId ? { owner, projectId: spaceId } : null
 }

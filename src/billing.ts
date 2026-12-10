@@ -1,9 +1,10 @@
 import { VaultError } from './contracts'
 import { pilotVaults, type EvidenceEnvironment } from './evidence-index'
+import { budgetLimit, managedFree, reserveHostedUsage, type HostedUsageEnvironment } from './hosted-usage'
 import { json, readBody } from './http'
 import type { Principal } from './vault'
 
-export type BillingEnvironment = Pick<EvidenceEnvironment, 'UAM_PILOT_VAULTS'> & {
+export type BillingEnvironment = Pick<EvidenceEnvironment, 'UAM_PILOT_VAULTS'> & HostedUsageEnvironment & {
   DB: D1Database
   OAUTH_ISSUER?: string
   UAM_BILLING?: string
@@ -19,7 +20,18 @@ const products = {
   personal: [10_000_000_000, 50_000, 20, 365, 30_000],
 } as const
 
-const limits = `INSERT INTO vault_entitlements VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+export const privatePlanCount = `SELECT count(*) FROM vault_entitlements e
+  WHERE e.plan IN ('free', 'personal') AND NOT EXISTS (SELECT 1 FROM teams t WHERE t.id = e.vault_id)`
+
+export function freePlanEntitlement(db: D1Database, vaultId: string, cap: number | null = null) {
+  return db.prepare(`
+    INSERT INTO vault_entitlements
+    SELECT id, 'free', ?2, ?3, ?4, ?5, ?6 FROM vaults
+    WHERE id = ?1 AND (?7 IS NULL OR (${privatePlanCount}) < ?7)
+    ON CONFLICT (vault_id) DO NOTHING
+  `).bind(vaultId, ...products.free, cap)
+}
+
 const updateLimits = `ON CONFLICT (vault_id) DO UPDATE SET plan = excluded.plan,
   attachment_bytes = excluded.attachment_bytes, indexed_notes = excluded.indexed_notes,
   space_limit = excluded.space_limit, history_days = excluded.history_days, monthly_searches = excluded.monthly_searches
@@ -51,30 +63,37 @@ async function stripe<T>(env: BillingEnvironment, path: string, fields?: Record<
 
 export function quotaError(error: unknown): VaultError | undefined {
   if (!(error instanceof Error)) return undefined
+  if (error instanceof VaultError && error.code === 'quota_reached') return error
   if (error.message.includes('uam_note_quota')) return new VaultError('quota_reached', 'This vault reached its note limit.')
   if (error.message.includes('uam_space_quota')) return new VaultError('quota_reached', 'This vault reached its space limit.')
+  if (error.message.includes('uam_storage_quota')) return new VaultError('quota_reached', 'This vault reached its retained storage limit.')
   return undefined
 }
 
-export async function meteredSearch<T>(db: D1Database, spaceId: string, run: () => Promise<T>) {
+export async function meteredSearch<T>(db: D1Database, spaceId: string, run: () => Promise<T>, env: HostedUsageEnvironment = {}) {
   const entitlement = await db.prepare(`
-    SELECT e.vault_id FROM vault_entitlements e JOIN spaces s ON s.vault_id = e.vault_id WHERE s.id = ?
-  `).bind(spaceId).first<string>('vault_id')
+    SELECT e.vault_id, e.plan FROM vault_entitlements e JOIN spaces s ON s.vault_id = e.vault_id WHERE s.id = ?
+  `).bind(spaceId).first<{ vault_id: string; plan: string }>()
   if (!entitlement) return run()
-  const month = new Date().toISOString().slice(0, 7)
+  const today = new Date().toISOString().slice(0, 10)
+  const month = today.slice(0, 7)
   const admitted = await db.prepare(`
     INSERT INTO search_quota_months (vault_id, month, used)
     SELECT vault_id, ?2, 1 FROM vault_entitlements WHERE vault_id = ?1 AND monthly_searches > 0
     ON CONFLICT (vault_id, month) DO UPDATE SET used = used + 1
     WHERE used < (SELECT monthly_searches FROM vault_entitlements WHERE vault_id = ?1)
     RETURNING used
-  `).bind(entitlement, month).first()
+  `).bind(entitlement.vault_id, month).first()
   if (!admitted) throw new VaultError('quota_reached', 'This vault reached its search limit for the month.')
   try {
+    if (entitlement.plan === 'free' && managedFree(env) && !await reserveHostedUsage(db, 'free_searches', today, 1,
+      budgetLimit(env.UAM_FREE_SEARCHES_PER_DAY))) {
+      throw new VaultError('quota_reached', 'Free search has reached its shared daily limit. Try again after 00:00 UTC.')
+    }
     return await run()
   } catch (error) {
     await db.prepare('UPDATE search_quota_months SET used = used - 1 WHERE vault_id = ? AND month = ? AND used > 0')
-      .bind(entitlement, month).run()
+      .bind(entitlement.vault_id, month).run()
     throw error
   }
 }
@@ -141,18 +160,27 @@ async function openCheckout(request: Request, env: BillingEnvironment, vaultId: 
 }
 
 export async function billingRoute(request: Request, env: BillingEnvironment, principal: Principal) {
-  if (principal.role !== 'owner' || !pilotVaults(env).includes(principal.vault_id)) return json({ code: 'not_found' }, 404)
+  const staffPilot = pilotVaults(env).includes(principal.vault_id)
+  if (principal.role !== 'owner' || (!staffPilot && !managedFree(env))) return json({ code: 'not_found' }, 404)
   if (request.method === 'POST') {
+    if (!staffPilot) return json({ code: 'not_found' }, 404)
     if (request.headers.get('Origin') !== new URL(request.url).origin) return json({ code: 'origin_not_allowed' }, 403)
     if (!request.headers.get('Content-Type')?.startsWith('application/x-www-form-urlencoded')) {
       return json({ code: 'unsupported_media_type' }, 415)
     }
     const action = new URL(request.url).searchParams.get('action')
     if (action === 'enroll') {
-      await env.DB.prepare(`${limits} ON CONFLICT DO NOTHING`).bind(principal.vault_id, 'free', ...products.free).run()
+      const cap = managedFree(env) ? budgetLimit(env.UAM_FREE_VAULT_LIMIT) : null
+      const result = await freePlanEntitlement(env.DB, principal.vault_id, cap).run()
+      if (!result.meta.changes && !await env.DB.prepare('SELECT 1 FROM vault_entitlements WHERE vault_id = ?')
+        .bind(principal.vault_id).first()) return json({ code: 'free_capacity', message: 'All Free pilot places are reserved.' }, 429)
       return new Response(null, { status: 303, headers: { Location: '/vault/billing', 'Cache-Control': 'no-store' } })
     }
-    if (action === 'checkout' && stripeEnabled(env)) return openCheckout(request, env, principal.vault_id)
+    if (action === 'checkout' && stripeEnabled(env)) {
+      if (managedFree(env) && !await env.DB.prepare('SELECT 1 FROM vault_entitlements WHERE vault_id = ?')
+        .bind(principal.vault_id).first()) return json({ code: 'not_found' }, 404)
+      return openCheckout(request, env, principal.vault_id)
+    }
     return json({ code: 'not_found' }, 404)
   }
   if (request.method !== 'GET') return json({ code: 'method_not_allowed' }, 405)
@@ -164,12 +192,13 @@ export async function billingRoute(request: Request, env: BillingEnvironment, pr
     plan: string; indexed_notes: number; space_limit: number; attachment_bytes: number;
     history_days: number; monthly_searches: number; used: number;
   }>()
+  if (!staffPilot && !info) return json({ code: 'not_found' }, 404)
   const status = info ? `<p>Plan <strong>${info.plan}</strong></p>
     <p>${info.used} of ${info.monthly_searches} searches used this month</p>
     <p>${info.indexed_notes} notes · ${info.space_limit} spaces · ${info.attachment_bytes / 1e9} GB attachments
     · ${info.history_days} days of history</p>` :
     '<form method="post" action="/vault/billing?action=enroll"><button class="button button-primary">Activate Free pilot plan</button></form>'
-  const actions = info?.plan === 'free' && stripeEnabled(env) ?
+  const actions = staffPilot && info?.plan === 'free' && stripeEnabled(env) ?
     `<form class="row" method="post" action="/vault/billing?action=checkout">
       <button class="button" name="period" value="monthly">$4.99 USD monthly · Test checkout</button>
       <button class="button" name="period" value="yearly">$49 USD yearly · Test checkout</button>
@@ -234,8 +263,9 @@ export async function billingWebhook(request: Request, env: BillingEnvironment) 
     env.DB.prepare(`
       INSERT INTO vault_entitlements
       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 FROM billing_customers WHERE vault_id = ?1 AND check_version = ?8
+        AND (?9 = 0 OR EXISTS (SELECT 1 FROM vault_entitlements WHERE vault_id = ?1))
       ${updateLimits}
-    `).bind(customerRow.vault_id, plan, ...products[plan], customerRow.check_version),
+    `).bind(customerRow.vault_id, plan, ...products[plan], customerRow.check_version, Number(managedFree(env))),
     env.DB.prepare('UPDATE billing_customers SET subscription_id = ? WHERE vault_id = ? AND check_version = ?')
       .bind(active?.id ?? null, ...key),
     env.DB.prepare(`INSERT OR IGNORE INTO billing_events SELECT ?, ? FROM billing_customers

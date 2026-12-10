@@ -6,8 +6,9 @@ import {
   createRecord, issueStatus, projectTitleLimit, recordId, recordPatch, revisionNumber, VaultError,
 } from '../contracts'
 import { entitiesRoute } from '../entities'
-import { pilotVaults } from '../evidence-index'
+import { evidenceVaultsFor } from '../evidence-index'
 import { graphMapConnections, graphMapNoteLinks, graphNetwork, recordLinkContext, recordRelationships, reviewRelationship } from '../graph'
+import { reserveFreeRequest } from '../hosted-usage'
 import { json, readBody, RequestTooLarge } from '../http'
 import { previewImports, readImportForm, reviewedImports } from '../imports'
 import { markdownParser } from '../markdown'
@@ -17,7 +18,8 @@ import { PortableVault, portabilityAvailable, readPortableSelection, readPortabl
 import { portableAttachmentUrl } from '../portable-files'
 import { teamAccessEnabled, type TeamEnvironment } from '../team-access'
 import { Teams, teamRole, teamSpaceRole } from '../teams'
-import { authenticate, authenticateOwner, provisionOAuthOwner, requireSpace, signupLimit, spaceVault, Vault } from '../vault'
+import { authenticate, authenticateOwner, ownerSignupPolicy, provisionOAuthOwner, requireSpace, spaceVault,
+  type OwnerSignupPolicy, Vault } from '../vault'
 import { copyTextPath, copyTextScript } from './connect-setup'
 import { attachmentList, importResult, importReview, importUpload, portableReview } from './imports'
 import { connectPage, signupPage } from './onboarding'
@@ -95,8 +97,7 @@ function signupCookieValue(token: string, lifetime: number) {
   return `${signupCookie}=${token}; Path=/; Max-Age=${lifetime}; Secure; HttpOnly; SameSite=Strict`
 }
 
-async function createOwnerFromSignup(request: Request, env: Env, email: string, limit: number, existing: boolean,
-  requireInvite: boolean) {
+async function createOwnerFromSignup(request: Request, env: Env, email: string, signup: OwnerSignupPolicy, existing: boolean) {
   if (request.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/x-www-form-urlencoded') {
     return notice('Submit the signup form to create a vault.', 415)
   }
@@ -105,7 +106,7 @@ async function createOwnerFromSignup(request: Request, env: Env, email: string, 
   if (!csrf || fields.get('csrf') !== csrf || !signupNonce.safeParse(csrf).success) {
     return notice('Open the signup page again before creating a vault.', 403)
   }
-  if (!existing && !(await provisionOAuthOwner(env.DB, email, limit, requireInvite)) && !(await authenticateOwner(env.DB, email))) {
+  if (!existing && !(await provisionOAuthOwner(env.DB, email, signup)) && !(await authenticateOwner(env.DB, email))) {
     return notice('Signup is unavailable for this account.', 403)
   }
   return redirect(connectUrl, signupCookieValue('', 0))
@@ -337,7 +338,7 @@ async function ownerAction(request: Request, owner: OwnerVault, signOut: SignOut
 }
 
 async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, connectionSetup: ConnectionSetup,
-  portable?: PortableVault, archiveSpaces = new Set<string>()) {
+  env: BillingEnvironment, portable?: PortableVault, archiveSpaces = new Set<string>()) {
   const { vault } = owner
   const params = url.searchParams
   const spaceId = params.get('space') ?? vault.principal.personalSpaceId ?? vault.principal.spaces[0]?.id ?? ''
@@ -443,7 +444,7 @@ async function ownerView(url: URL, owner: OwnerVault, signOut: SignOut, connecti
   }
   const status = allowedStatus.catch('all').parse(params.get('status'))
   const load = () => owner.listing(space.id, folder, query, status, pageNumber)
-  const listing = query ? await meteredSearch(vault.db, space.id, load) : await load()
+  const listing = query ? await meteredSearch(vault.db, space.id, load, env) : await load()
   return workspacePage(owner, space.id, { view: 'files', title: space.title, folder, content: recordList({
     ...listing, space: space.id, name: space.title, folder, query, status, page: pageNumber,
     canEdit: space.access === 'write', canExport: !space.teamId || space.role === 'manager',
@@ -469,8 +470,9 @@ export async function explorer(request: Request, env: OAuthEnv & PortabilityEnv 
   }
   const emailMode = emailAuthEnabled(env)
   if (emailMode && !connectionSetup.oauth) return json({ code: 'not_found' }, 404)
-  const limit = connectionSetup.oauth ? signupLimit(env.UAM_SIGNUP_LIMIT) ?? (emailMode ? 0 : null) : null
-  if (url.pathname === '/') return limit === null ? json({ code: 'not_found' }, 404) : redirect(connectUrl)
+  const signup = ownerSignupPolicy(env, emailMode)
+  const signupEnabled = connectionSetup.oauth && (signup.vaultLimit !== null || signup.freeVaultLimit !== null)
+  if (url.pathname === '/') return signupEnabled ? redirect(connectUrl) : json({ code: 'not_found' }, 404)
   const local = !emailMode && localTrial(url, env)
   const signOut = emailMode ? 'email' : local ? 'trial' : false
   try {
@@ -486,32 +488,35 @@ export async function explorer(request: Request, env: OAuthEnv & PortabilityEnv 
     const token = local ? cookieValue(request, sessionCookie) : null
     const principal = email ? await authenticateOwner(env.DB, email, env) :
       token ? await authenticate(env.DB, `Bearer ${token}`) : null
-    if (url.pathname === '/vault/signup' && request.method === 'POST' && limit !== null && email) {
-      return await createOwnerFromSignup(request, env, email, limit, principal?.role === 'owner', emailMode)
+    if (url.pathname === '/vault/signup' && request.method === 'POST' && signupEnabled && email) {
+      return await createOwnerFromSignup(request, env, email, signup, principal?.role === 'owner')
     }
-    if (!principal && request.method === 'GET' && url.pathname === '/vault' && email && limit !== null) {
-      if (limit === 0) return notice('UAM signups are closed.', 403)
+    if (!principal && request.method === 'GET' && url.pathname === '/vault' && email && signupEnabled) {
+      if (signup.closed) return notice('UAM signups are closed.', 403)
       const csrf = signupNonce.safeParse(cookieValue(request, signupCookie)).data ?? crypto.randomUUID()
       const headers = new Headers({ 'Set-Cookie': signupCookieValue(csrf, 900) })
       return page(signupPage(email, csrf, signOut), 200, headers)
     }
     if (principal?.role !== 'owner') return page(loginPage(local), 401)
-    principal.pilotVaultIds = pilotVaults(env)
+    if (url.pathname !== '/vault/billing' && !await reserveFreeRequest(env.DB, env, principal.vault_id)) {
+      return notice('Free usage has reached its daily limit. Try again after 00:00 UTC.', 429)
+    }
+    const enabledVaults = await evidenceVaultsFor(env.DB, env, principal.vault_id)
+    principal.pilotVaultIds = enabledVaults
     const owner = new OwnerVault(new Vault(env.DB, principal))
     if (url.pathname === teamsPath) return await serveTeam(request, url, owner, signOut, env)
     if (url.pathname === '/vault/billing') return await billingRoute(request, env, principal)
     if (url.pathname === '/vault/entities') {
       const space = recordId.parse(url.searchParams.get('space'))
-      if (!pilotVaults(env).includes(spaceVault(principal, space)) && env.TRIAL_MODE !== 'enabled') {
+      if (!enabledVaults.includes(spaceVault(principal, space)) && env.TRIAL_MODE !== 'enabled') {
         return json({ code: 'not_found' }, 404)
       }
       return await entitiesRoute(request, owner.vault, space)
     }
     if (request.method === 'POST' && url.pathname === '/vault/editor/preview') return await previewEdit(request, owner, signOut)
-    const portable = portabilityAvailable(env) ? new PortableVault(owner.vault, env.PORTABILITY_BUCKET) : undefined
-    const allowedArchiveVaults = pilotVaults(env)
+    const portable = portabilityAvailable(env) ? new PortableVault(owner.vault, env.PORTABILITY_BUCKET, env) : undefined
     const archiveSpaces = new Set(portable ? principal.spaces.filter((grant) =>
-      local || allowedArchiveVaults.includes(grant.teamId ?? principal.vault_id)).map((grant) => grant.id) : [])
+      local || enabledVaults.includes(grant.teamId ?? principal.vault_id)).map((grant) => grant.id) : [])
     if (request.method === 'POST' && url.pathname === '/vault/action') return await ownerAction(request, owner, signOut, connectionSetup)
     if (request.method === 'POST' && url.pathname === '/vault/import/preview') return await uploadImport(request, owner, signOut)
     if (request.method === 'POST' && url.pathname === '/vault/import/save') return await saveImport(request, owner, signOut)
@@ -579,7 +584,7 @@ export async function explorer(request: Request, env: OAuthEnv & PortabilityEnv 
         const display = selected.teamId ? { ...selected, title: `${selected.teamTitle} · ${selected.title}` } : selected
         return page(connectPage(connectionSetup.endpoint, display, run, signOut), 200, new Headers(), interactiveCsp)
       }
-      return await ownerView(url, owner, signOut, connectionSetup, portable, archiveSpaces)
+      return await ownerView(url, owner, signOut, connectionSetup, env, portable, archiveSpaces)
     }
     return notice('This page is unavailable.', 404)
   } catch (error) {

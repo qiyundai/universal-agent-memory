@@ -38,21 +38,32 @@ async function matchingRecords(db: D1Database, spaceId: string, query: string, t
   const required = literalGroups.map((group) => `(${group.join(' AND ')})`).join(' OR ')
   const close = literalGroups.map((group) =>
     group.length === 1 ? group[0] : `NEAR(${group.join(' ')}, 12)`).join(' OR ')
+  const space = `space_id:"${spaceId}" AND `
   const { results } = await db.prepare(`
+    WITH title_hits AS MATERIALIZED (
+      SELECT fields.rowid AS record_rowid, count(*) AS hits
+      FROM json_each(?4) AS term JOIN memory_fts AS fields
+        ON fields.memory_fts MATCH ?7 || '{title path}:"' || term.value || '"'
+      GROUP BY fields.rowid
+    ), nearby AS MATERIALIZED (
+      SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?7 || ?5
+    ), ranked AS MATERIALIZED (
+      SELECT r.rowid, r.id, r.path, r.title, r.type, r.status, r.revision, r.updated_at,
+             (r.title = ?3 COLLATE NOCASE OR r.path = ?3 COLLATE NOCASE) AS exact,
+             coalesce(t.hits, 0) AS title_hits, n.rowid IS NOT NULL AS close_match
+      FROM memory_fts CROSS JOIN records r ON r.rowid = memory_fts.rowid
+      LEFT JOIN title_hits t ON t.record_rowid = r.rowid
+      LEFT JOIN nearby n ON n.rowid = r.rowid
+      WHERE memory_fts MATCH ?1 AND r.space_id = ?2 AND r.status NOT IN ('archived', 'superseded')
+      ORDER BY exact DESC, title_hits DESC, close_match DESC, r.updated_at DESC, r.id LIMIT ?6
+    )
     SELECT r.id, r.path, r.title, r.type, r.status, r.revision, r.updated_at,
            snippet(memory_fts, 3, '', '', ' … ', 24) AS excerpt
-    FROM memory_fts
-    JOIN records r ON r.rowid = memory_fts.rowid
-    WHERE memory_fts MATCH ?1 AND r.space_id = ?2 AND r.status NOT IN ('archived', 'superseded')
-    ORDER BY (r.title = ?3 COLLATE NOCASE OR r.path = ?3 COLLATE NOCASE) DESC,
-      (SELECT COUNT(*) FROM json_each(?4) AS term
-       WHERE EXISTS (SELECT 1 FROM memory_fts AS fields WHERE fields.rowid = r.rowid
-         AND fields.memory_fts MATCH '{title path}:"' || term.value || '"')) DESC,
-      EXISTS (SELECT 1 FROM memory_fts AS nearby WHERE nearby.rowid = r.rowid AND nearby.memory_fts MATCH ?5) DESC,
-      r.updated_at DESC, r.id
-    LIMIT ?6
-  `).bind(`space_id:"${spaceId}" AND ${columns}:(${required})`, spaceId, query, JSON.stringify(terms),
-    `${columns}:(${close})`, limit).all<SearchRecord>()
+    FROM ranked r CROSS JOIN memory_fts ON memory_fts.rowid = r.rowid
+    WHERE memory_fts MATCH ?1
+    ORDER BY r.exact DESC, r.title_hits DESC, r.close_match DESC, r.updated_at DESC, r.id
+  `).bind(`${space}${columns}:(${required})`, spaceId, query, JSON.stringify(terms),
+    `${columns}:(${close})`, limit, space).all<SearchRecord>()
   return results
 }
 

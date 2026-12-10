@@ -10,6 +10,7 @@ const durableTables = [
   'portability_imports', 'portability_import_entries', 'portability_assets',
   'vault_entitlements', 'search_quota_months', 'billing_customers', 'billing_events',
   'knowledge_entities', 'entity_claims',
+  'free_vault_storage', 'hosted_usage',
 ]
 const temporaryTables = ['signup_invites', 'email_login_challenges', 'email_login_sessions', 'team_invites',
   'evidence_index_spaces', 'evidence_index_jobs', 'evidence_passages']
@@ -33,7 +34,8 @@ const maxHeaderBytes = 512
 const rebuildSearch = `INSERT INTO memory_fts (rowid, space_id, title, path, markdown)
   SELECT rowid, space_id, title, path, markdown FROM records;`
 export const maxRecoveryDumpBytes = 64 * 1024 * 1024
-export const maxRecoveryArchiveBytes = maxRecoveryDumpBytes + maxHeaderBytes + nonceLength + tagLength + 1
+export const recoveryArchivePrefixBytes = maxHeaderBytes + nonceLength + tagLength + 1
+export const maxRecoveryArchiveBytes = maxRecoveryDumpBytes + recoveryArchivePrefixBytes
 
 export function identifier(value) {
   return '"' + value.replaceAll('"', '""') + '"'
@@ -64,10 +66,10 @@ function databaseTables(db) {
   return new Set(names)
 }
 
-export function createRecoveryDatabase(migrationName = latest.name) {
+export function createRecoveryDatabase(migrationName = latest.name, path = ':memory:') {
   const version = versions.find(({ name }) => name === migrationName)
   if (!version) throw new Error('Use a migration from the recovery history in this checkout.')
-  const db = new DatabaseSync(':memory:', { allowExtension: false })
+  const db = new DatabaseSync(path, { allowExtension: false })
   try {
     for (const { sql } of migrations.slice(0, version.count)) db.exec(sql)
     databaseTables(db)
@@ -105,26 +107,51 @@ function importAuthorizer(tables, available) {
   }
 }
 
-function loadRecoveryDump(sql, version) {
-  const db = createRecoveryDatabase(version.name)
+function beginRecoveryLoad(version, path) {
+  const db = createRecoveryDatabase(version.name, path)
   try {
+    if (path && path !== ':memory:') db.exec('PRAGMA temp_store = MEMORY;')
     const available = databaseTables(db)
     const tables = new Set(durableTables.filter((name) => available.has(name)))
     const triggers = recoveryTriggers(db)
     db.exec('BEGIN; PRAGMA defer_foreign_keys = TRUE;')
     for (const { name } of triggers) db.exec('DROP TRIGGER ' + identifier(name))
     db.setAuthorizer(importAuthorizer(tables, available))
-    try {
-      db.exec(sql)
-    } finally {
-      db.setAuthorizer(null)
-    }
-    db.exec('COMMIT')
     return { db, triggers }
   } catch {
     db.close()
     throw new Error('Expected a complete data-only export using the recovery table list and matching schema.')
   }
+}
+
+function finishRecoveryLoad(state) {
+  state.db.setAuthorizer(null)
+  state.db.exec('COMMIT')
+  return state
+}
+
+function loadRecoveryDump(sql, version) {
+  const state = beginRecoveryLoad(version)
+  try {
+    state.db.exec(sql)
+    return finishRecoveryLoad(state)
+  } catch {
+    state.db.close()
+    throw new Error('Expected a complete data-only export using the recovery table list and matching schema.')
+  }
+}
+
+export async function loadRecoveryStatements(statements, path, schemaHash = latest.hash) {
+  const version = recoveryVersion(schemaHash)
+  const state = beginRecoveryLoad(version, path)
+  try {
+    for await (const statement of statements) state.db.exec(statement)
+    finishRecoveryLoad(state)
+  } catch (cause) {
+    state.db.close()
+    throw new Error('The data-only export could not be loaded using the recovery schema.', { cause })
+  }
+  return { ...upgradeRecoveryDump(state, version), migration: version.name }
 }
 
 function upgradeRecoveryDump(snapshot, version) {
@@ -167,69 +194,97 @@ function recoveryMetadata(databaseId, capturedAt, schemaHash, sourceMode) {
   return { databaseId: recoveryDatabaseId(databaseId), capturedAt: time.toISOString(), schemaHash, sourceMode }
 }
 
-export function sealRecoveryDump(sql, key, databaseId, capturedAt, { migrationName = latest.name, sourceMode = 'local' } = {}) {
-  if (Buffer.byteLength(sql) > maxRecoveryDumpBytes) throw new Error('The export exceeds the 64 MiB recovery limit.')
+export function recoveryEncryption(key, databaseId, capturedAt, { migrationName = latest.name, sourceMode = 'local' } = {}) {
   const version = versions.find(({ name }) => name === migrationName)
   if (!version) throw new Error('Use a migration from the recovery history in this checkout.')
   const metadata = recoveryMetadata(databaseId, capturedAt, version.hash, sourceMode)
-  const { db } = loadRecoveryDump(sql, version)
-  db.close()
-  const header = Buffer.from(JSON.stringify(metadata) + '\n')
+  const aad = Buffer.concat([magic, Buffer.from(JSON.stringify(metadata) + '\n')])
   const nonce = randomBytes(nonceLength)
   const cipher = createCipheriv('aes-256-gcm', key, nonce, { authTagLength: tagLength })
-  cipher.setAAD(Buffer.concat([magic, header]))
-  const encrypted = Buffer.concat([cipher.update(sql, 'utf8'), cipher.final()])
-  return { metadata, envelope: Buffer.concat([magic, header, nonce, cipher.getAuthTag(), encrypted]) }
+  cipher.setAAD(aad)
+  return { cipher, metadata, version, prefix: Buffer.concat([aad, nonce]), tagLength }
 }
 
-export function openRecoveryDump(envelope, key, { currentOnly = false } = {}) {
-  const lineEnd = envelope.indexOf(10, magic.length)
-  if (!envelope.subarray(0, magic.length).equals(magic) || lineEnd < magic.length ||
-      lineEnd > maxHeaderBytes || lineEnd + 1 + nonceLength + tagLength > envelope.length) {
+export function sealRecoveryDump(sql, key, databaseId, capturedAt, options) {
+  if (Buffer.byteLength(sql) > maxRecoveryDumpBytes) throw new Error('The export exceeds the 64 MiB recovery limit.')
+  const { cipher, metadata, version, prefix } = recoveryEncryption(key, databaseId, capturedAt, options)
+  const { db } = loadRecoveryDump(sql, version)
+  db.close()
+  const encrypted = Buffer.concat([cipher.update(sql, 'utf8'), cipher.final()])
+  return { metadata, envelope: Buffer.concat([prefix, cipher.getAuthTag(), encrypted]) }
+}
+
+export function recoveryDecryption(prefix, bytes, key, maxDumpBytes, { currentOnly = false } = {}) {
+  const lineEnd = prefix.indexOf(10, magic.length)
+  if (!prefix.subarray(0, magic.length).equals(magic) || lineEnd < magic.length ||
+      lineEnd > maxHeaderBytes || lineEnd + 1 + nonceLength + tagLength > prefix.length) {
     throw new Error('The recovery archive has an invalid header.')
   }
   const start = lineEnd + 1
   const nonceEnd = start + nonceLength
   const tagEnd = nonceEnd + tagLength
-  if (envelope.length - tagEnd > maxRecoveryDumpBytes) throw new Error('The archive exceeds the recovery limit.')
+  if (bytes - tagEnd > maxDumpBytes) throw new Error('The archive exceeds the recovery limit.')
+  const decipher = createDecipheriv('aes-256-gcm', key, prefix.subarray(start, nonceEnd), { authTagLength: tagLength })
+  decipher.setAAD(prefix.subarray(0, start))
+  decipher.setAuthTag(prefix.subarray(nonceEnd, tagEnd))
+  function authenticatedMetadata() {
+    let header
+    try {
+      header = JSON.parse(prefix.subarray(magic.length, lineEnd).toString('utf8'))
+    } catch {
+      throw new Error('The recovery archive has invalid authenticated metadata.')
+    }
+    if (!header || typeof header !== 'object') throw new Error('The recovery archive has invalid authenticated metadata.')
+    const version = recoveryVersion(header.schemaHash)
+    if (currentOnly && version !== latest) throw new Error('Capture current recovery controls with the latest migration schema.')
+    return recoveryMetadata(header.databaseId, header.capturedAt, version.hash, header.sourceMode)
+  }
+  return { decipher, payloadStart: tagEnd, authenticatedMetadata }
+}
+
+function recoveryVersion(schemaHash) {
+  const version = versions.find(({ hash }) => hash === schemaHash)
+  if (!version) throw new Error('The archive requires a migration history available in the recovery checkout.')
+  return version
+}
+
+export function openRecoveryDump(envelope, key, options) {
+  const { decipher, payloadStart, authenticatedMetadata } = recoveryDecryption(envelope, envelope.length, key, maxRecoveryDumpBytes, options)
   let sql
   try {
-    const decipher = createDecipheriv('aes-256-gcm', key, envelope.subarray(start, nonceEnd), { authTagLength: tagLength })
-    decipher.setAAD(envelope.subarray(0, start))
-    decipher.setAuthTag(envelope.subarray(nonceEnd, tagEnd))
-    sql = Buffer.concat([decipher.update(envelope.subarray(tagEnd)), decipher.final()]).toString('utf8')
+    sql = Buffer.concat([decipher.update(envelope.subarray(payloadStart)), decipher.final()]).toString('utf8')
   } catch {
     throw new Error('The recovery archive failed authentication.')
   }
-  const header = JSON.parse(envelope.subarray(magic.length, lineEnd).toString('utf8'))
-  const version = versions.find(({ hash }) => hash === header.schemaHash)
-  if (!version) throw new Error('The archive requires a migration history available in the recovery checkout.')
-  if (currentOnly && version !== latest) throw new Error('Capture current recovery controls with the latest migration schema.')
-  const metadata = recoveryMetadata(header.databaseId, header.capturedAt, version.hash, header.sourceMode)
+  const metadata = authenticatedMetadata()
+  const version = recoveryVersion(metadata.schemaHash)
   return { metadata, migration: version.name, ...upgradeRecoveryDump(loadRecoveryDump(sql, version), version) }
 }
 
-export function serializeRecoveryDatabase(db) {
+function* recoveryDataStatements(db) {
   const available = databaseTables(db)
-  return durableTables.filter((table) => available.has(table))
-    .flatMap((table) => rowStatements(table, db.prepare(`SELECT * FROM ${identifier(table)}`).all()))
+  for (const table of durableTables.filter((name) => available.has(name))) {
+    for (const row of db.prepare(`SELECT * FROM ${identifier(table)}`).iterate()) yield* rowStatements(table, [row])
+  }
 }
 
-export function recoveryImportStatements(db, triggers, changeSequence) {
+export function serializeRecoveryDatabase(db) {
+  return [...recoveryDataStatements(db)]
+}
+
+export function* recoveryImportStatements(db, triggers, changeSequence) {
   const virtualTables = db.prepare("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'virtual'").all()
   const counts = [...databaseTables(db), ...virtualTables.map(({ name }) => name)]
     .map((table) => `EXISTS (SELECT 1 FROM ${identifier(table)})`).join(' OR ')
   const guard = 'uam_recovery_target_check'
-  return [
-    'PRAGMA defer_foreign_keys = TRUE;',
-    `CREATE TABLE ${guard} (occupied INTEGER NOT NULL CHECK (occupied = 0)) STRICT;`,
-    `INSERT INTO ${guard} SELECT ${counts};`,
-    `DROP TABLE ${guard};`,
-    ...triggers.map(({ name }) => 'DROP TRIGGER ' + identifier(name) + ';'),
-    ...serializeRecoveryDatabase(db),
-    "DELETE FROM sqlite_sequence WHERE name = 'changes';",
-    ...rowStatements('sqlite_sequence', [{ name: 'changes', seq: changeSequence }]),
-    rebuildSearch,
-    ...triggers.map(({ sql }) => sql + ';'),
-  ]
+  yield 'PRAGMA defer_foreign_keys = TRUE;'
+  yield `CREATE TABLE ${guard} (occupied INTEGER NOT NULL CHECK (occupied = 0)) STRICT;`
+  yield `INSERT INTO ${guard} SELECT ${counts};`
+  yield `DROP TABLE ${guard};`
+  yield* triggers.map(({ name }) => 'DROP TRIGGER ' + identifier(name) + ';')
+  yield* recoveryDataStatements(db)
+  yield "DELETE FROM sqlite_sequence WHERE name = 'changes';"
+  yield* rowStatements('sqlite_sequence', [{ name: 'changes', seq: changeSequence }])
+  yield rebuildSearch
+  yield* triggers.map(({ sql }) => sql + ';')
 }

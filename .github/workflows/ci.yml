@@ -101,12 +101,17 @@ jobs:
           unset UAM_WRANGLER_CONFIG
           jq -e '.name == "uam" and .vars.OAUTH_ISSUER == "https://uam.quietatlas.io" and
             (.d1_databases | any(.binding == "DB" and .database_name == "uam-vault"))' "$config" > /dev/null
+          node scripts/check-free-tier-config.mjs "$config"
+          keep_vars=true
+          if jq -e '.vars | has("UAM_FREE_VAULT_LIMIT")' "$config" > /dev/null; then
+            keep_vars=false
+          fi
 
           wrangler=./node_modules/.bin/wrangler
           "$wrangler" d1 migrations apply uam-vault --remote --config "$config" > /dev/null
           echo 'Production D1 migrations are up to date.'
           WRANGLER_OUTPUT_FILE_PATH="$upload_output" "$wrangler" versions upload \
-            --config "$config" --keep-vars --tag "$GITHUB_SHA" --message "GitHub $GITHUB_SHA" > /dev/null
+            --config "$config" --keep-vars="$keep_vars" --tag "$GITHUB_SHA" --message "GitHub $GITHUB_SHA" > /dev/null
           version="$(jq -ers '[.[] | select(.type == "version-upload") | .version_id] |
             select(length == 1) | .[0] | select(test("^[0-9a-f-]{36}$"))' "$upload_output")"
           "$wrangler" versions deploy "$version@100" --config "$config" --yes --message "GitHub $GITHUB_SHA" > /dev/null
@@ -115,4 +120,11 @@ jobs:
           curl --fail --silent --show-error --max-time 15 --retry 3 \
             https://uam.quietatlas.io/.well-known/oauth-authorization-server |
             jq -e '.issuer == "https://uam.quietatlas.io"' > /dev/null
+          if jq -e '(.vars | has("UAM_FREE_VAULT_LIMIT")) and (.triggers | type == "object" and has("crons"))' "$config" > /dev/null; then
+            schedules="$(jq -c '[.triggers.crons[] | {cron: .}]' "$config")"
+            curl --fail --silent --show-error --max-time 15 --retry 3 --request PUT \
+              --header "Authorization: Bearer $CLOUDFLARE_API_TOKEN" --header 'Content-Type: application/json' \
+              --data "$schedules" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/uam/schedules" |
+              jq -e --argjson expected "$schedules" '.success and (([.result.schedules[] | {cron}] | sort_by(.cron)) == ($expected | sort_by(.cron)))' > /dev/null
+          fi
           echo "Verified UAM deployment $version for $GITHUB_SHA."

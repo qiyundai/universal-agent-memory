@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { readFile, readdir, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { makeFixture, fixtureSql } from '../scripts/fixture.mjs'
 import {
-  createRecoveryDatabase, openRecoveryDump, sealRecoveryDump, serializeRecoveryDatabase, snapshotTables,
+  createRecoveryDatabase, loadRecoveryStatements, openRecoveryDump, sealRecoveryDump, serializeRecoveryDatabase, snapshotTables,
 } from '../scripts/recovery-format.mjs'
 import { prepareRecovery } from '../scripts/recovery-plan.mjs'
+import {
+  openRecoveryFile, protectedDirectory, sealRecoveryFile, withRecoveryScratch, writeRecoveryOutput, writeRecoverySql,
+} from '../scripts/recovery-stream.mjs'
 
 const baseline = '0004_email_sign_in.sql'
 const before = '2026-12-08T10:00:00.000Z'
@@ -88,6 +94,8 @@ test('restores an older current-lineage archive with the latest authorized scope
     current.prepare('UPDATE connections SET revoked_at = ? WHERE id = ?').run(after, fixture.clients.claude.id)
     current.prepare('UPDATE spaces SET title = ? WHERE id = ?').run('Current project name', fixture.space)
     current.prepare('UPDATE vaults SET owner_email = ? WHERE id = ?').run('new-owner@example.invalid', fixture.otherVault)
+    current.prepare('UPDATE free_vault_storage SET record_limit = 100 WHERE vault_id = ?').run(fixture.vault)
+    current.prepare('INSERT INTO hosted_usage VALUES (?, ?, ?)').run('free_searches', '2026-12-08', 7)
 
     const archive = snapshot(backup, key, source, before, { migrationName: baseline })
     const controls = snapshot(current, key, source, after)
@@ -119,6 +127,12 @@ test('restores an older current-lineage archive with the latest authorized scope
     assert.equal(target.prepare(`SELECT count(*) AS count FROM memory_fts WHERE memory_fts MATCH 'archive'`).get().count, 1)
     assert.equal(target.prepare('SELECT count(*) AS count FROM issues').get().count, 0)
     assert.equal(target.prepare('SELECT count(*) AS count FROM checkup_outcomes').get().count, 0)
+    assert.deepEqual(target.prepare(`SELECT content_bytes, change_bytes, retained_records, retained_revisions, active_records
+      FROM free_vault_storage WHERE vault_id = ?`).get(fixture.vault),
+    target.prepare(`SELECT content_bytes, change_bytes, retained_records, retained_revisions, active_records
+      FROM recomputed_vault_storage WHERE vault_id = ?`).get(fixture.vault))
+    assert.equal(target.prepare('SELECT record_limit FROM free_vault_storage WHERE vault_id = ?').get(fixture.vault).record_limit, 100)
+    assert.equal(target.prepare('SELECT used FROM hosted_usage WHERE resource = ?').get('free_searches').used, 7)
     assert.equal(target.prepare('PRAGMA foreign_key_check').get(), undefined)
     assert.throws(() => applyRecovery(target, statements), /CHECK constraint failed/)
     const currentSequence = current.prepare('SELECT max(sequence) AS high FROM changes').get().high
@@ -155,6 +169,67 @@ test('authenticates the archive, rejects unrelated controls, and requires a dist
   } finally {
     db.close()
   }
+})
+
+test('loads streamed snapshots through the same data-only authorization checks', async () => {
+  const fixture = makeFixture()
+  const source = createRecoveryDatabase()
+  let streamed
+  try {
+    fixtureDatabase(source, fixture)
+    streamed = await loadRecoveryStatements(serializeRecoveryDatabase(source), ':memory:')
+    const restored = streamed.db.prepare('SELECT markdown FROM records WHERE id = ?').get(fixture.stateId)
+    assert.deepEqual(restored, source.prepare('SELECT markdown FROM records WHERE id = ?').get(fixture.stateId))
+    await assert.rejects(loadRecoveryStatements(['CREATE TABLE forbidden (value TEXT);'], ':memory:'), /data-only export/)
+  } finally {
+    streamed?.db.close()
+    source.close()
+  }
+})
+
+test('streams compatible archives and rejects tampering before opening the data', async () => {
+  const fixture = makeFixture()
+  const source = createRecoveryDatabase()
+  try {
+    fixtureDatabase(source, fixture)
+    const id = randomUUID()
+    const markdown = 'First line;\nSecond line with an apostrophe and a quoted "value".\nThe owner\'s note.'
+    insertNote(source, fixture, id, 'multiline.md', markdown)
+    const key = archiveKey()
+    await withRecoveryScratch(await protectedDirectory(tmpdir()), async (scratch) => {
+      const input = join(scratch, 'small.sql')
+      const archive = join(scratch, 'streamed.uam')
+      await writeFile(input, serializeRecoveryDatabase(source).join('\n'))
+      await sealRecoveryFile(input, archive, scratch, key, randomUUID(), before, 'local')
+      const bytes = await readFile(archive)
+      const ordinary = openRecoveryDump(bytes, key)
+      const streamed = await openRecoveryFile(archive, scratch, 'opened', key, { currentOnly: true })
+      try {
+        for (const restored of [ordinary, streamed]) {
+          assert.equal(restored.db.prepare('SELECT markdown FROM records WHERE id = ?').get(id).markdown, markdown)
+        }
+      } finally {
+        ordinary.db.close()
+        streamed.db.close()
+      }
+      bytes[bytes.length - 1] ^= 1
+      const tampered = join(scratch, 'tampered.uam')
+      await writeFile(tampered, bytes)
+      await assert.rejects(openRecoveryFile(tampered, scratch, 'rejected', key), /failed authentication/)
+      assert.ok(!(await readdir(scratch)).includes('rejected.sqlite'))
+    })
+  } finally {
+    source.close()
+  }
+})
+
+test('removes partial prepared SQL when a statement exceeds D1’s limit', async () => {
+  await withRecoveryScratch(await protectedDirectory(tmpdir()), async (scratch) => {
+    const output = join(scratch, 'restore.sql')
+    await assert.rejects(writeRecoveryOutput(output, (file) => writeRecoverySql(file, ['SELECT 1;', 'x'.repeat(100_001)])),
+      /100 KB statement limit/)
+    assert.deepEqual(await readdir(scratch), [])
+  })
 })
 
 test('captures current import provenance and revision-linked review data', () => {

@@ -1,6 +1,7 @@
 import { Zip, ZipPassThrough } from 'fflate'
 import { z } from 'zod'
 import { recordId, VaultError } from './contracts'
+import { budgetLimit, managedFree, reserveHostedUsage, type HostedUsageEnvironment } from './hosted-usage'
 import { readBody, readBytes } from './http'
 import { linkedPaths } from './markdown'
 import { archiveLimit, portableDigest, portableFormat, preparePortableFiles, unpackPortableImport } from './portable-files'
@@ -8,7 +9,14 @@ import type { PortableAsset, PortableFormat, PortableNote } from './portable-fil
 import { needsPortableTar, streamPortableTar, type ArchiveEntry } from './portable-tar'
 import { requireSpace, requireSpaceManager, spaceActor, type Vault } from './vault'
 
-export type PortabilityEnv = { PORTABILITY_BUCKET?: R2Bucket }
+type AttachmentPool = Pick<HostedUsageEnvironment, 'UAM_FREE_VAULT_LIMIT'> & {
+  UAM_FREE_ATTACHMENT_POOL_BYTES?: string
+  UAM_FREE_ATTACHMENT_POOL_OBJECTS?: string
+  UAM_FREE_R2_PUTS_PER_MONTH?: string
+  UAM_FREE_R2_READS_PER_MONTH?: string
+}
+
+export type PortabilityEnv = AttachmentPool & { PORTABILITY_BUCKET?: R2Bucket }
 type ImportJob = { id: string; space_id: string; actor_id: string; format: PortableFormat;
   status: 'staging' | 'ready' | 'complete' | 'expired'; diagnostics: string }
 type ImportEntry = { id: string; path: string; title: string; markdown: string; source_path: string; conflict: number }
@@ -19,6 +27,7 @@ type ExportNote = { id: string; path: string; title: string; type: string; statu
 const encoder = new TextEncoder()
 const stagingLifetime = 24 * 60 * 60 * 1000
 const maxPendingImports = 5
+const defaultPoolObjects = 10_000
 const pageSize = 50
 const activeWriter = `(NOT EXISTS (SELECT 1 FROM spaces s JOIN teams t ON t.id = s.vault_id WHERE s.id = ?1)
   OR EXISTS (SELECT 1 FROM effective_team_writers w WHERE w.space_id = ?1 AND w.actor_id = ?2))`
@@ -82,7 +91,11 @@ export async function readPortableSelection(request: Request) {
 export async function cleanupPortableImports(db: D1Database, bucket: R2Bucket) {
   const now = new Date().toISOString()
   await db.prepare(`UPDATE portability_imports SET status = 'expired' WHERE id IN (
-    SELECT id FROM portability_imports WHERE status IN ('staging', 'ready') AND expires_at < ? LIMIT 20
+    SELECT i.id FROM portability_imports i WHERE i.expires_at <= ? AND (
+      i.status = 'ready' OR (i.status = 'staging' AND NOT EXISTS (
+        SELECT 1 FROM portability_assets a WHERE a.import_id = i.id
+      ))
+    ) LIMIT 20
   )`).bind(now).run()
   const { results } = await db.prepare(`SELECT a.object_key FROM portability_assets a
     JOIN portability_imports i ON i.id = a.import_id
@@ -106,7 +119,7 @@ export async function cleanupPortableImports(db: D1Database, bucket: R2Bucket) {
 }
 
 export class PortableVault {
-  constructor(readonly vault: Vault, readonly bucket: R2Bucket) {}
+  constructor(readonly vault: Vault, readonly bucket: R2Bucket, readonly pool: AttachmentPool = {}) {}
 
   private async job(space: string, id: string) {
     requireSpace(this.vault.principal, space, true)
@@ -125,8 +138,23 @@ export class PortableVault {
         JSON.stringify(linkedPaths(note.markdown, note.path)))
   }
 
-  private async reserveAssets(space: string, id: string, assets: PortableAsset[], time: string) {
+  private async reserveOperations(resource: 'r2_puts' | 'r2_reads', units: number) {
+    if (!units || !managedFree(this.pool)) return
+    const limit = budgetLimit(resource === 'r2_puts' ? this.pool.UAM_FREE_R2_PUTS_PER_MONTH : this.pool.UAM_FREE_R2_READS_PER_MONTH)
+    const month = new Date().toISOString().slice(0, 7)
+    if (!await reserveHostedUsage(this.vault.db, resource, month, units, limit)) {
+      throw new VaultError('quota_reached', resource === 'r2_puts'
+        ? 'The shared monthly attachment upload limit has been reached.'
+        : 'The shared monthly attachment download limit has been reached.')
+    }
+  }
+
+  private async reserveAssets(space: string, id: string, assets: PortableAsset[]) {
     if (!assets.length) return []
+    const { UAM_FREE_ATTACHMENT_POOL_BYTES: configuredBytes, UAM_FREE_ATTACHMENT_POOL_OBJECTS: configuredObjects } = this.pool
+    const limited = managedFree(this.pool) || configuredBytes !== undefined || configuredObjects !== undefined
+    const bytes = limited ? budgetLimit(configuredBytes) : null
+    const objects = bytes === 0 ? 0 : configuredObjects === undefined ? defaultPoolObjects : budgetLimit(configuredObjects)
     const candidate = assets.map(({ path, name, hash, bytes }) => ({ path, name, hash, size: bytes.length,
       key: `portable/${space}/${id}/${crypto.randomUUID()}` }))
     const { results } = await this.vault.db.prepare(`
@@ -139,15 +167,20 @@ export class PortableVault {
       INSERT INTO portability_assets (import_id,space_id,path,object_key,display_name,content_hash,byte_size)
       SELECT ?3,?1,json_extract(value,'$.path'),json_extract(value,'$.key'),json_extract(value,'$.name'),
         json_extract(value,'$.hash'),json_extract(value,'$.size') FROM candidates
-      WHERE (SELECT COALESCE(SUM(a.byte_size), 0) FROM portability_assets a
-        JOIN spaces owned ON owned.id = a.space_id JOIN portability_imports i ON i.id = a.import_id
-        WHERE owned.vault_id = (SELECT vault_id FROM spaces WHERE id = ?1)
-        AND (a.published = 1 OR (i.status IN ('staging','ready') AND i.expires_at > ?4)))
+      WHERE EXISTS (SELECT 1 FROM portability_imports WHERE id = ?3 AND status = 'staging' AND expires_at > ?4)
+      AND (SELECT COALESCE(SUM(a.byte_size), 0) FROM portability_assets a JOIN spaces owned ON owned.id = a.space_id
+        WHERE owned.vault_id = (SELECT vault_id FROM spaces WHERE id = ?1))
       + (SELECT COALESCE(SUM(json_extract(value,'$.size')),0) FROM candidates)
       <= COALESCE((SELECT attachment_bytes FROM vault_entitlements WHERE vault_id = (SELECT vault_id FROM spaces WHERE id = ?1)), 9007199254740991)
+      AND CASE WHEN ?5 IS NULL THEN 1 ELSE (
+        SELECT COALESCE(SUM(byte_size), 0) + (SELECT COALESCE(SUM(json_extract(value,'$.size')),0) FROM candidates) <= ?5
+          AND count(*) + (SELECT count(*) FROM candidates) <= ?6
+        FROM portability_assets
+      ) END
       RETURNING path, object_key
-    `).bind(space, JSON.stringify(candidate), id, time)
+    `).bind(space, JSON.stringify(candidate), id, new Date().toISOString(), bytes, objects)
       .all<{ path: string; object_key: string }>()
+    if (results.length === candidate.length) return results
     const { count } = await this.vault.db.prepare(`SELECT count(*) AS count FROM portability_assets a
       WHERE a.space_id = ? AND a.published = 1 AND a.path IN (SELECT value FROM json_each(?))`)
       .bind(space, JSON.stringify(candidate.map((item) => item.path))).first<{ count: number }>() ?? { count: 0 }
@@ -170,7 +203,8 @@ export class PortableVault {
       .bind(space, actor, id, format, JSON.stringify(diagnostics), now, expiry(), maxPendingImports).run()
     if (!staged.meta.changes) throw invalid('Review or discard a pending import before starting another.')
     try {
-      const reserved = await this.reserveAssets(space, id, assets, now)
+      const reserved = await this.reserveAssets(space, id, assets)
+      await this.reserveOperations('r2_puts', reserved.length)
       const byPath = new Map(assets.map((asset) => [asset.path, asset]))
       for (const asset of reserved) {
         const content = byPath.get(asset.path)
@@ -184,7 +218,8 @@ export class PortableVault {
       }
       await this.vault.assertSpaceAccess(space, 'write')
       const ready = await db.prepare(`UPDATE portability_imports SET status = 'ready' WHERE id = ?3 AND status = 'staging'
-        AND space_id = ?1 AND actor_id = ?2 AND ${activeWriter}`).bind(space, actor, id).run()
+        AND expires_at > ?4 AND space_id = ?1 AND actor_id = ?2 AND ${activeWriter}`)
+        .bind(space, actor, id, new Date().toISOString()).run()
       if (!ready.meta.changes) throw new VaultError('not_found', 'The destination space is unavailable.')
     } catch (error) {
       await db.prepare("UPDATE portability_imports SET status = 'expired', expires_at = ? WHERE id = ? AND status = 'staging'")
@@ -242,8 +277,8 @@ export class PortableVault {
             linked_paths,import_fingerprint,import_origin)
           SELECT id,?2,path,title,'note','active',markdown,'[]',1,?4,?4,?3,linked_paths,fingerprint,
             json_object('name',source_path,'format',?6,'entry',1,'imported_at',?4) FROM candidates
-          WHERE (SELECT count(*) FROM candidates) + (SELECT count(*) FROM records r JOIN spaces s ON s.id = r.space_id
-            WHERE s.vault_id = (SELECT vault_id FROM spaces WHERE id = ?2) AND r.status NOT IN ('archived','superseded'))
+          WHERE (SELECT count(*) FROM candidates) + (SELECT c.active_records FROM free_vault_storage c
+            JOIN spaces s ON s.vault_id = c.vault_id WHERE s.id = ?2)
           <= COALESCE((SELECT indexed_notes FROM vault_entitlements WHERE vault_id = (SELECT vault_id FROM spaces WHERE id = ?2)),9007199254740991)
           AND (NOT EXISTS (SELECT 1 FROM portability_assets pending WHERE pending.import_id = ?1 AND NOT EXISTS (
             SELECT 1 FROM portability_assets a WHERE a.space_id = ?2 AND a.path = pending.path AND a.published = 1
@@ -276,8 +311,10 @@ export class PortableVault {
     await this.vault.assertSpaceAccess(space, 'read')
     const asset = await this.vault.db.prepare(`SELECT object_key, display_name FROM portability_assets
       WHERE space_id = ? AND path = ? AND published = 1`).bind(space, path).first<Pick<AssetEntry, 'object_key' | 'display_name'>>()
-    const object = asset ? await this.bucket.get(asset.object_key) : null
-    if (!asset || !object) throw new VaultError('not_found', 'Attachment unavailable.')
+    if (!asset) throw new VaultError('not_found', 'Attachment unavailable.')
+    await this.reserveOperations('r2_reads', 1)
+    const object = await this.bucket.get(asset.object_key)
+    if (!object) throw new VaultError('not_found', 'Attachment unavailable.')
     await this.vault.assertSpaceAccess(space, 'read')
     const filename = encodeURIComponent(asset.display_name).replace(/['()*]/g, (character) => `%${character.charCodeAt(0).toString(16)}`)
     return new Response(object.body, { headers: {
@@ -319,13 +356,15 @@ export class PortableVault {
         WHERE r.space_id = ?1 AND v.revision < r.revision) ELSE 0 END AS history`).bind(space, history ? 1 : 0)
       .first<{ notes: number; assets: number; bytes: number; links: number; history: number }>()
     if (!estimate) throw new Error('Export size estimate unavailable')
+    await this.reserveOperations('r2_reads', estimate.assets)
     const textEntries = estimate.notes + estimate.history
     const splitManifest = textEntries > 250 || estimate.assets > 2000 || estimate.links > 1000
     const parts = splitManifest ? Math.ceil((textEntries + estimate.assets + estimate.notes * 40 + estimate.links) / pageSize) + 5 : 0
     const totalFiles = textEntries + estimate.assets + parts + 2
     const estimatedBytes = estimate.bytes + textEntries * 128 * 1024 + estimate.links * 2048 + totalFiles * 1024
     const tar = needsPortableTar(estimatedBytes, totalFiles)
-    const entries = this.exportEntries(space, history, splitManifest)
+    const attachmentLimit = managedFree(this.pool) ? estimate.assets : Infinity
+    const entries = this.exportEntries(space, history, splitManifest, attachmentLimit)
     return new Response(tar ? streamPortableTar(entries) : streamZip(entries), { headers: {
       'Content-Type': tar ? 'application/x-tar' : 'application/zip',
       'Content-Disposition': `attachment; filename="uam-markdown-vault.${tar ? 'tar' : 'zip'}"`,
@@ -333,7 +372,7 @@ export class PortableVault {
     } })
   }
 
-  private async *exportEntries(space: string, history: boolean, splitManifest: boolean): AsyncGenerator<ArchiveEntry> {
+  private async *exportEntries(space: string, history: boolean, splitManifest: boolean, attachmentLimit: number): AsyncGenerator<ArchiveEntry> {
     const { db } = this.vault
     const records = []
     const assets = []
@@ -364,12 +403,14 @@ export class PortableVault {
       if (splitManifest) yield metadataPart('records', records.splice(0))
     }
     after = ''
-    while (true) {
+    let attachmentsRead = 0
+    while (attachmentsRead < attachmentLimit) {
       const { results } = await db.prepare(`SELECT path, object_key, display_name, content_hash, byte_size FROM portability_assets
         WHERE space_id = ? AND published = 1 AND path > ? COLLATE NOCASE ORDER BY path COLLATE NOCASE LIMIT ?`)
-        .bind(space, after, pageSize).all<AssetEntry>()
+        .bind(space, after, Math.min(pageSize, attachmentLimit - attachmentsRead)).all<AssetEntry>()
       if (!results.length) break
       await this.vault.assertSpaceAccess(space, 'manage')
+      attachmentsRead += results.length
       for (const { object_key, ...asset } of results) {
         const object = await this.bucket.get(object_key)
         if (!object) throw new Error('A vault attachment is unavailable')

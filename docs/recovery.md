@@ -4,7 +4,7 @@ The recovery tool encrypts a logical D1 export with AES-256-GCM. It authenticate
 
 ## Capture
 
-Use an operator-only encrypted volume for both the archive and temporary files. Wrangler writes a temporary plaintext SQL export beside the archive, and the tool removes it when it finishes. Check that location after an interrupted capture. The tool supports data exports up to 64 MiB. [D1 export documentation](https://developers.cloudflare.com/d1/best-practices/import-export-data/)
+Use an operator-only encrypted volume for temporary files. By default, Wrangler writes a temporary SQL export beside the archive and the tool reads up to 64 MiB into memory. Check that location after an interrupted capture. Use an encrypted scratch directory for larger exports. [D1 export documentation](https://developers.cloudflare.com/d1/best-practices/import-export-data/)
 
 Use PowerShell 7 and the database’s exact name from its Wrangler configuration. Use `--mode local` for a fictional local rehearsal with a fixture owner email and project grant. Use `--mode remote` to capture a hosted source you administer.
 
@@ -17,10 +17,41 @@ npm run recovery -- snapshot --config $uamConfig --database $uamSource --mode lo
 Remove-Item Env:UAM_RECOVERY_KEY
 ```
 
+## Larger databases
+
+Pass `--encrypted-scratch` to both `snapshot` and `prepare` to use disk-backed recovery. Choose an existing, operator-only directory on a volume protected by your operating system. Allow space for the export, both SQLite copies and their journals, and the prepared SQL. The tool removes temporary working files when it finishes. Check for an abandoned `uam-recovery-*` directory after an interruption and remove it before reusing the volume.
+
+Use the same archive format and recovery key for both captures. The disk-backed path authenticates each archive before SQLite loads it. It checks the size of the input and prepared files against D1’s 5 GiB bulk-import limit and rejects SQL statements above 100 KB. If a file or statement exceeds those bounds, use a separate reviewed D1 restore procedure. [D1 import and export](https://developers.cloudflare.com/d1/best-practices/import-export-data/) · [D1 limits](https://developers.cloudflare.com/d1/platform/limits/)
+
+For a hosted capture, use the exact database name from the Wrangler configuration. A running export blocks requests to that D1 database, so schedule the captures during an appropriate maintenance window. [D1 export API](https://developers.cloudflare.com/api/resources/d1/subresources/database/methods/export/)
+
+```powershell
+$env:UAM_RECOVERY_KEY = Read-Host -MaskInput '32-byte recovery key in hexadecimal'
+$uamConfig = Read-Host 'Path to the source Wrangler configuration'
+$uamSource = Read-Host 'Exact source database name'
+$uamScratch = Read-Host 'Path to an existing operator-only encrypted directory'
+$uamArchive = Read-Host 'Absolute path for the new archive'
+npm run recovery -- snapshot --config $uamConfig --database $uamSource --mode remote --output $uamArchive --encrypted-scratch $uamScratch
+Remove-Item Env:UAM_RECOVERY_KEY
+```
+
+After capturing the newer controls, prepare both archives and put the plaintext output and attachment manifest inside the encrypted directory.
+
+```powershell
+$env:UAM_RECOVERY_KEY = Read-Host -MaskInput '32-byte recovery key in hexadecimal'
+$uamBackup = Read-Host 'Path to the older archive'
+$uamCurrent = Read-Host 'Path to the newer archive'
+$uamTargetId = Read-Host 'UUID of the empty target D1 database'
+$uamRestore = Join-Path $uamScratch 'restore.sql'
+$uamManifest = Join-Path $uamScratch 'attachments.json'
+npm run recovery -- prepare --backup $uamBackup --current $uamCurrent --target-database-id $uamTargetId --output $uamRestore --attachment-manifest $uamManifest --encrypted-scratch $uamScratch
+Remove-Item Env:UAM_RECOVERY_KEY
+```
+
 ## Rehearse in isolation
 
 1. Pause source writes. Capture a second archive from the same source database and mode after the backup. The tool requires a newer, trusted capture. If current ownership and deletions cannot be established, keep the archives isolated.
-2. Create a distinct, empty D1 database for the rehearsal and note its UUID. Prepare the SQL. Review the printed target UUID and migration before using the output.
+2. Create a distinct, empty D1 database for the rehearsal and note its UUID. Prepare the SQL. Review the printed target UUID and migration before using the output. Add `--encrypted-scratch` as shown above if either archive exceeds 64 MiB.
 
    ```powershell
    $env:UAM_RECOVERY_KEY = Read-Host -MaskInput '32-byte recovery key in hexadecimal'

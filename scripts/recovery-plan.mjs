@@ -13,6 +13,8 @@ const controlQueries = {
   vault_entitlements: ['vault_id', 'plan', 'attachment_bytes', 'indexed_notes', 'space_limit', 'history_days', 'monthly_searches'],
   search_quota_months: ['vault_id', 'month', 'used'],
   billing_customers: ['vault_id', 'customer_id', 'subscription_id', 'check_version'],
+  free_vault_storage: ['vault_id', 'byte_limit', 'record_limit', 'revision_limit'],
+  hosted_usage: ['resource', 'period', 'used'],
 }
 
 function copyControls(target, current) {
@@ -157,6 +159,8 @@ function applyOmissions(db, restoredAt) {
     DELETE FROM search_quota_months;
     INSERT INTO search_quota_months SELECT c.* FROM current_search_quota_months c JOIN vaults v ON v.id = c.vault_id
       WHERE NOT EXISTS (SELECT 1 FROM excluded_vaults e WHERE e.id = v.id);
+    DELETE FROM hosted_usage;
+    INSERT INTO hosted_usage SELECT resource, period, used FROM current_hosted_usage;
     DELETE FROM billing_customers;
     INSERT INTO billing_customers (vault_id, customer_id, subscription_id, check_version)
       SELECT c.* FROM current_billing_customers c JOIN vaults v ON v.id = c.vault_id
@@ -166,6 +170,15 @@ function applyOmissions(db, restoredAt) {
     UPDATE spaces AS old SET title = c.title FROM current_spaces c WHERE c.id = old.id AND c.vault_id = old.vault_id;
     UPDATE teams AS old SET title = c.title FROM current_teams c WHERE c.id = old.id;
     UPDATE team_memberships AS old SET role = m.role FROM retained_team_members m WHERE m.id = old.id;
+    INSERT INTO free_vault_storage
+    SELECT r.vault_id, r.content_bytes, r.change_bytes, r.retained_records, r.retained_revisions, r.active_records,
+      c.byte_limit, c.record_limit, c.revision_limit
+    FROM recomputed_vault_storage r JOIN current_free_vault_storage c ON c.vault_id = r.vault_id WHERE true
+    ON CONFLICT (vault_id) DO UPDATE SET
+      content_bytes = excluded.content_bytes, change_bytes = excluded.change_bytes,
+      retained_records = excluded.retained_records, retained_revisions = excluded.retained_revisions,
+      active_records = excluded.active_records,
+      byte_limit = excluded.byte_limit, record_limit = excluded.record_limit, revision_limit = excluded.revision_limit;
   `)
   db.prepare(`
     UPDATE team_memberships AS old SET revoked_at = coalesce(old.revoked_at,
@@ -189,51 +202,56 @@ function lastChange(db) {
   ) AS sequence`).get().sequence
 }
 
-export function prepareRecovery(backupEnvelope, currentEnvelope, key, targetDatabaseId, restoredAt = new Date().toISOString()) {
+export function prepareRecoveryState(backup, current, targetDatabaseId, restoredAt = new Date().toISOString()) {
   const targetId = recoveryDatabaseId(targetDatabaseId)
+  const backupTime = Date.parse(backup.metadata.capturedAt)
+  const currentTime = Date.parse(current.metadata.capturedAt)
+  if (backup.metadata.databaseId !== current.metadata.databaseId ||
+      backup.metadata.sourceMode !== current.metadata.sourceMode || !(backupTime < currentTime)) {
+    throw new Error('Use newer recovery controls from the same source database and mode as the backup.')
+  }
+  if (targetId === backup.metadata.databaseId) throw new Error('Recover into a distinct, empty target database.')
+  const changeSequence = Math.max(lastChange(backup.db), lastChange(current.db))
+  const backupSequence = backup.db.prepare('SELECT coalesce(max(sequence), 0) AS sequence FROM changes').get().sequence
+  const newerChanges = current.db.prepare('SELECT count(*) AS count FROM changes WHERE sequence > ?').get(backupSequence).count
+  copyControls(backup.db, current.db)
+  const omitted = markOmissions(backup.db)
+  backup.db.exec('BEGIN; PRAGMA defer_foreign_keys = TRUE;')
+  applyOmissions(backup.db, restoredAt)
+  invalidateCredentials(backup.db, restoredAt)
+  backup.db.exec('COMMIT;')
+  if (backup.db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Recovered data did not pass the integrity check.')
+  const statements = recoveryImportStatements(backup.db, backup.triggers, changeSequence)
+  const attachments = backup.db.prepare(`
+    SELECT space_id, path, object_key, content_hash, byte_size FROM portability_assets
+    WHERE published = 1 ORDER BY space_id, path
+  `).all()
+  return {
+    statements,
+    attachments,
+    report: {
+      sourceDatabaseId: backup.metadata.databaseId,
+      sourceMode: backup.metadata.sourceMode,
+      targetDatabaseId: targetId,
+      backupMigration: backup.migration,
+      targetMigration: current.migration,
+      backupCapturedAt: backup.metadata.capturedAt,
+      controlsCapturedAt: current.metadata.capturedAt,
+      newerRecordedChanges: newerChanges,
+      ...omitted,
+      retainedRecords: backup.db.prepare('SELECT count(*) AS count FROM records').get().count,
+      retainedAttachments: attachments.length,
+    },
+  }
+}
+
+export function prepareRecovery(backupEnvelope, currentEnvelope, key, targetDatabaseId, restoredAt) {
   const backup = openRecoveryDump(backupEnvelope, key)
   let current
   try {
     current = openRecoveryDump(currentEnvelope, key, { currentOnly: true })
-    const backupTime = Date.parse(backup.metadata.capturedAt)
-    const currentTime = Date.parse(current.metadata.capturedAt)
-    if (backup.metadata.databaseId !== current.metadata.databaseId ||
-        backup.metadata.sourceMode !== current.metadata.sourceMode || currentTime <= backupTime) {
-      throw new Error('Use newer recovery controls from the same source database and mode as the backup.')
-    }
-    if (targetId === backup.metadata.databaseId) throw new Error('Recover into a distinct, empty target database.')
-    const changeSequence = Math.max(lastChange(backup.db), lastChange(current.db))
-    const backupSequence = backup.db.prepare('SELECT coalesce(max(sequence), 0) AS sequence FROM changes').get().sequence
-    const newerChanges = current.db.prepare('SELECT count(*) AS count FROM changes WHERE sequence > ?').get(backupSequence).count
-    copyControls(backup.db, current.db)
-    const omitted = markOmissions(backup.db)
-    backup.db.exec('BEGIN; PRAGMA defer_foreign_keys = TRUE;')
-    applyOmissions(backup.db, restoredAt)
-    invalidateCredentials(backup.db, restoredAt)
-    backup.db.exec('COMMIT;')
-    if (backup.db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Recovered data did not pass the integrity check.')
-    const statements = recoveryImportStatements(backup.db, backup.triggers, changeSequence)
-    const attachments = backup.db.prepare(`
-      SELECT space_id, path, object_key, content_hash, byte_size FROM portability_assets
-      WHERE published = 1 ORDER BY space_id, path
-    `).all()
-    return {
-      statements,
-      attachments,
-      report: {
-        sourceDatabaseId: backup.metadata.databaseId,
-        sourceMode: backup.metadata.sourceMode,
-        targetDatabaseId: targetId,
-        backupMigration: backup.migration,
-        targetMigration: current.migration,
-        backupCapturedAt: backup.metadata.capturedAt,
-        controlsCapturedAt: current.metadata.capturedAt,
-        newerRecordedChanges: newerChanges,
-        ...omitted,
-        retainedRecords: backup.db.prepare('SELECT count(*) AS count FROM records').get().count,
-        retainedAttachments: attachments.length,
-      },
-    }
+    const result = prepareRecoveryState(backup, current, targetDatabaseId, restoredAt)
+    return { ...result, statements: [...result.statements] }
   } finally {
     current?.db.close()
     backup.db.close()
