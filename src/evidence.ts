@@ -1,9 +1,10 @@
 import { z } from 'zod'
 import { meteredSearch } from './billing'
 import { recordId } from './contracts'
-import { embedEvidence, encoder, passageOffsets, pilotVaults, type EvidenceEnvironment, type Offsets } from './evidence-index'
+import { embedEvidence, encoder, passageOffsets, pilotVaults, reserveEmbeddingInput, type EvidenceEnvironment, type Offsets } from './evidence-index'
 import { entityEvidence } from './entities'
 import { queryRelatedRecords } from './graph'
+import { budgetLimit, managedFree, reserveHostedUsage } from './hosted-usage'
 import { markdownPassages } from './markdown'
 import { searchMatches, searchTerms, searchWords } from './search'
 import { spaceVault, type Vault } from './vault'
@@ -37,10 +38,10 @@ function exactTitle(note: Note, query: string) {
 async function readNotes(db: D1Database, space: string, ids: string[]) {
   if (!ids.length) return []
   const { results } = await db.prepare(`
-    SELECT id, path, title, revision, markdown FROM records
-    WHERE space_id = ? AND status NOT IN ('archived', 'superseded')
-    AND id IN (SELECT value FROM json_each(?))
-  `).bind(space, JSON.stringify(ids)).all<Note>()
+    SELECT r.id, r.path, r.title, r.revision, r.markdown
+    FROM json_each(?) AS requested CROSS JOIN records r ON r.id = requested.value
+    WHERE r.space_id = ? AND r.status NOT IN ('archived', 'superseded')
+  `).bind(JSON.stringify(ids), space).all<Note>()
   return results
 }
 
@@ -86,6 +87,9 @@ async function lexical(db: D1Database, space: string, query: string, terms: stri
 
 async function semantic(db: D1Database, env: EvidenceEnvironment, space: string, query: string) {
   if (!env.UAM_EMBEDDINGS || !env.UAM_VECTORS) return null
+  const limited = managedFree(env)
+  const queryLimit = budgetLimit(env.UAM_VECTOR_QUERIES_PER_MONTH)
+  if (limited && (!queryLimit || !budgetLimit(env.UAM_EMBEDDING_BYTES_PER_DAY))) return null
   const ready = await db.prepare(`
     SELECT 1 FROM evidence_passages p JOIN records r ON r.id = p.record_id AND r.revision = p.revision
     WHERE p.space_id = ?1 AND r.space_id = p.space_id AND p.materialized_at IS NOT NULL
@@ -93,6 +97,9 @@ async function semantic(db: D1Database, env: EvidenceEnvironment, space: string,
   `).bind(space).first()
   if (!ready) return null
   try {
+    const today = new Date().toISOString().slice(0, 10)
+    if (limited && (!await reserveHostedUsage(db, 'vector_queries', today.slice(0, 7), 1, queryLimit)
+      || !await reserveEmbeddingInput(db, env, [query], today))) return null
     const [vector] = await embedEvidence(env, [query])
     if (!vector) return null
     const { matches } = await env.UAM_VECTORS.query(vector, { namespace: space, topK: 40 })
@@ -253,5 +260,5 @@ export async function searchEvidence(vault: Vault, env: EvidenceEnvironment, inp
       estimated_tokens: evidence.length ? Math.ceil(bytes / 3) : 0,
       evidence,
     }
-  })
+  }, env)
 }

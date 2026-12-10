@@ -24,6 +24,8 @@ Set `UAM_SIGNUP_LIMIT` to the maximum number of vaults for this deployment. Add 
 
 Deployments can use `EMAIL_AUTH_LIMIT` for per-IP sign-in throttling and `OAUTH_REGISTRATION_LIMIT` for per-IP dynamic client registration throttling. The email flow also limits sends and code attempts per address in D1.
 
+For an invite-only hosted Free cohort, use the [Free tier deployment and capacity runbook](docs/free-tier.md).
+
 ### Production releases
 
 After Core checks pass on `main`, GitHub Actions applies pending D1 migrations, deploys the checked Worker version, and checks health and OAuth discovery at the production hostname. The `production` GitHub environment accepts `main` and supplies `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and `UAM_WRANGLER_CONFIG`. The token needs Editor access to the existing `uam` Worker and D1 Write for its account. Manage route changes separately in Cloudflare. [Worker permissions](https://developers.cloudflare.com/workers/authorization/workers/)

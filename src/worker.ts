@@ -3,8 +3,9 @@ import { billingWebhook, quotaError, type BillingEnvironment } from './billing'
 import { Checkups } from './checkups'
 import { recordId, revisionNumber, VaultError } from './contracts'
 import { emailAuthEnabled, handleEmailAuth } from './email-auth'
-import { evidenceIndexTick, type EvidenceEnvironment } from './evidence-index'
+import { evidenceIndexTick, evidenceVaultsFor, type EvidenceEnvironment } from './evidence-index'
 import { reviewRelationship } from './graph'
+import { managedFree, pruneHostedUsage, reserveFreeRequest } from './hosted-usage'
 import { json, readBody, RequestTooLarge } from './http'
 import { memoryMcp } from './mcp'
 import { handleOAuth, isOAuthRequest } from './oauth'
@@ -45,8 +46,19 @@ async function trialRequest(request: Request, path: string, vault: Vault): Promi
 async function serveMcp(request: Request, vault: Vault, oauth: boolean, env: WorkerEnv): Promise<Response> {
   if (request.method !== 'POST') return json({ code: 'method_not_allowed' }, 405, new Headers({ Allow: 'POST' }))
   const body = await readBody(request, 160_000)
+  let units = 1
+  if (managedFree(env) && body.trimStart().startsWith('[')) {
+    try {
+      const batch: unknown = JSON.parse(body)
+      if (Array.isArray(batch)) units = Math.max(1, Math.min(batch.length, 100))
+    } catch {}
+  }
+  if (!await reserveFreeRequest(env.DB, env, vault.principal.vault_id, units)) {
+    return json({ code: 'quota_reached', message: 'Free usage has reached its daily limit. Try again after 00:00 UTC.' }, 429)
+  }
   const forwarded = new Request(request.url, { method: 'POST', headers: request.headers, body })
-  const result = await memoryMcp(vault, oauth, env).fetch(forwarded)
+  const scopes = await evidenceVaultsFor(env.DB, env, vault.principal.vault_id)
+  const result = await memoryMcp(vault, oauth, { ...env, UAM_PILOT_VAULTS: scopes.join(',') }).fetch(forwarded)
   const headers = new Headers(result.headers)
   headers.set('Cache-Control', 'no-store')
   headers.set('X-Content-Type-Options', 'nosniff')
@@ -68,7 +80,7 @@ async function fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
     env = { ...env, OAUTH_ISSUER: env.OAUTH_LEGACY_ISSUER, OAUTH_KV: env.OAUTH_LEGACY_KV }
   }
   if (path === '/health' && request.method === 'GET') return json({ status: 'ok' })
-  const startSignup = path === '/' && request.method === 'GET' && env.UAM_SIGNUP_LIMIT !== undefined
+  const startSignup = path === '/' && request.method === 'GET' && (env.UAM_SIGNUP_LIMIT !== undefined || managedFree(env))
   if (startSignup || path === '/vault' || path.startsWith('/vault/')) return explorer(request, env, ctx, connectOrigin)
   const trial = env.TRIAL_MODE === 'enabled' &&
     ['/trial/checkups', '/trial/approvals', '/trial/relationships'].includes(path)
@@ -115,8 +127,11 @@ async function fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): P
 
 export default {
   fetch,
-  scheduled(_event, env, ctx) {
+  scheduled(event, env, ctx) {
     ctx.waitUntil(evidenceIndexTick(env.DB, env))
     if (env.PORTABILITY_BUCKET) ctx.waitUntil(cleanupPortableImports(env.DB, env.PORTABILITY_BUCKET))
+    if (managedFree(env) && event.scheduledTime % 86_400_000 === 0) {
+      ctx.waitUntil(pruneHostedUsage(env.DB, new Date(event.scheduledTime)))
+    }
   },
 } satisfies ExportedHandler<WorkerEnv>

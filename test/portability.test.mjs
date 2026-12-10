@@ -7,49 +7,67 @@ import { memoryBundle } from '../scripts/bundle.mjs'
 import { fixtureSql, makeFixture } from '../scripts/fixture.mjs'
 
 const fixture = makeFixture()
+const workerOptions = {
+  modules: true, ...memoryBundle(), compatibilityDate: '2026-12-01', compatibilityFlags: ['nodejs_compat'],
+  d1Databases: ['DB'], r2Buckets: ['PORTABILITY_BUCKET'],
+}
 const emulator = new Miniflare(convertV4MiniflareOptions({
   host: '127.0.0.1', cf: false, telemetry: { enabled: false },
-  workers: [{ name: 'memory', modules: true, ...memoryBundle(), compatibilityDate: '2026-12-01',
-    compatibilityFlags: ['nodejs_compat'], bindings: { TRIAL_MODE: 'enabled' }, d1Databases: ['DB'],
-    r2Buckets: ['PORTABILITY_BUCKET'], ratelimits: { REQUEST_LIMIT: { namespace_id: '1012', simple: { limit: 120, period: 60 } } } }],
+  workers: [
+    { name: 'memory', ...workerOptions, bindings: { TRIAL_MODE: 'enabled' },
+      ratelimits: { REQUEST_LIMIT: { namespace_id: '1012', simple: { limit: 120, period: 60 } } } },
+    { name: 'pooled', ...workerOptions, d1Databases: { DB: 'portability-pool' },
+      r2Buckets: { PORTABILITY_BUCKET: 'portability-pool' },
+      bindings: { TRIAL_MODE: 'enabled', UAM_FREE_VAULT_LIMIT: '5', UAM_FREE_ATTACHMENT_POOL_BYTES: '10',
+        UAM_FREE_ATTACHMENT_POOL_OBJECTS: '2', UAM_FREE_R2_PUTS_PER_MONTH: '10', UAM_FREE_R2_READS_PER_MONTH: '10' },
+      ratelimits: { REQUEST_LIMIT: { namespace_id: '1013', simple: { limit: 120, period: 60 } } } },
+  ],
 }))
 
 const origin = 'http://localhost'
 let worker
 let db
+let pooled
+let poolDb
+let poolBucket
 
 before(async () => {
   worker = await emulator.getWorker('memory')
   db = await emulator.getD1Database('DB', 'memory')
+  pooled = await emulator.getWorker('pooled')
+  poolDb = await emulator.getD1Database('DB', 'pooled')
+  poolBucket = await emulator.getR2Bucket('PORTABILITY_BUCKET', 'pooled')
   const migrations = new URL('../migrations/', import.meta.url)
-  for (const name of (await readdir(migrations)).sort()) {
-    const migration = await readFile(new URL(name, migrations), 'utf8')
-    try {
-      await db.batch(migration.trim().split(/\r?\n\s*\r?\n/).map((sql) => db.prepare(sql)))
-    } catch (error) {
-      throw new Error(`Migration ${name} failed`, { cause: error })
+  for (const database of [db, poolDb]) {
+    for (const name of (await readdir(migrations)).sort()) {
+      const migration = await readFile(new URL(name, migrations), 'utf8')
+      try {
+        await database.batch(migration.trim().split(/\r?\n\s*\r?\n/).map((sql) => database.prepare(sql)))
+      } catch (error) {
+        throw new Error(`Migration ${name} failed`, { cause: error })
+      }
     }
+    await database.batch(fixtureSql(fixture).trim().split(/;\n/).map((sql) => database.prepare(sql)))
   }
-  await db.batch(fixtureSql(fixture).trim().split(/;\n/).map((sql) => db.prepare(sql)))
 })
 
 after(async () => emulator.dispose())
 
-function send(path, body, token = fixture.clients.owner.token) {
+function send(path, body, token = fixture.clients.owner.token, target = worker) {
   const headers = { Cookie: `uam_trial=${token}`, Origin: origin }
-  return worker.fetch(new Request(`${origin}${path}`, { method: body ? 'POST' : 'GET', headers, body, redirect: 'manual' }))
+  return target.fetch(new Request(`${origin}${path}`, { method: body ? 'POST' : 'GET', headers, body, redirect: 'manual' }))
 }
 
 function zip(entries) {
   return zipSync(Object.fromEntries(Object.entries(entries).map(([path, content]) => [path, strToU8(content)])))
 }
 
-function upload(bytes, format, space = fixture.space) {
+function upload(bytes, format, space = fixture.space, token, target) {
   const body = new FormData()
   body.set('archive', new Blob([bytes], { type: 'application/zip' }), 'import.zip')
   body.set('format', format)
   body.set('space', space)
-  return send('/vault/import/archive', body)
+  return send('/vault/import/archive', body, token, target)
 }
 
 function selection(html, space = fixture.space) {
@@ -158,4 +176,80 @@ test('unpacks a Notion export wrapper and enforces attachment quotas before and 
   assert.match(await textOf(await send('/vault/import/commit', fields), 400), /storage or note limit/)
   assert.equal(await db.prepare("SELECT id FROM records WHERE path = 'Quotas/Report.md'").first(), null)
   assert.equal((await send('/vault/import/discard', fields)).status, 303)
+})
+
+function poolUpload(space, token, name, content) {
+  return upload(zip({ [`${name}.md`]: `# ${name}\n[File](${encodeURIComponent(name)}.png)`, [`${name}.png`]: content }),
+    'markdown', space, token, pooled)
+}
+
+test('reserves shared attachment bytes atomically and frees capacity after removal', async () => {
+  const attempts = [
+    { space: fixture.space, token: fixture.clients.owner.token, name: 'First' },
+    { space: fixture.otherSpace, token: fixture.clients.secondOwner.token, name: 'Second' },
+  ]
+  const responses = await Promise.all(attempts.map(({ space, token, name }) => poolUpload(space, token, name, '12345678')))
+  assert.deepEqual(responses.map(({ status }) => status).sort(), [200, 400])
+  const acceptedIndex = responses.findIndex(({ status }) => status === 200)
+  const { space, token } = attempts[acceptedIndex]
+  const other = attempts[1 - acceptedIndex]
+  const fields = selection(await textOf(responses[acceptedIndex]), space)
+  assert.match(await textOf(responses[1 - acceptedIndex], 400), /attachment storage limit/)
+  assert.match(await textOf(await send('/vault/import/commit', fields, token, pooled)), /Saved 1 note/)
+  const asset = await poolDb.prepare('SELECT path, object_key FROM portability_assets WHERE space_id = ? AND published = 1')
+    .bind(space).first()
+  assert.equal((await poolBucket.list()).objects.length, 1)
+  assert.equal(await textOf(await send(`/vault/attachment?${new URLSearchParams({ space, path: asset.path })}`,
+    undefined, token, pooled)), '12345678')
+  assert.equal((await send('/vault/attachment/remove', new URLSearchParams({ space, path: asset.path, confirmed: 'yes' }),
+    token, pooled)).status, 303)
+  assert.equal(await poolBucket.head(asset.object_key), null)
+  const retry = selection(await textOf(await poolUpload(other.space, other.token, other.name, '12345678')), other.space)
+  assert.equal((await send('/vault/import/discard', retry, other.token, pooled)).status, 303)
+})
+
+test('keeps expired in-flight reservations against the attachment object limit', async () => {
+  const { space } = fixture
+  const token = fixture.clients.owner.token
+  const first = selection(await textOf(await poolUpload(space, token, 'In flight', 'x')))
+  const firstId = first.get('import_id')
+  const asset = await poolDb.prepare('SELECT object_key FROM portability_assets WHERE import_id = ?').bind(firstId).first()
+  const second = selection(await textOf(await poolUpload(space, token, 'Second tiny file', 'y')))
+  await poolDb.prepare("UPDATE portability_imports SET status = 'staging', expires_at = ? WHERE id = ?")
+    .bind('2000-01-01T00:00:00.000Z', firstId).run()
+  assert.match(await textOf(await poolUpload(space, token, 'Third tiny file', 'z'), 400), /attachment storage limit/)
+  assert.ok(await poolBucket.head(asset.object_key))
+  await poolDb.prepare("UPDATE portability_imports SET status = 'expired' WHERE id = ?").bind(firstId).run()
+  const third = selection(await textOf(await poolUpload(space, token, 'Third tiny file', 'z')))
+  assert.equal(await poolBucket.head(asset.object_key), null)
+  assert.equal((await send('/vault/import/discard', second, token, pooled)).status, 303)
+  assert.equal((await send('/vault/import/discard', third, token, pooled)).status, 303)
+})
+
+test('charges shared put and read budgets before using R2', async () => {
+  const { space } = fixture
+  const token = fixture.clients.owner.token
+  const month = new Date().toISOString().slice(0, 7)
+  const setUsage = (resource, used) => poolDb.prepare(`INSERT INTO hosted_usage (resource, period, used)
+    VALUES (?, ?, ?) ON CONFLICT (resource, period) DO UPDATE SET used = excluded.used`).bind(resource, month, used).run()
+  await setUsage('r2_puts', 10)
+  assert.match(await textOf(await poolUpload(space, token, 'Budgeted file', 'x'), 429), /monthly attachment upload limit/)
+  assert.equal((await poolBucket.list()).objects.length, 0)
+  await setUsage('r2_puts', 9)
+  const fields = selection(await textOf(await poolUpload(space, token, 'Budgeted file', 'x')))
+  assert.match(await textOf(await send('/vault/import/commit', fields, token, pooled)), /Saved 1 note/)
+  const asset = await poolDb.prepare('SELECT path FROM portability_assets WHERE import_id = ?').bind(fields.get('import_id')).first()
+  const download = `/vault/attachment?${new URLSearchParams({ space, path: asset.path })}`
+  const exportPath = `/vault/export?space=${space}&format=portable`
+  await setUsage('r2_reads', 9)
+  const response = await send(exportPath, undefined, token, pooled)
+  assert.equal(response.status, 200)
+  const archive = unzipSync(new Uint8Array(await response.arrayBuffer()))
+  assert.equal(strFromU8(archive[asset.path]), 'x')
+  assert.match(await textOf(await send(download, undefined, token, pooled), 429), /monthly attachment download limit/)
+  await setUsage('r2_reads', 9)
+  assert.equal(await textOf(await send(download, undefined, token, pooled)), 'x')
+  assert.match(await textOf(await send(exportPath, undefined, token, pooled), 429), /monthly attachment download limit/)
+  assert.equal((await send('/vault/attachment/remove', new URLSearchParams({ space, path: asset.path, confirmed: 'yes' }),
+    token, pooled)).status, 303)
 })

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { readdir, readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
@@ -8,16 +8,24 @@ import { memoryBundle } from '../scripts/bundle.mjs'
 const setupPath = '/vault?view=connect'
 const signupCookieName = '__Host-uam_signup'
 const formHeaders = { 'Content-Type': 'application/x-www-form-urlencoded' }
+const sender = 'codes@example.com'
+const emailSecret = 'test-only-email-sign-in-secret-for-the-worker'
 
-async function signupFixture(t, limit, names) {
+async function signupFixture(t, limit, names, { freeLimit, emailMode = false } = {}) {
   const bundle = memoryBundle()
   const emulator = new Miniflare(convertV4MiniflareOptions({
     host: '127.0.0.1', cf: false, telemetry: { enabled: false },
     workers: names.map((name) => ({
       name, routes: [`${name}.memory.test/*`], modules: true, ...bundle,
       compatibilityDate: '2026-12-01', compatibilityFlags: ['nodejs_compat', 'global_fetch_strictly_public'],
-      access: { aud: 'memory-signup-test', identity: { email: `${name}@example.com` } },
-      bindings: { UAM_SIGNUP_LIMIT: limit, OAUTH_ISSUER: `https://${name}.memory.test` },
+      ...(!emailMode ? { access: { aud: 'memory-signup-test', identity: { email: `${name}@example.com` } } } : {}),
+      bindings: {
+        OAUTH_ISSUER: `https://${name}.memory.test`,
+        ...(limit === undefined ? {} : { UAM_SIGNUP_LIMIT: limit }),
+        ...(freeLimit === undefined ? {} : { UAM_FREE_VAULT_LIMIT: freeLimit }),
+        ...(emailMode ? { UAM_EMAIL_SIGN_IN: 'enabled', UAM_EMAIL_AUTH_SECRET: emailSecret, UAM_EMAIL_FROM: sender } : {}),
+      },
+      ...(emailMode ? { email: { send_email: [{ name: 'EMAIL', allowed_sender_addresses: [sender] }] } } : {}),
       d1Databases: { DB: 'shared-signups' }, kvNamespaces: ['OAUTH_KV'],
       ratelimits: { REQUEST_LIMIT: { namespace_id: '1001', simple: { limit: 120, period: 60 } } },
     })),
@@ -32,11 +40,26 @@ async function signupFixture(t, limit, names) {
 
   return {
     database,
-    browser(name) {
+    async invite(name) {
+      const email = `${name}@example.com`
+      const expiry = '2099-01-01T00:00:00.000Z'
+      const token = randomBytes(32).toString('base64url')
+      await database.batch([
+        database.prepare('INSERT INTO signup_invites (email, expires_at) VALUES (?, ?)').bind(email, expiry),
+        database.prepare('INSERT INTO email_login_sessions (token_digest, email, expires_at, created_at) VALUES (?, ?, ?, ?)')
+          .bind(createHmac('sha256', emailSecret).update(`session:${token}`).digest('base64url'), email, expiry, new Date().toISOString()),
+      ])
+      return `__Host-uam_email_session=${token}`
+    },
+    browser(name, session) {
       const origin = `https://${name}.memory.test`
       return {
         origin,
-        fetch: (path, init) => emulator.dispatchFetch(`${origin}${path}`, { ...init, redirect: 'manual' }),
+        fetch(path, init) {
+          const headers = new Headers(init?.headers)
+          if (session) headers.set('Cookie', [session, headers.get('Cookie')].filter(Boolean).join('; '))
+          return emulator.dispatchFetch(`${origin}${path}`, { ...init, headers, redirect: 'manual' })
+        },
         service: () => emulator.getWorker(name),
       }
     },
@@ -79,7 +102,7 @@ async function projects(database) {
   return results
 }
 
-async function firstOAuthApproval(browser) {
+async function firstOAuthApproval(browser, expectedStatus = 200) {
   const callback = 'http://127.0.0.1:42951/callback'
   const registration = await browser.fetch('/oauth/register', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -96,7 +119,8 @@ async function firstOAuthApproval(browser) {
     code_challenge_method: 'S256', scope: 'mcp:read', state: 'last-slot',
   })
   const response = await browser.fetch(`/authorize?${query}`)
-  assert.equal(response.status, 200)
+  assert.equal(response.status, expectedStatus)
+  if (expectedStatus !== 200) return response
   const body = await response.text()
   assert.match(body, /name="space"\s+value="new"/)
   const handle = body.match(/name="handle"\s+value="([^"]+)"/)?.[1]
@@ -236,4 +260,48 @@ test('does not offer vault creation when signups are closed', async (t) => {
   assert.doesNotMatch(await response.text(), /action="\/vault\/signup"/)
   assert.ok((await signup(closed, { csrf: 'forged', cookie: `${signupCookieName}=forged` })).status >= 400)
   assert.deepEqual(await projects(database), [])
+})
+
+test('admits exactly one invited owner to Free across browser signup and OAuth approval', async (t) => {
+  const { database, browser, invite } = await signupFixture(t, undefined, ['web', 'oauth'], { freeLimit: '1', emailMode: true })
+  const sessions = await Promise.all([invite('web'), invite('oauth')])
+  const web = browser('web', sessions[0])
+  const oauth = browser('oauth', sessions[1])
+  assert.equal((await web.fetch('/')).status, 303)
+  assert.equal((await browser('web').fetch(setupPath)).status, 303)
+  const [form, approve] = await Promise.all([signupForm(web), firstOAuthApproval(oauth)])
+  const [webSignup, oauthSignup] = await Promise.all([signup(web, form), approve()])
+  const webWon = webSignup.status === 303
+  assert.equal(webSignup.status, webWon ? 303 : 403)
+  assert.equal(oauthSignup.status, webWon ? 403 : 302)
+  if (!webWon) assert.ok(new URL(oauthSignup.headers.get('Location')).searchParams.get('code'))
+  const winner = webWon ? 'web@example.com' : 'oauth@example.com'
+  assert.deepEqual((await projects(database)).map(({ owner_email }) => owner_email), [winner])
+  assert.deepEqual((await database.prepare(`
+    SELECT v.owner_email, plan, attachment_bytes, indexed_notes, space_limit, history_days, monthly_searches
+    FROM vaults v JOIN vault_entitlements e ON e.vault_id = v.id
+  `).all()).results, [{ owner_email: winner, plan: 'free', attachment_bytes: 1_500_000_000,
+    indexed_notes: 5000, space_limit: 3, history_days: 30, monthly_searches: 3000 }])
+  assert.deepEqual((await database.prepare('SELECT email FROM signup_invites WHERE redeemed_at IS NOT NULL').all()).results,
+    [{ email: winner }])
+
+  await database.prepare("UPDATE vault_entitlements SET plan = 'personal'").run()
+  const retry = webWon ? await (await firstOAuthApproval(oauth))() : await signup(web, form)
+  assert.equal(retry.status, 403)
+  assert.equal((await (webWon ? web : oauth).fetch(setupPath)).status, 200)
+})
+
+test('Free admission closes without verified email or with an invalid cap', async (t) => {
+  const access = await signupFixture(t, '5', ['access'], { freeLimit: '1' })
+  await access.invite('access')
+  const accessBrowser = access.browser('access')
+  assert.equal((await accessBrowser.fetch(setupPath)).status, 403)
+  await firstOAuthApproval(accessBrowser, 403)
+  assert.deepEqual(await projects(access.database), [])
+
+  const invalid = await signupFixture(t, '5', ['invalid'], { freeLimit: '1.0', emailMode: true })
+  const verified = invalid.browser('invalid', await invalid.invite('invalid'))
+  assert.equal((await verified.fetch(setupPath)).status, 403)
+  await firstOAuthApproval(verified, 403)
+  assert.deepEqual(await projects(invalid.database), [])
 })

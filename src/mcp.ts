@@ -76,7 +76,7 @@ export function memoryMcp(vault: Vault, oauth = false, env: EvidenceEnvironment 
       _meta: security(readScope),
     }, async ({ space_id, query, limit, include_related }) => runTool(async () => {
       await vault.assertSpaceAccess(space_id)
-      return meteredSearch(vault.db, space_id, () => vault.search(space_id, query, limit, include_related))
+      return meteredSearch(vault.db, space_id, () => vault.search(space_id, query, limit, include_related), env)
     }))
 
     if (evidenceEnabled(vault, env, env.TRIAL_MODE === 'enabled')) {

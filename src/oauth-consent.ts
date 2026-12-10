@@ -5,7 +5,8 @@ import type { TeamEnvironment } from './team-access'
 import { onboardingLayout } from './ui/onboarding'
 import { html } from './ui/views'
 import {
-  authenticateOwner, createOAuthConnection, oauthScopes, personalSpaceTitle, provisionOAuthOwner, revokeOAuthConnection, type Principal,
+  authenticateOwner, createOAuthConnection, oauthScopes, ownerSignupPolicy, personalSpaceTitle, provisionOAuthOwner,
+  revokeOAuthConnection, type OwnerSignupEnvironment, type Principal,
 } from './vault'
 
 const [readScope, writeScope, offlineScope] = oauthScopes
@@ -89,8 +90,8 @@ function consentPage(details: ConsentDescription, handle: string, owner: Princip
     </form>`, 200, headers, new URL(details.redirectUri))
 }
 
-export async function authorizeMcp(request: Request, env: Env & EmailAuthEnv & TeamEnvironment, ctx: ExecutionContext, helpers: OAuthHelpers,
-  limit: number | null): Promise<Response> {
+export async function authorizeMcp(request: Request, env: Env & EmailAuthEnv & TeamEnvironment & OwnerSignupEnvironment,
+  ctx: ExecutionContext, helpers: OAuthHelpers): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'POST') {
     return new Response(null, { status: 405, headers: responseHeaders(new Headers({ Allow: 'GET, POST' })) })
   }
@@ -100,7 +101,7 @@ export async function authorizeMcp(request: Request, env: Env & EmailAuthEnv & T
     if (emailMode && request.method === 'GET') return redirect(emailLoginLocation(new URL(request.url)))
     return notice('Sign in to UAM to connect this client.', 401)
   }
-  const maxVaults = limit ?? (emailMode ? 0 : null)
+  const signup = ownerSignupPolicy(env, emailMode)
 
   try {
     if (request.method === 'GET') {
@@ -110,7 +111,7 @@ export async function authorizeMcp(request: Request, env: Env & EmailAuthEnv & T
         return redirect(authorizationErrorRedirect(authorization, 'invalid_scope', 'This client requested unsupported permissions.'))
       }
       const owner = await authenticateOwner(env.DB, email, env)
-      if (!owner && maxVaults === 0) return notice('New UAM vaults are unavailable right now.', 403)
+      if (!owner && signup.closed) return notice('New UAM vaults are unavailable right now.', 403)
       if (owner && !owner.spaces.length) return notice('No memory spaces are available to connect.', 403)
       const { handle, headers } = await helpers.beginConsent(authorization)
       return consentPage(details, handle, owner, headers)
@@ -144,9 +145,9 @@ export async function authorizeMcp(request: Request, env: Env & EmailAuthEnv & T
       return notice('This client requested read-only access. Start the connection again to continue.', 400)
     }
     const selection = selectedSpace === newSpace
-      ? await provisionOAuthOwner(env.DB, email, maxVaults, emailMode)
+      ? await provisionOAuthOwner(env.DB, email, signup)
       : { owner: await authenticateOwner(env.DB, email, env), projectId: selectedSpace }
-    if (selectedSpace === newSpace && !selection && maxVaults !== null) {
+    if (selectedSpace === newSpace && !selection && (signup.vaultLimit !== null || signup.freeVaultLimit !== null)) {
       return notice('New UAM vaults are unavailable right now. If you already have a vault, start the connection again.', 403)
     }
     const owner = selection?.owner
