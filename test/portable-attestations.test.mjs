@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { copyFile, mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -121,6 +121,8 @@ function crowdImportedIndex(file, template, signed, privateKey, origins) {
       SELECT ?, issuer, ?, origin_revision, authorities_json, ?, ? FROM receiver_derived_imports WHERE derived_id = ?`)
     const cloneSources = db.prepare(`INSERT INTO receiver_derived_import_sources
       SELECT ?, authority, record_id, revision, witness FROM receiver_derived_import_sources WHERE derived_id = ?`)
+    const cloneAncestors = manifest.ancestors.length ? db.prepare(`INSERT INTO receiver_derived_import_ancestors
+      SELECT ?, record_id, revision FROM receiver_derived_import_ancestors WHERE derived_id = ?`) : undefined
     const cloneSearch = db.prepare('INSERT INTO receiver_derived_import_search(rowid, path, title, markdown) VALUES (?, ?, ?, ?)')
     for (const [index, originId] of origins.entries()) {
       const localId = `derived:!stale-import-${index}`
@@ -128,6 +130,7 @@ function crowdImportedIndex(file, template, signed, privateKey, origins) {
       const { rowid } = cloneRecord.get(localId, template.id)
       cloneImport.run(localId, originId, payload, signature, template.id)
       cloneSources.run(localId, template.id)
+      cloneAncestors?.run(localId, template.id)
       cloneSearch.run(rowid, template.path, template.title, template.markdown)
     }
     const firstWindow = db.prepare(`SELECT d.id FROM receiver_derived_import_search f
@@ -171,7 +174,7 @@ async function transferFixture(t) {
   }
   const first = await origin.derive(artifact('handoff'), render())
   const signed = await origin.exportDerived(first.id, signing)
-  return { id, directory, origin, originPolicy, first, signed, signing, issuers, render, observations, openDestination,
+  return { id, directory, origin, originOptions, originPolicy, first, signed, signing, issuers, render, observations, openDestination,
     destinationOptions, destinationPolicyOptions }
 }
 
@@ -346,4 +349,68 @@ test('finds an independent import behind a full signed cohort sharing a correcte
   ])
   assert.deepEqual(await destination.searchCopiedNotes('attestedhandoffmarker'), { records: [valid], complete: true })
   await expectUnavailable(destination, mixed)
+})
+
+test('reranks a changed signed ancestor cohort without excluding the same ancestor at another issuer', async (t) => {
+  const { id, directory, origin, originOptions, originPolicy, first, signing, issuers, render,
+    destinationOptions, destinationPolicyOptions } = await transferFixture(t)
+  const child = await origin.derive(artifact('handbook-child'), async ({ readDerivedNote }) =>
+    (await readDerivedNote(first.id)).markdown)
+  const signedChild = await origin.exportDerived(child.id, signing)
+
+  const independentFile = join(directory, 'independent-origin.sqlite')
+  await copyFile(originOptions.file, independentFile)
+  const independentOrigin = new PortableReceiver({ ...originOptions, file: independentFile, publishers: { policy: originPolicy } })
+  const independentKey = generateKeyPairSync('ed25519')
+  const independentSigned = await independentOrigin.exportDerived(child.id, { issuer: 'independent', privateKey: independentKey.privateKey })
+  const manifest = JSON.parse(Buffer.from(signedChild.payload, 'base64url').toString('utf8'))
+  const independentManifest = JSON.parse(Buffer.from(independentSigned.payload, 'base64url').toString('utf8'))
+  assert.deepEqual(independentManifest.record, manifest.record)
+  assert.deepEqual(independentManifest.ancestors, [{ id: first.id, revision: first.revision }])
+
+  const origins = Array.from({ length: 256 }, (_, index) => `derived:ancestor-cohort-origin-${index}`)
+  const cohort = new Set(origins)
+  const sourceId = (originId) => cohort.has(originId) ? child.id : originId
+  const checkedCohort = new Set()
+  const destination = new PortableReceiver({ ...destinationOptions,
+    publishers: { localPolicyName: new PortableReceiver(destinationPolicyOptions) },
+    issuers: {
+      trial: { publicKey: issuers.trial.publicKey, check: async (ids) => {
+        for (const originId of ids) if (cohort.has(originId)) checkedCohort.add(originId)
+        const proofs = await origin.checkDerivedExports([...new Set(ids.map(sourceId))])
+        const byId = new Map(proofs.map((proof) => [proof.record_id, proof]))
+        return ids.map((originId) => ({ ...byId.get(sourceId(originId)), record_id: originId }))
+      } },
+      independent: { publicKey: independentKey.publicKey, check: (ids) => independentOrigin.checkDerivedExports(ids) },
+    },
+  })
+  const template = await destination.importDerived(signedChild)
+  const independent = await destination.importDerived(independentSigned)
+  crowdImportedIndex(destinationOptions.file, template, signedChild, signing.privateKey, origins)
+  const oldDestination = new DatabaseSync(destinationOptions.file)
+  try {
+    oldDestination.exec('DROP TABLE receiver_derived_import_ancestors')
+    const before = await destination.searchCopiedNotes('attestedhandoffmarker')
+    assert.equal(before.complete, true)
+    assert.equal(before.records.length, 20)
+    assert.ok(before.records.every(({ id: localId }) => localId.startsWith('derived:!stale-import-')))
+    const restored = oldDestination.prepare(`SELECT count(*) AS count FROM receiver_derived_import_ancestors
+      WHERE record_id = ? AND revision = ?`).get(first.id, first.revision)
+    assert.equal(restored.count, origins.length + 2)
+  } finally {
+    oldDestination.close()
+  }
+
+  const parent = await origin.derive(artifact('handoff', first.id), render('\nReorganized without changing the publisher sources.'))
+  assert.equal(parent.revision, 2)
+  assert.equal((await origin.recall([id])).records[0].revision, 1)
+  assert.equal((await originPolicy.recall([id])).records[0].revision, 1)
+  assert.deepEqual(await origin.checkDerivedExports([child.id, first.id]), [
+    { record_id: child.id, status: 'unavailable' }, statusFor(parent),
+  ])
+  assert.deepEqual(await independentOrigin.checkDerivedExports([child.id, first.id]), [statusFor(child), statusFor(first)])
+  checkedCohort.clear()
+  assert.deepEqual(await destination.searchCopiedNotes('attestedhandoffmarker'), { records: [independent], complete: true })
+  assert.equal(checkedCohort.size, 128)
+  await expectUnavailable(destination, template)
 })

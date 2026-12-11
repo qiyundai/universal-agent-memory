@@ -46,6 +46,8 @@ An issuer can call `exportDerived(id, { issuer, privateKey })` to sign an availa
 
 Pass the signed bundle to `importDerived(bundle)`. The destination verifies the signature with its pinned Ed25519 key, checks the current origin and signed ancestor revisions, then verifies all source receipts using its own publisher connections. It needs publisher read grants without bringing over the issuer's credentials or the original Markdown source bodies. A newer signed revision of the same issuer artifact updates its destination ID. Subsequent recall checks both the issuer status and the publisher receipts again. Imported notes can be read through a managed renderer, which preserves their dependencies when it creates a descendant. To forward a copy, forward its signed bundle unchanged and configure trust separately at the next destination.
 
+When an issuer reports a newer available version of a signed ancestor, search can skip other imports pinned to that ancestor revision under the same issuer. A bare `unavailable` response withholds the affected copy. Bulk revisions to unrelated origin records can still leave search incomplete until the receiver can check enough candidates.
+
 The envelope has `payload` and `signature` fields. Both are unpadded base64url strings. The payload is compact UTF-8 JSON signed as the ASCII bytes of `uam-derived-v1.` followed by the encoded payload. The signature uses [Ed25519](https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7). Use these JSON field orders and preserve the order of array elements.
 
 | Object | Fields in order |

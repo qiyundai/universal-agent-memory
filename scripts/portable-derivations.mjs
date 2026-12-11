@@ -65,6 +65,12 @@ const importSchema = `
     witness TEXT NOT NULL,
     PRIMARY KEY (derived_id, authority, record_id)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS receiver_derived_import_ancestors (
+    derived_id TEXT NOT NULL REFERENCES receiver_derived_imports(derived_id) ON DELETE CASCADE,
+    record_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision > 0),
+    PRIMARY KEY (derived_id, record_id)
+  ) STRICT;
   CREATE VIRTUAL TABLE IF NOT EXISTS receiver_derived_import_search USING fts5(path, title, markdown, tokenize = 'unicode61');
   CREATE TRIGGER IF NOT EXISTS receiver_derived_import_update BEFORE UPDATE ON receiver_derived
     WHEN EXISTS (SELECT 1 FROM receiver_derived_imports WHERE derived_id = old.id) BEGIN
@@ -99,12 +105,15 @@ const loadSql = `
 
 function initializeScopedSchema(db) {
   const names = db.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table'
-    AND name IN ('receiver_derived', 'receiver_derived_scoped_sources', 'receiver_derived_imports', 'receiver_derived_import_sources')`).all()
+    AND name IN ('receiver_derived', 'receiver_derived_scoped_sources', 'receiver_derived_imports',
+      'receiver_derived_import_sources', 'receiver_derived_import_ancestors')`).all()
   if (!names.length) return false
-  if (names.length < 4) {
+  if (names.length < 5) {
     db.exec('SAVEPOINT initialize_scoped_receipts')
     try {
       db.exec(scopedSchema + importSchema)
+      if (names.some(({ name }) => name === 'receiver_derived_imports') &&
+        !names.some(({ name }) => name === 'receiver_derived_import_ancestors')) backfillImportedAncestors(db)
       db.exec('RELEASE initialize_scoped_receipts')
     } catch (error) {
       db.exec('ROLLBACK TO initialize_scoped_receipts; RELEASE initialize_scoped_receipts')
@@ -190,6 +199,22 @@ function rememberImportedSources(db, id, receipts) {
   for (const source of receipts) insert.run(id, source.authority, source.id, source.revision, source.witness)
 }
 
+function importedAncestorInsert(db) {
+  return db.prepare(`INSERT OR IGNORE INTO receiver_derived_import_ancestors
+    SELECT ?, json_extract(value, '$.id'), json_extract(value, '$.revision') FROM json_each(?)`)
+}
+
+function backfillImportedAncestors(db) {
+  const insert = importedAncestorInsert(db)
+  const imports = db.prepare('SELECT derived_id, issuer, origin_id, origin_revision, payload, signature FROM receiver_derived_imports')
+  for (const { derived_id, issuer, origin_id, origin_revision, payload, signature } of imports.iterate()) {
+    const inspected = inspectDerived({ payload, signature })
+    if (inspected?.issuer === issuer && inspected.record.id === origin_id && inspected.record.revision === origin_revision) {
+      insert.run(derived_id, JSON.stringify(inspected.ancestors))
+    }
+  }
+}
+
 function ordered(items, key) {
   return [...items].sort((left, right) => {
     const a = key(left)
@@ -255,6 +280,8 @@ export class PortableDerivations {
     const groups = Map.groupBy([...imports.values()].filter((item) => item && needed.has(item.id)), ({ issuer }) => issuer)
     const confirmed = new Set()
     const checked = new Set()
+    const outdated = new Set()
+    const supersededAncestors = []
     let complete = true
     await Promise.all([...groups].map(async ([name, group]) => {
       const originIds = [...new Set(group.flatMap(({ originId, ancestors }) => [originId, ...ancestors.map(({ id }) => id)]))]
@@ -270,6 +297,13 @@ export class PortableDerivations {
       for (const { id, originId, revision, digest, ancestors } of group) {
         checked.add(id)
         const status = current.get(originId)
+        for (const ancestor of ancestors) {
+          const known = current.get(ancestor.id)
+          if (known?.status === 'available' && known.revision > ancestor.revision) {
+            outdated.add(id)
+            supersededAncestors.push({ ...ancestor, issuer: name })
+          }
+        }
         if (status?.status === 'available' && status.revision === revision && status.digest === digest && ancestors.every((ancestor) => {
           const currentAncestor = current.get(ancestor.id)
           return currentAncestor?.status === 'available' && currentAncestor.revision === ancestor.revision
@@ -282,12 +316,14 @@ export class PortableDerivations {
       const proof = imports.get(entry.record.id)
       const failures = inputs.filter(({ id }) => imports.has(id) && !confirmed.has(id))
       if (failures.length) {
-        if (proof && failures.every(({ id }) => checked.has(id))) rejected.push({ ...entry, receipts: proof.receipts })
+        if (proof && !outdated.has(entry.record.id) && failures.every(({ id }) => checked.has(id))) {
+          rejected.push({ ...entry, receipts: proof.receipts })
+        }
         return []
       }
       return [proof ? { ...entry, receipts: proof.receipts } : entry]
     })
-    return { records, rejected, complete }
+    return { records, rejected, complete, supersededAncestors }
   }
 
   async #verifyTogether(publisher, ids, witnesses, expectedHead) {
@@ -398,6 +434,7 @@ export class PortableDerivations {
     }) : []
     return { records: current, complete: origins.complete && [...proofs.values()].every(Boolean),
       primaryComplete: !excludePrimary && (!proofs.has(this.primary) || Boolean(proofs.get(this.primary))),
+      supersededAncestors: origins.supersededAncestors,
       superseded: [...proofs.values()].flatMap((proof) => proof?.superseded ?? []) }
   }
 
@@ -410,7 +447,7 @@ export class PortableDerivations {
       .map((id) => ({ record_id: id, reason: 'derived_unavailable' })) }
   }
 
-  #searchCandidates(match, excludePrimary, excluded) {
+  #searchCandidates(match, excludePrimary, excluded, excludedAncestors) {
     return this.database((db) => {
       if (!initializeScopedSchema(db)) return { entries: [], atLimit: false }
       const legacy = excludePrimary ? [] : db.prepare(`${loadSql}
@@ -435,8 +472,11 @@ export class PortableDerivations {
           ON s.authority = json_extract(stale.value, '$.authority') AND s.record_id = json_extract(stale.value, '$.id')
           AND s.revision = json_extract(stale.value, '$.revision') AND s.witness = json_extract(stale.value, '$.witness')
           WHERE s.derived_id = d.id)
+        AND NOT EXISTS (SELECT 1 FROM receiver_derived_import_ancestors a JOIN json_each(?) stale
+          ON a.record_id = json_extract(stale.value, '$.id') AND a.revision = json_extract(stale.value, '$.revision')
+          WHERE a.derived_id = d.id AND i.issuer = json_extract(stale.value, '$.issuer'))
         ORDER BY rank, d.id LIMIT ?`).all(match, JSON.stringify([...this.issuers.keys()]), JSON.stringify(authorities),
-          JSON.stringify([...excluded.values()]), candidateLimit) : []
+          JSON.stringify([...excluded.values()]), JSON.stringify([...excludedAncestors.values()]), candidateLimit) : []
       return { entries: derivedEntries([...legacy, ...scoped, ...imported], this.spaceId, this.primary),
         atLimit: scoped.length === candidateLimit || imported.length === candidateLimit }
     })
@@ -445,22 +485,26 @@ export class PortableDerivations {
   async search(match, expectedHead, excludePrimary) {
     if (!match) return { records: [], complete: true, primaryComplete: !excludePrimary }
     const excluded = new Map()
+    const excludedAncestors = new Map()
     let records = []
     let complete = true
     let primaryComplete = !excludePrimary
     for (let pass = 0; pass < maxSearchPasses; pass++) {
-      const { entries, atLimit } = this.#searchCandidates(match, excludePrimary, excluded)
+      const { entries, atLimit } = this.#searchCandidates(match, excludePrimary, excluded, excludedAncestors)
       const admitted = await this.#admit(entries, expectedHead, excludePrimary, { rankOverflow: atLimit })
       complete &&= admitted.complete
       primaryComplete &&= admitted.primaryComplete
       records = admitted.records.slice(0, maxResults).map(({ record }) => record)
       if (!atLimit || records.length === maxResults) return { records, complete, primaryComplete }
-      const before = excluded.size
+      const before = excluded.size + excludedAncestors.size
       for (const receipt of admitted.superseded) {
         const { authority, id, revision, witness } = receipt
         excluded.set(JSON.stringify([authority, id, revision, witness]), receipt)
       }
-      if (before === excluded.size) break
+      for (const ancestor of admitted.supersededAncestors) {
+        excludedAncestors.set(JSON.stringify([ancestor.issuer, ancestor.id, ancestor.revision]), ancestor)
+      }
+      if (before === excluded.size + excludedAncestors.size) break
     }
     return { records, complete: false, primaryComplete }
   }
@@ -522,6 +566,7 @@ export class PortableDerivations {
         if (existing.payload !== bundle.payload || existing.signature !== bundle.signature || existing.markdown !== record.markdown ||
           existing.path !== record.path || existing.title !== record.title) throw new Error('Conflicting derived copies share an origin revision.')
         rememberImportedSources(db, existing.id, admitted.receipts)
+        importedAncestorInsert(db).run(existing.id, JSON.stringify(payload.ancestors))
         return { ...record, id: existing.id, revision: existing.revision }
       }
       const result = { ...record, id: existing?.id ?? id, revision: (existing?.revision ?? 0) + 1 }
@@ -537,6 +582,7 @@ export class PortableDerivations {
       db.prepare('INSERT INTO receiver_derived_imports VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(result.id, payload.issuer, original.id, original.revision, JSON.stringify(authorities), bundle.payload, bundle.signature)
       rememberImportedSources(db, result.id, admitted.receipts)
+      importedAncestorInsert(db).run(result.id, JSON.stringify(payload.ancestors))
       return result
     })
   }
