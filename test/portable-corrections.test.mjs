@@ -39,6 +39,13 @@ before(async () => {
 
 after(() => emulator.dispose())
 
+async function readEnvelope(reply) {
+  const body = await reply.text()
+  const payload = reply.headers.get('Content-Type')?.includes('text/event-stream')
+    ? body.split('\n').find((line) => line.startsWith('data: ')).slice(6) : body
+  return JSON.parse(payload)
+}
+
 async function call(client, name, parameters) {
   const id = nextId++
   const reply = await worker.fetch(endpoint, {
@@ -46,10 +53,7 @@ async function call(client, name, parameters) {
     body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: parameters } }),
   })
   assert.equal(reply.status, 200, await reply.clone().text())
-  const body = await reply.text()
-  const payload = reply.headers.get('Content-Type')?.includes('text/event-stream')
-    ? body.split('\n').find((line) => line.startsWith('data: ')).slice(6) : body
-  const response = JSON.parse(payload)
+  const response = await readEnvelope(reply)
   assert.equal(response.id, id)
   return response
 }
@@ -75,7 +79,7 @@ async function update(record, markdown) {
 async function receiverFixture(t, client, fetch) {
   const directory = await mkdtemp(join(tmpdir(), 'uam-portable-test-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
-  const file = join(directory, 'receiver.json')
+  const file = join(directory, 'receiver.sqlite')
   const options = { file, endpoint, spaceId: fixture.space, token: fixture.clients[client].token, fetch }
   return { file, options, receiver: new PortableReceiver(options) }
 }
@@ -117,7 +121,8 @@ test('refreshes a separate persistent copy once and keeps unrelated Markdown unc
   const imported = await receiver.importRecords(ids)
   assert.deepEqual(imported.unavailable, [])
   assert.equal(imported.records.find(({ id }) => id === workaround.id).markdown, original)
-  const copied = await readFile(file, 'utf8')
+  const copied = await readFile(file)
+  assert.equal(copied.subarray(0, 16).toString(), 'SQLite format 3\0')
   assert.equal(copied.includes(fixture.clients.reader.token), false)
   const before = await receiver.snapshot()
   assert.equal(before.endpoint, endpoint)
@@ -127,7 +132,7 @@ test('refreshes a separate persistent copy once and keeps unrelated Markdown unc
   const revised = await update(workaround, corrected)
   assert.equal(revised.id, workaround.id)
   assert.equal(revised.revision, 2)
-  assert.equal(await readFile(file, 'utf8'), copied)
+  assert.deepEqual(await receiver.snapshot(), before)
 
   calls.length = 0
   const reopened = new PortableReceiver(options)
@@ -204,4 +209,51 @@ test('withholds copied text when the source is offline, rolled back, archived, o
   assert.deepEqual(await receiver.recall([retained.id]), {
     records: [], unavailable: [{ record_id: retained.id, reason: 'source_unavailable' }],
   })
+})
+
+test('does not serve or persist an older response after another receiver commits a newer revision', { timeout: 10_000 }, async (t) => {
+  const originalNote = await create('portability/overlapping-recalls.md', original)
+  const captured = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let pause = false
+  const fetch = trackedFetch([], async (rpc, request) => {
+    const response = await worker.fetch(request)
+    if (pause && rpc.params?.name === 'read_memory') {
+      captured.resolve(response.clone())
+      await release.promise
+    }
+    return response
+  })
+  const { receiver, options } = await receiverFixture(t, 'reader', fetch)
+  assert.equal((await receiver.importRecords([originalNote.id])).records[0].revision, 1)
+  const revisionTwo = await update(originalNote, corrected)
+  const secondReceiver = new PortableReceiver({ ...options, fetch: trackedFetch([]) })
+
+  pause = true
+  const delayedRecall = receiver.recall([originalNote.id])
+  let latest
+  try {
+    const response = await Promise.race([
+      captured.promise,
+      delayedRecall.then(() => assert.fail('Expected a pending publisher body response.')),
+    ])
+    const { result } = await readEnvelope(response)
+    assert.equal(result.structuredContent.revision, 2)
+    assert.equal(result.structuredContent.markdown, corrected)
+    const revisionThree = await update(revisionTwo, 'Quartz 4.4 adds native compatibility diagnostics.')
+    const secondRecall = await secondReceiver.recall([originalNote.id])
+    assert.deepEqual(secondRecall.unavailable, [])
+    latest = secondRecall.records[0]
+    assert.equal(latest.revision, 3)
+    assert.equal(latest.markdown, revisionThree.markdown)
+    assert.deepEqual((await secondReceiver.snapshot()).records, [latest])
+  } finally {
+    release.resolve()
+    await delayedRecall
+  }
+
+  assert.deepEqual(await delayedRecall, {
+    records: [], unavailable: [{ record_id: originalNote.id, reason: 'superseded_during_recall' }],
+  })
+  assert.deepEqual((await receiver.snapshot()).records, [latest])
 })

@@ -1,10 +1,27 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { basename, dirname, join, resolve } from 'node:path'
+import { closeSync, mkdirSync, openSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { isDeepStrictEqual } from 'node:util'
 
 const maxRecords = 100
 const activeStatuses = new Set(['active', 'approved'])
 const inactiveStatuses = new Set(['archived', 'superseded', 'proposed'])
+const receiverSchema = `
+  CREATE TABLE IF NOT EXISTS receiver_source (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    endpoint TEXT NOT NULL,
+    space_id TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS receiver_records (
+    id TEXT PRIMARY KEY NOT NULL,
+    path TEXT NOT NULL,
+    title TEXT NOT NULL,
+    markdown TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision > 0),
+    status TEXT NOT NULL CHECK(status IN ('active', 'approved'))
+  ) STRICT;
+`
 
 function validRevision(value) {
   return Number.isSafeInteger(value) && value > 0
@@ -82,42 +99,70 @@ export class PortableReceiver {
     return result
   }
 
-  async #load() {
-    let buffer
+  #database(action) {
+    mkdirSync(dirname(this.#file), { recursive: true })
     try {
-      buffer = await readFile(this.#file, 'utf8')
+      closeSync(openSync(this.#file, 'wx', 0o600))
     } catch (error) {
-      if (error.code === 'ENOENT') return new Map()
-      throw error
+      if (error.code !== 'EEXIST') throw error
     }
-    const state = JSON.parse(buffer)
-    if (state?.endpoint !== this.#endpoint || state.space_id !== this.#spaceId || !Array.isArray(state.records)) {
-      throw new Error('The receiver file belongs to a different source or has invalid metadata.')
+    const db = new DatabaseSync(this.#file)
+    try {
+      db.exec('PRAGMA busy_timeout = 5000')
+      db.exec(receiverSchema)
+      const source = db.prepare('SELECT endpoint, space_id FROM receiver_source WHERE singleton = 1')
+      if (!source.get()) {
+        db.prepare('INSERT INTO receiver_source VALUES (1, ?, ?) ON CONFLICT(singleton) DO NOTHING')
+          .run(this.#endpoint, this.#spaceId)
+      }
+      const binding = source.get()
+      if (binding?.endpoint !== this.#endpoint || binding.space_id !== this.#spaceId) {
+        throw new Error('The receiver file belongs to a different source or has invalid metadata.')
+      }
+      return action(db)
+    } finally {
+      db.close()
     }
+  }
+
+  #select(db, ids) {
+    const filter = ids ? `WHERE id IN (${ids.map(() => '?').join(', ')})` : ''
+    const rows = db.prepare(`SELECT id, path, title, markdown, revision, status FROM receiver_records ${filter} ORDER BY id`)
+      .all(...(ids ?? []))
     const records = new Map()
-    for (const row of state.records) {
-      const record = readRecord(row, row?.id, this.#spaceId)
-      if (!record || records.has(record.id)) throw new Error('The receiver file contains invalid records.')
+    for (const row of rows) {
+      const record = readRecord({ ...row, space_id: this.#spaceId }, row.id, this.#spaceId)
+      if (!record) throw new Error('The receiver file contains invalid records.')
       records.set(record.id, record)
     }
     return records
   }
 
-  #state(records) {
-    return { endpoint: this.#endpoint, space_id: this.#spaceId, records: [...records.values()] }
-  }
-
-  async #save(records) {
-    const directory = dirname(this.#file)
-    const temporary = join(directory, `.${basename(this.#file)}.${randomUUID()}.tmp`)
-    await mkdir(directory, { recursive: true })
-    try {
-      await writeFile(temporary, `${JSON.stringify(this.#state(records), null, 2)}\n`, { flag: 'wx', mode: 0o600 })
-      await rename(temporary, this.#file)
-    } catch (error) {
-      await rm(temporary, { force: true })
-      throw error
-    }
+  #admittedRecords(candidates, changed) {
+    if (!candidates.length) return new Map()
+    const ids = candidates.map(({ id }) => id)
+    return this.#database((db) => {
+      if (!changed.length) return this.#select(db, ids)
+      const save = db.prepare(`
+        INSERT INTO receiver_records (id, path, title, markdown, revision, status) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          path = excluded.path, title = excluded.title, markdown = excluded.markdown,
+          revision = excluded.revision, status = excluded.status
+        WHERE excluded.revision > receiver_records.revision
+      `)
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        for (const { id, path, title, markdown, revision, status } of changed) {
+          save.run(id, path, title, markdown, revision, status)
+        }
+        const admitted = this.#select(db, ids)
+        db.exec('COMMIT')
+        return admitted
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
+      }
+    })
   }
 
   async #call(name, args) {
@@ -151,10 +196,11 @@ export class PortableReceiver {
   }
 
   async #recall(recordIds, importMissing) {
-    const local = await this.#load()
     const ids = recordIdsForRequest(recordIds)
     const records = []
     const unavailable = []
+    if (!ids.length) return { records, unavailable }
+    const local = this.#database((db) => this.#select(db, ids))
     const eligible = ids.filter((id) => importMissing || local.has(id))
     for (const id of ids) {
       if (!importMissing && !local.has(id)) unavailable.push({ record_id: id, reason: 'not_imported' })
@@ -168,7 +214,8 @@ export class PortableReceiver {
       return { records, unavailable }
     }
 
-    let changed = false
+    const candidates = []
+    const changed = []
     for (const id of eligible) {
       const current = revisions.get(id)
       const copy = local.get(id)
@@ -177,7 +224,7 @@ export class PortableReceiver {
       } else if (copy && copy.revision > current.revision) {
         unavailable.push({ record_id: id, reason: 'source_rollback' })
       } else if (copy && copy.revision === current.revision) {
-        records.push(copy)
+        candidates.push(copy)
       } else {
         const source = await this.#call('read_memory', { record_id: id })
         const record = readRecord(source.payload, id, this.#spaceId)
@@ -187,12 +234,20 @@ export class PortableReceiver {
           unavailable.push({ record_id: id, reason: source.reason ?? (inactive ? 'source_unavailable' : 'invalid_source_response') })
           continue
         }
-        local.set(id, record)
-        records.push(record)
-        changed = true
+        changed.push(record)
+        candidates.push(record)
       }
     }
-    if (changed) await this.#save(local)
+    const admitted = this.#admittedRecords(candidates, changed)
+    for (const candidate of candidates) {
+      const checked = admitted.get(candidate.id)
+      if (isDeepStrictEqual(checked, candidate)) {
+        records.push(checked)
+      } else {
+        const reason = checked?.revision > candidate.revision ? 'superseded_during_recall' : 'invalid_source_response'
+        unavailable.push({ record_id: candidate.id, reason })
+      }
+    }
     return { records, unavailable }
   }
 
@@ -205,6 +260,10 @@ export class PortableReceiver {
   }
 
   snapshot() {
-    return this.#serial(async () => this.#state(await this.#load()))
+    return this.#serial(() => this.#database((db) => ({
+      endpoint: this.#endpoint,
+      space_id: this.#spaceId,
+      records: [...this.#select(db).values()],
+    })))
   }
 }

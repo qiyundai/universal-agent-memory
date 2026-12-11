@@ -156,7 +156,7 @@ async function trial(emulator, directory) {
   const recordIds = originals.map(({ id }) => id)
   const [workaround, ...unrelated] = originals
   const endpoint = new URL('/mcp', await emulator.ready).href
-  const storeOptions = { file: join(directory, 'recipient.json'), endpoint, spaceId: fixture.space, token: fixture.clients.reader.token }
+  const storeOptions = { file: join(directory, 'recipient.sqlite'), endpoint, spaceId: fixture.space, token: fixture.clients.reader.token }
   const store = new PortableReceiver(storeOptions)
   const copied = await store.importRecords(recordIds)
   assert.equal(copied.records.find(({ id }) => id === workaround.id)?.markdown, oldWorkaround)
