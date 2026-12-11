@@ -113,18 +113,19 @@ export function memoryMcp(vault: Vault, oauth = false, env: EvidenceEnvironment 
 
     server.registerTool('check_memory_revisions', {
       title: 'Check current memory revisions',
-      description: 'Check whether copies of memories can still be used in one authorized space. Returns current revisions for active or approved records. Provide known_revisions for new or newer copies, or include_cursor for the change cursor from the same snapshot. With include_cursor, pass a prior witness cursor to verify it still belongs to this space.',
+      description: 'Check whether copies of memories can still be used in one authorized space. Returns current revisions for active or approved records. Provide known_revisions for new or newer copies, or include_cursor for the change cursor from the same snapshot. With include_cursor, pass witness to require one prior cursor, or witnesses to return the supplied cursors that still belong to this space.',
       inputSchema: z.object({
         space_id: recordId,
         record_ids: z.array(recordId).min(1).max(100),
         known_revisions: z.array(z.object({ record_id: recordId, revision: revisionNumber })).max(100).optional(),
         include_cursor: z.boolean().optional(),
         witness: z.string().optional(),
+        witnesses: z.array(z.string()).max(100).optional(),
       }),
       annotations: { readOnlyHint: true },
       _meta: security(readScope),
-    }, async ({ space_id, record_ids, known_revisions, include_cursor, witness }) =>
-      runTool(() => vault.checkRevisions(space_id, record_ids, known_revisions, { includeCursor: include_cursor, witness })))
+    }, async ({ space_id, record_ids, known_revisions, include_cursor, witness, witnesses }) =>
+      runTool(() => vault.checkRevisions(space_id, record_ids, known_revisions, { includeCursor: include_cursor, witness, witnesses })))
 
     server.registerTool('read_memory_changes', {
       title: 'Read memory change notices',

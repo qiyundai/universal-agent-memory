@@ -33,6 +33,7 @@ export type MemoryChangePosition = {
   sequence: number | null
   cursor: string | null
   witness_valid: number
+  verified_witnesses_json: string | null
 }
 
 export type MemoryRevisionCheckRow = { id: string; revision: number; changed: string | null; deferred?: number }
@@ -58,13 +59,21 @@ export async function assertCurrentChangeSpaceAccess(vault: Vault, spaceId: stri
   if (!grant) throw new VaultError('not_found', 'Space or record unavailable.')
 }
 
-export function prepareMemoryChangePosition(db: D1Database, spaceId: string, witness?: string) {
+export function prepareMemoryChangePosition(db: D1Database, spaceId: string, witness?: string, witnesses?: string[]) {
+  const tokens = witnesses === undefined ? null : JSON.stringify([...new Set(witnesses)].filter((token) => cursorPattern.test(token)))
   return db.prepare(`
     SELECT head.sequence, head.portable_cursor AS cursor,
-      (?2 IS NULL OR EXISTS (SELECT 1 FROM changes WHERE portable_cursor = ?2 AND space_id = ?1)) AS witness_valid
+      (?2 IS NULL OR EXISTS (SELECT 1 FROM changes WHERE portable_cursor = ?2 AND space_id = ?1)) AS witness_valid,
+      CASE WHEN ?3 IS NOT NULL THEN (
+        SELECT json_group_array(portable_cursor) FROM (
+          SELECT c.portable_cursor FROM json_each(?3) supplied
+          JOIN changes c ON c.portable_cursor = supplied.value AND c.space_id = ?1
+          ORDER BY supplied.key
+        )
+      ) END AS verified_witnesses_json
     FROM (SELECT 1)
     LEFT JOIN changes head ON head.sequence = (SELECT MAX(sequence) FROM changes WHERE space_id = ?1)
-  `).bind(spaceId, witness ?? null)
+  `).bind(spaceId, witness ?? null, tokens)
 }
 
 export function checkedMemoryChangeCursor(position: MemoryChangePosition | undefined) {

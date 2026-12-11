@@ -3,6 +3,7 @@ import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
+import { PortableDerivations } from './portable-derivations.mjs'
 
 const maxRecords = 100
 const changePageSize = 40
@@ -215,6 +216,7 @@ export class PortableReceiver {
   #spaceId
   #token
   #fetch
+  #derivations
   #queue = Promise.resolve()
 
   constructor({ file, endpoint, spaceId, token, fetch: fetchImpl = globalThis.fetch }) {
@@ -232,6 +234,13 @@ export class PortableReceiver {
     this.#spaceId = spaceId
     this.#token = token
     this.#fetch = fetchImpl
+    this.#derivations = new PortableDerivations({
+      database: (action) => this.#database(action),
+      write: (action) => this.#database((db) => transaction(db, () => action(db))),
+      spaceId,
+      captureCopies: (ids) => this.#serial(() => this.#recall(ids, false, 'capture')),
+      check: (ids, witness) => this.#checkDerivedInputs(ids, witness),
+    })
   }
 
   #serial(action) {
@@ -343,7 +352,26 @@ export class PortableReceiver {
     }
   }
 
-  async #recall(recordIds, importMissing) {
+  async #checkDerivedInputs(ids, witness) {
+    const multiple = Array.isArray(witness)
+    const { payload, rejectedArguments } = await this.#call('check_memory_revisions', {
+      space_id: this.#spaceId, record_ids: ids, include_cursor: true,
+      ...(multiple ? { witnesses: witness } : { witness }),
+    })
+    if (multiple && rejectedArguments) return { unsupported: true }
+    const checks = checkedRevisions(payload, ids)
+    if (!checks || !validRevisionWitness(checks, payload.cursor, witness) || !payload.cursor ||
+      [...checks.values()].some(({ record }) => record !== undefined)) return undefined
+    const revisions = new Map([...checks].map(([id, row]) => [id, row.status === 'available' ? row.revision : null]))
+    if (!multiple) return { revisions, witness: payload.cursor }
+    if (payload.verified_witnesses === undefined) return { unsupported: true }
+    if (!Array.isArray(payload.verified_witnesses)) return undefined
+    const verified = new Set(payload.verified_witnesses)
+    if (verified.size !== payload.verified_witnesses.length || [...verified].some((value) => !witness.includes(value))) return undefined
+    return { revisions, witness: payload.cursor, verified }
+  }
+
+  async #recall(recordIds, importMissing, evidence) {
     const ids = recordIdsForRequest(recordIds)
     const records = []
     const unavailable = []
@@ -357,13 +385,15 @@ export class PortableReceiver {
     }
     if (!eligible.length) return { records, unavailable }
 
-    const knownRevisions = importMissing ? [] : eligible.filter((id) => !unverified.has(id))
+    const capture = evidence === 'capture'
+    const knownRevisions = importMissing || capture ? [] : eligible.filter((id) => !unverified.has(id))
       .map((id) => ({ record_id: id, revision: local.get(id).revision }))
+    const includeCursor = following || evidence
     const status = await this.#call('check_memory_revisions', { space_id: this.#spaceId, record_ids: eligible,
-      known_revisions: knownRevisions, ...(following ? { include_cursor: true, witness: following.witness ?? undefined } : {}) })
+      known_revisions: knownRevisions, ...(includeCursor ? { include_cursor: true, witness: following?.witness ?? undefined } : {}) })
     const revisions = checkedRevisions(status.payload, eligible)
     const witness = status.payload?.cursor
-    if (!revisions || (following && !validRevisionWitness(revisions, witness, following.witness))) {
+    if (!revisions || (includeCursor && !validRevisionWitness(revisions, witness, following?.witness))) {
       for (const id of eligible) unavailable.push({ record_id: id, reason: status.reason ?? 'invalid_source_response' })
       return { records, unavailable }
     }
@@ -379,7 +409,7 @@ export class PortableReceiver {
         unavailable.push({ record_id: id, reason: 'source_rollback' })
       } else {
         const sameRevision = copy?.revision === current.revision
-        const metadataOnly = sameRevision && !importMissing && !unverified.has(id)
+        const metadataOnly = sameRevision && !importMissing && !capture && !unverified.has(id)
         const record = metadataOnly ? copy : readRecord(current.record, id, this.#spaceId)
         if ((metadataOnly && current.record !== undefined) || !record || record.revision !== current.revision ||
           (sameRevision && !isDeepStrictEqual(copy, record))) {
@@ -400,7 +430,7 @@ export class PortableReceiver {
         unavailable.push({ record_id: candidate.id, reason })
       }
     }
-    return { records, unavailable }
+    return { records, unavailable, ...(evidence ? { witness } : {}) }
   }
 
   async #beginFollowing() {
@@ -610,13 +640,13 @@ export class PortableReceiver {
         clearStage(db)
       }
       const complete = !pendingIds.length && !page.has_more && page.cursor === changes.witness
-      if (!complete || !match) return { records: [], complete }
+      if (!complete || !match) return { records: [], complete, witness: changes.witness }
       const ids = db.prepare(`
         SELECT r.id FROM receiver_search JOIN receiver_records r ON r.rowid = receiver_search.rowid
         WHERE receiver_search MATCH ? ORDER BY rank, r.id LIMIT 20
       `).all(match).map(({ id }) => id)
       const records = ids.length ? this.#select(db, ids) : new Map()
-      return { records: ids.map((id) => records.get(id)), complete }
+      return { records: ids.map((id) => records.get(id)), complete, witness: changes.witness }
     }))
   }
 
@@ -702,7 +732,13 @@ export class PortableReceiver {
     if (typeof query !== 'string') throw new TypeError('Provide search text.')
     const terms = query.normalize('NFKC').match(/[\p{L}\p{N}]+/gu) ?? []
     const match = [...new Set(terms)].slice(0, 16).map((term) => `"${term}"`).join(' AND ')
-    return this.#serial(() => this.#searchCopiedNotes(match))
+    return this.#serial(async () => {
+      const copied = await this.#searchCopiedNotes(match)
+      if (!copied.complete) return copied
+      const derived = await this.#derivations.search(match, copied.witness)
+      return derived.complete ? { records: [...copied.records, ...derived.records], complete: true } :
+        { records: [], complete: false }
+    })
   }
 
   importRecords(recordIds) {
@@ -710,7 +746,24 @@ export class PortableReceiver {
   }
 
   recall(recordIds) {
-    return this.#serial(() => this.#recall(recordIds, false))
+    const ids = recordIdsForRequest(recordIds)
+    const derivedIds = ids.filter((id) => id.startsWith('derived:'))
+    if (!derivedIds.length) return this.#serial(() => this.#recall(ids, false))
+    return this.#serial(async () => {
+      const copiedIds = ids.filter((id) => !id.startsWith('derived:'))
+      const copied = await this.#recall(copiedIds, false, 'witness')
+      const local = await this.#derivations.recall(derivedIds, copied.witness)
+      if (!local.complete) return { records: [], unavailable: [
+        ...copiedIds.map((id) => ({ record_id: id, reason: 'source_unavailable' })), ...local.unavailable,
+      ] }
+      const records = new Map([...copied.records, ...local.records].map((record) => [record.id, record]))
+      return { records: ids.flatMap((id) => records.has(id) ? [records.get(id)] : []),
+        unavailable: [...copied.unavailable, ...local.unavailable] }
+    })
+  }
+
+  derive(output, render) {
+    return this.#derivations.derive(output, render)
   }
 
   snapshot() {

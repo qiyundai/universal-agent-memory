@@ -28,6 +28,14 @@ For multi-page catch-up, `read_memory_changes` can also accept `pipeline` with `
 
 The reference receiver saves verified results for one unfinished page separately from its search index and checkpoint. After reopening, it authenticates again, requests the same frozen page with the saved witness, and sends the revisions already staged. The publisher can confirm those revisions without resending their bodies. The receiver indexes the page once all selected copies have been verified and catches up to the observed source head before serving search results. Its local `snapshot()` reports committed storage for diagnostics. Use `searchCopiedNotes(query)` or `recall(recordIds)` for verified recall.
 
+### Keep summaries tied to their sources
+
+Run code that turns copied notes into new Markdown through `receiver.derive({ path, title }, render)`. The renderer receives `readCopiedNotes(recordIds)` and `readDerivedNote(id)` and returns the finished Markdown. It can use these readers inside a managed tool session. The receiver captures the exact source versions and local ancestor versions as the renderer reads them. It rechecks them before saving the text and its dependencies together. For regeneration, include the prior derived record's `id`.
+
+Search and recall return verified derived records with `derived: true`. When a source changes, or when an upstream derived record is regenerated, an affected checklist is withheld until it is regenerated from the current inputs. The receiver currently supports one configured publisher space and up to 100 source notes and 100 local ancestors per derived record. Capture covers reads through the managed renderer. Text obtained outside those readers has no captured dependencies.
+
+To verify multiple saved receipts together, send `witnesses` with up to 100 cursor tokens and `include_cursor: true` on `check_memory_revisions`. The optional `verified_witnesses` array lists only supplied tokens that still belong to the requested space. The publisher verifies them in the same snapshot as the returned note revisions and cursor. The receiver falls back to separate checks when an older publisher does not support the array. If a verification needs multiple requests, their returned cursors must agree before the receiver uses the results together.
+
 ## Pilot configuration and recovery
 
 Bind a private Cloudflare R2 bucket as `PORTABILITY_BUCKET` on each environment that enables archive import and export. Keep the bucket private. Archive uploads in hosted environments are restricted to vaults or organizations in `UAM_PILOT_VAULTS`. Users download through the authenticated vault route, and a space manager can remove attachments under **Import memories → Manage attachments**. Configure a periodic Worker cleanup invocation for expired previews and unpublished objects. The application also cleans up when imports are staged or discarded.

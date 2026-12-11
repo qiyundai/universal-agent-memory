@@ -389,26 +389,27 @@ export class Vault {
   }
 
   async checkRevisions(spaceId: string, recordIds: string[], knownRevisions?: { record_id: string; revision: number }[],
-    { includeCursor, witness }: { includeCursor?: boolean; witness?: string } = {}) {
+    { includeCursor, witness, witnesses }: { includeCursor?: boolean; witness?: string; witnesses?: string[] } = {}) {
     requireSpace(this.principal, spaceId)
-    if (witness !== undefined && !includeCursor) {
+    if ((witness !== undefined || witnesses !== undefined) && !includeCursor) {
       await assertCurrentChangeSpaceAccess(this, spaceId)
       throw cursorResetRequired()
     }
     const ids = [...new Set(recordIds)]
     const readRevisions = prepareMemoryRevisionChecks(this.db, spaceId, ids, knownRevisions)
     const [checked, position] = includeCursor
-      ? await this.db.batch<MemoryRevisionCheckRow | MemoryChangePosition>([readRevisions, prepareMemoryChangePosition(this.db, spaceId, witness)])
+      ? await this.db.batch<MemoryRevisionCheckRow | MemoryChangePosition>([readRevisions,
+        prepareMemoryChangePosition(this.db, spaceId, witness, witnesses)])
       : [await readRevisions.all<MemoryRevisionCheckRow>()]
     if (includeCursor) await assertCurrentChangeSpaceAccess(this, spaceId)
     else await this.assertSpaceAccess(spaceId)
-    const cursor = includeCursor
-      ? checkedMemoryChangeCursor(position?.results.find((row): row is MemoryChangePosition => 'cursor' in row))
-      : undefined
+    const current = position?.results.find((row): row is MemoryChangePosition => 'cursor' in row)
+    const cursor = includeCursor ? checkedMemoryChangeCursor(current) : undefined
     const rows = checked?.results.filter((row): row is MemoryRevisionCheckRow => 'id' in row) ?? []
     return {
       records: formatMemoryRevisionChecks(ids, rows).records,
       ...(cursor !== undefined ? { cursor } : {}),
+      ...(witnesses !== undefined ? { verified_witnesses: JSON.parse(current?.verified_witnesses_json ?? '[]') as string[] } : {}),
     }
   }
 
