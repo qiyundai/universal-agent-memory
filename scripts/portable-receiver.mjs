@@ -219,7 +219,7 @@ export class PortableReceiver {
   #derivations
   #queue = Promise.resolve()
 
-  constructor({ file, endpoint, spaceId, token, fetch: fetchImpl = globalThis.fetch }) {
+  constructor({ file, endpoint, spaceId, token, fetch: fetchImpl = globalThis.fetch, publishers = {} }) {
     const url = new URL(endpoint)
     const loopback = new Set(['localhost', '127.0.0.1', '[::1]'])
     if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback.has(url.hostname))) ||
@@ -234,12 +234,33 @@ export class PortableReceiver {
     this.#spaceId = spaceId
     this.#token = token
     this.#fetch = fetchImpl
+    const scopedPublisher = (receiver) => ({
+      authority: JSON.stringify([receiver.#endpoint, receiver.#spaceId]),
+      captureCopies: (ids) => receiver.#serial(() => receiver.#recall(ids, false, 'capture')),
+      check: (ids, witness) => receiver.#checkDerivedInputs(ids, witness),
+      localRevisions: (ids) => receiver.#database((db) => receiver.#localCopyRevisions(db, ids)),
+    })
+    if (!publishers || typeof publishers !== 'object' || Array.isArray(publishers)) {
+      throw new TypeError('Provide named portable receivers as publishers.')
+    }
+    const local = scopedPublisher(this)
+    const connections = new Map([['default', local]])
+    const authorities = new Set([local.authority])
+    for (const [name, receiver] of Object.entries(publishers)) {
+      if (!name.trim() || name === 'default' || !(receiver instanceof PortableReceiver)) {
+        throw new TypeError('Use an additional publisher name and a portable receiver.')
+      }
+      const connection = scopedPublisher(receiver)
+      if (authorities.has(connection.authority)) throw new TypeError('Each publisher space can be configured once.')
+      authorities.add(connection.authority)
+      connections.set(name, connection)
+    }
     this.#derivations = new PortableDerivations({
       database: (action) => this.#database(action),
       write: (action) => this.#database((db) => transaction(db, () => action(db))),
       spaceId,
-      captureCopies: (ids) => this.#serial(() => this.#recall(ids, false, 'capture')),
-      check: (ids, witness) => this.#checkDerivedInputs(ids, witness),
+      publishers: connections,
+      localRevisions: (db, ids) => this.#localCopyRevisions(db, ids),
     })
   }
 
@@ -294,6 +315,13 @@ export class PortableReceiver {
       SELECT id FROM receiver_hidden WHERE id IN (SELECT value FROM json_each(?1))
       UNION SELECT id FROM receiver_pending WHERE id IN (SELECT value FROM json_each(?1))
     `).all(requested).map(({ id }) => id))
+  }
+
+  #localCopyRevisions(db, ids) {
+    const rows = db.prepare(`SELECT r.id, r.revision FROM receiver_records r
+      LEFT JOIN receiver_hidden h ON h.id = r.id
+      WHERE h.id IS NULL AND r.id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ids))
+    return new Map(rows.map(({ id, revision }) => [id, revision]))
   }
 
   #admittedRecords(candidates, changed, following, witness) {
@@ -734,10 +762,9 @@ export class PortableReceiver {
     const match = [...new Set(terms)].slice(0, 16).map((term) => `"${term}"`).join(' AND ')
     return this.#serial(async () => {
       const copied = await this.#searchCopiedNotes(match)
-      if (!copied.complete) return copied
-      const derived = await this.#derivations.search(match, copied.witness)
-      return derived.complete ? { records: [...copied.records, ...derived.records], complete: true } :
-        { records: [], complete: false }
+      const derived = await this.#derivations.search(match, copied.witness, !copied.complete)
+      const records = derived.primaryComplete ? [...copied.records, ...derived.records] : derived.records
+      return { records, complete: copied.complete && derived.complete }
     })
   }
 
@@ -753,12 +780,11 @@ export class PortableReceiver {
       const copiedIds = ids.filter((id) => !id.startsWith('derived:'))
       const copied = await this.#recall(copiedIds, false, 'witness')
       const local = await this.#derivations.recall(derivedIds, copied.witness)
-      if (!local.complete) return { records: [], unavailable: [
-        ...copiedIds.map((id) => ({ record_id: id, reason: 'source_unavailable' })), ...local.unavailable,
-      ] }
-      const records = new Map([...copied.records, ...local.records].map((record) => [record.id, record]))
+      const available = local.primaryComplete ? [...copied.records, ...local.records] : local.records
+      const unavailable = local.primaryComplete ? copied.unavailable : copiedIds.map((id) => ({ record_id: id, reason: 'source_unavailable' }))
+      const records = new Map(available.map((record) => [record.id, record]))
       return { records: ids.flatMap((id) => records.has(id) ? [records.get(id)] : []),
-        unavailable: [...copied.unavailable, ...local.unavailable] }
+        unavailable: [...unavailable, ...local.unavailable] }
     })
   }
 
