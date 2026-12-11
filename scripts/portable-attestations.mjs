@@ -154,6 +154,15 @@ export function verifyDerived(envelope, publicKey) {
   return undefined
 }
 
+export function issuerFingerprint(publicKey) {
+  try {
+    const key = ed25519Key(publicKey, 'public')
+    return createHash('sha256').update(key.export({ format: 'der', type: 'spki' })).digest('base64url')
+  } catch {
+    return undefined
+  }
+}
+
 export function markdownDigest(markdown) {
   if (typeof markdown !== 'string' || !markdown.isWellFormed()) throw new TypeError('Provide valid UTF-8 Markdown text.')
   return createHash('sha256').update(markdown, 'utf8').digest('hex')

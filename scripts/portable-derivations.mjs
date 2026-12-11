@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { inspectDerived, markdownDigest, signDerived, verifyDerived } from './portable-attestations.mjs'
+import { appendIssuerRevision, readIssuerChanges } from './portable-issuer-journal.mjs'
+import { excludeObservedIssuerRevisions, PortableIssuerSync } from './portable-issuer-sync.mjs'
 
 const maxDependencies = 100
 const maxResults = 20
@@ -247,6 +249,7 @@ export class PortableDerivations {
     this.byAuthority = new Map([...publishers.values()].map((publisher) => [publisher.authority, publisher]))
     this.localRevisions = localRevisions
     this.issuers = issuers
+    this.issuerSync = new PortableIssuerSync({ database, write, issuers })
   }
 
   #load(ids, onlyImported = false) {
@@ -321,7 +324,8 @@ export class PortableDerivations {
         }
         return []
       }
-      return [proof ? { ...entry, receipts: proof.receipts } : entry]
+      const originInputs = inputs.flatMap(({ id }) => imports.get(id) ?? [])
+      return [{ ...entry, receipts: proof?.receipts ?? entry.receipts, originInputs }]
     })
     return { records, rejected, complete, supersededAncestors }
   }
@@ -429,8 +433,10 @@ export class PortableDerivations {
     const current = verified.length ? this.write((db) => {
       const refs = verified.flatMap(({ receipts }) => receipts.filter(({ authority }) => authority === this.primary))
       const copies = this.localRevisions(db, [...new Set(refs.map(({ id }) => id))])
-      return verified.filter(({ record, ancestors, receipts }) => (pendingImport || derivedRevisionsEqual(db, [record, ...ancestors])) &&
-        copiesNotNewer(copies, receipts.filter(({ authority }) => authority === this.primary)))
+      return verified.filter(({ record, ancestors, receipts, originInputs }) =>
+        (pendingImport || derivedRevisionsEqual(db, [record, ...ancestors])) &&
+        copiesNotNewer(copies, receipts.filter(({ authority }) => authority === this.primary)) &&
+        this.issuerSync.notSuperseded(db, originInputs))
     }) : []
     return { records: current, complete: origins.complete && [...proofs.values()].every(Boolean),
       primaryComplete: !excludePrimary && (!proofs.has(this.primary) || Boolean(proofs.get(this.primary))),
@@ -447,7 +453,7 @@ export class PortableDerivations {
       .map((id) => ({ record_id: id, reason: 'derived_unavailable' })) }
   }
 
-  #searchCandidates(match, excludePrimary, excluded, excludedAncestors) {
+  #searchCandidates(match, excludePrimary, excluded, excludedAncestors, issuerProofs) {
     return this.database((db) => {
       if (!initializeScopedSchema(db)) return { entries: [], atLimit: false }
       const legacy = excludePrimary ? [] : db.prepare(`${loadSql}
@@ -475,8 +481,10 @@ export class PortableDerivations {
         AND NOT EXISTS (SELECT 1 FROM receiver_derived_import_ancestors a JOIN json_each(?) stale
           ON a.record_id = json_extract(stale.value, '$.id') AND a.revision = json_extract(stale.value, '$.revision')
           WHERE a.derived_id = d.id AND i.issuer = json_extract(stale.value, '$.issuer'))
+        ${issuerProofs.length ? excludeObservedIssuerRevisions : ''}
         ORDER BY rank, d.id LIMIT ?`).all(match, JSON.stringify([...this.issuers.keys()]), JSON.stringify(authorities),
-          JSON.stringify([...excluded.values()]), JSON.stringify([...excludedAncestors.values()]), candidateLimit) : []
+          JSON.stringify([...excluded.values()]), JSON.stringify([...excludedAncestors.values()]),
+          ...(issuerProofs.length ? [JSON.stringify(issuerProofs)] : []), candidateLimit) : []
       return { entries: derivedEntries([...legacy, ...scoped, ...imported], this.spaceId, this.primary),
         atLimit: scoped.length === candidateLimit || imported.length === candidateLimit }
     })
@@ -484,13 +492,14 @@ export class PortableDerivations {
 
   async search(match, expectedHead, excludePrimary) {
     if (!match) return { records: [], complete: true, primaryComplete: !excludePrimary }
+    const issuerChanges = await this.issuerSync.refresh()
     const excluded = new Map()
     const excludedAncestors = new Map()
     let records = []
-    let complete = true
+    let complete = issuerChanges.complete
     let primaryComplete = !excludePrimary
     for (let pass = 0; pass < maxSearchPasses; pass++) {
-      const { entries, atLimit } = this.#searchCandidates(match, excludePrimary, excluded, excludedAncestors)
+      const { entries, atLimit } = this.#searchCandidates(match, excludePrimary, excluded, excludedAncestors, issuerChanges.proofs)
       const admitted = await this.#admit(entries, expectedHead, excludePrimary, { rankOverflow: atLimit })
       complete &&= admitted.complete
       primaryComplete &&= admitted.primaryComplete
@@ -531,6 +540,10 @@ export class PortableDerivations {
     })
   }
 
+  readExportChanges(options) {
+    return this.write((db) => readIssuerChanges(db, options))
+  }
+
   async importDerived(input) {
     const inspected = inspectDerived(input)
     const issuer = this.issuers.get(inspected?.issuer)
@@ -558,6 +571,7 @@ export class PortableDerivations {
       if (!copiesNotNewer(this.localRevisions(db, primary.map(({ id }) => id)), primary)) {
         throw new Error('A source changed during import.')
       }
+      if (!this.issuerSync.notSuperseded(db, admitted.originInputs)) throw new Error('An origin changed during import.')
       const existing = db.prepare(`SELECT d.id, d.path, d.title, d.markdown, d.revision, i.origin_revision, i.payload, i.signature
         FROM receiver_derived_imports i JOIN receiver_derived d ON d.id = i.derived_id
         WHERE i.issuer = ? AND i.origin_id = ?`).get(payload.issuer, original.id)
@@ -691,8 +705,10 @@ export class PortableDerivations {
       const current = db.prepare('SELECT revision FROM receiver_derived WHERE id = ?').get(id)?.revision
       if (current !== previous || !derivedRevisionsEqual(db, parents) ||
         (local && !copiesNotNewer(this.localRevisions(db, local.refs.map(({ id }) => id)), local.refs)) ||
+        origin.records.some(({ originInputs }) => !this.issuerSync.notSuperseded(db, originInputs)) ||
         db.prepare('SELECT 1 FROM receiver_records WHERE id = ?').get(id)) throw new Error('An input or output changed during derivation.')
       const revision = (current ?? 0) + 1
+      appendIssuerRevision(db, id, revision)
       db.prepare('DELETE FROM receiver_derived_scoped_sources WHERE derived_id = ?').run(id)
       const { rowid } = db.prepare(`INSERT INTO receiver_derived VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET path = excluded.path, title = excluded.title, markdown = excluded.markdown,

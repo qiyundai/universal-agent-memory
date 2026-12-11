@@ -8,7 +8,8 @@ import { after, before, test } from 'node:test'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { memoryBundle } from '../scripts/bundle.mjs'
 import { fixtureSql, makeFixture } from '../scripts/fixture.mjs'
-import { signDerived } from '../scripts/portable-attestations.mjs'
+import { issuerFingerprint, signDerived } from '../scripts/portable-attestations.mjs'
+import { PortableIssuerSync } from '../scripts/portable-issuer-sync.mjs'
 import { PortableReceiver } from '../scripts/portable-receiver.mjs'
 
 const primary = { name: 'primary', endpoint: 'https://primary.test/mcp', fixture: makeFixture() }
@@ -19,6 +20,7 @@ for (const client of Object.values(policyFixture.clients)) {
 policyFixture.space = primary.fixture.space
 const policy = { name: 'policy', endpoint: 'https://policy.test/mcp', fixture: policyFixture }
 const publishers = [primary, policy]
+let nextClientAddress = 1
 for (const { fixture } of publishers) fixture.clients.codex.access = 'read'
 
 const workerBundle = memoryBundle()
@@ -75,11 +77,13 @@ async function readEnvelope(reply) {
   return JSON.parse(data)
 }
 
-function receiverOptions(publisher, file, client, proofs) {
+function receiverOptions(publisher, file, client, clientAddress, proofs) {
   return {
     file, endpoint: publisher.endpoint, spaceId: publisher.fixture.space, token: client.token,
     fetch: async (input, init) => {
-      const response = await publisher.worker.fetch(new Request(input, init))
+      const request = new Request(input, init)
+      request.headers.set('CF-Connecting-IP', clientAddress)
+      const response = await publisher.worker.fetch(request)
       const { params } = JSON.parse(init.body)
       if (proofs && response.ok && params.name === 'check_memory_revisions') {
         const { result } = await readEnvelope(response.clone())
@@ -151,23 +155,27 @@ async function transferFixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'uam-portable-attestations-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const id = randomUUID()
+  const clientAddress = `192.0.2.${nextClientAddress++}`
   await Promise.all([insertNote(primary, id, 'Use the north gate near the café.'),
     insertNote(policy, id, 'An escort must sign the checklist Ω.')])
 
-  const originPolicy = new PortableReceiver(receiverOptions(policy, join(directory, 'origin-policy.sqlite'), policy.fixture.clients.reader))
-  const originOptions = receiverOptions(primary, join(directory, 'origin.sqlite'), primary.fixture.clients.reader)
+  const originPolicy = new PortableReceiver(receiverOptions(policy, join(directory, 'origin-policy.sqlite'), policy.fixture.clients.reader,
+    clientAddress))
+  const originOptions = receiverOptions(primary, join(directory, 'origin.sqlite'), primary.fixture.clients.reader, clientAddress)
   const origin = new PortableReceiver({ ...originOptions, publishers: { policy: originPolicy } })
   assert.deepEqual((await origin.importRecords([id])).unavailable, [])
   assert.deepEqual((await originPolicy.importRecords([id])).unavailable, [])
 
   const observations = []
-  const destinationPolicyOptions = receiverOptions(policy, join(directory, 'destination-policy.sqlite'), policy.fixture.clients.codex, observations)
-  const destinationOptions = receiverOptions(primary, join(directory, 'destination.sqlite'), primary.fixture.clients.codex, observations)
+  const destinationPolicyOptions = receiverOptions(policy, join(directory, 'destination-policy.sqlite'), policy.fixture.clients.codex,
+    clientAddress, observations)
+  const destinationOptions = receiverOptions(primary, join(directory, 'destination.sqlite'), primary.fixture.clients.codex,
+    clientAddress, observations)
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   const signing = { issuer: 'trial', privateKey }
   const issuers = { trial: { publicKey, check: (ids) => origin.checkDerivedExports(ids) } }
-  const openDestination = () => new PortableReceiver({ ...destinationOptions,
-    publishers: { localPolicyName: new PortableReceiver(destinationPolicyOptions) }, issuers })
+  const openDestination = (trustedIssuers = issuers) => new PortableReceiver({ ...destinationOptions,
+    publishers: { localPolicyName: new PortableReceiver(destinationPolicyOptions) }, issuers: trustedIssuers })
   const render = (suffix = '') => async ({ readCopiedNotes }) => {
     const [[first], [second]] = await Promise.all([readCopiedNotes([id]), readCopiedNotes([id], 'policy')])
     return `Attestedhandoffmarker\n\n${first.markdown}\n${second.markdown}${suffix}`
@@ -413,4 +421,141 @@ test('reranks a changed signed ancestor cohort without excluding the same ancest
   assert.deepEqual(await destination.searchCopiedNotes('attestedhandoffmarker'), { records: [independent], complete: true })
   assert.equal(checkedCohort.size, 128)
   await expectUnavailable(destination, template)
+})
+
+test('resumes an interrupted issuer window and retains revision fences across issuer journal rollback', async (t) => {
+  const { directory, origin, originOptions, originPolicy, first, signing, issuers, render, openDestination } = await transferFixture(t)
+  const child = await origin.derive(artifact('journal-child'), async ({ readDerivedNote }) =>
+    `Originjournalchild ${(await readDerivedNote(first.id)).markdown}`)
+  const renderLate = (suffix = '') => async (reader) => `Latejournalartifact ${await render(suffix)(reader)}`
+  const late = await origin.derive(artifact('late-journal-import'), renderLate())
+  const [signedChild, signedLate] = await Promise.all([origin.exportDerived(child.id, signing), origin.exportDerived(late.id, signing)])
+  const rollbackFile = join(directory, 'origin-before-journal-updates.sqlite')
+  await copyFile(originOptions.file, rollbackFile)
+  const rollback = new PortableReceiver({ ...originOptions, file: rollbackFile, publishers: { policy: originPolicy } })
+
+  const cached = new Map([first, child, late].map((record) => [record.id, statusFor(record)]))
+  const requests = []
+  let journal = origin
+  let interruptNext = false
+  let interrupted
+  let unavailable = false
+  const trusted = { trial: { publicKey: issuers.trial.publicKey,
+    check: async (ids) => ids.map((id) => cached.get(id)),
+    changes: (request) => {
+      requests.push(request)
+      if (unavailable) throw new Error('Issuer journal temporarily unavailable')
+      const page = journal.readDerivedExportChanges({ ...request, limit: 1 })
+      if (interruptNext && page.has_more) {
+        interrupted = page
+        unavailable = true
+      }
+      return page
+    },
+  } }
+  const destination = openDestination(trusted)
+  const imported = await destination.importDerived(signedChild)
+  assert.deepEqual(await destination.searchCopiedNotes('originjournalchild'), { records: [imported], complete: true })
+
+  const parentUpdate = await origin.derive(artifact('handoff', first.id), render('\nRevised signed ancestor.'))
+  const lateUpdate = await origin.derive(artifact('late-journal-import', late.id), renderLate('\nRevised before the first transfer.'))
+  interruptNext = true
+  assert.deepEqual(await destination.searchCopiedNotes('originjournalchild'), { records: [], complete: false })
+  assert.deepEqual(interrupted.changes, [{ record_id: first.id, revision: parentUpdate.revision }])
+  assert.equal(interrupted.has_more, true)
+  assert.deepEqual(requests.at(-1), { after: interrupted.cursor, through: interrupted.through, limit: 250 })
+  await expectUnavailable(destination, imported)
+
+  requests.length = 0
+  unavailable = false
+  interruptNext = false
+  const reopened = openDestination(trusted)
+  assert.deepEqual(await reopened.searchCopiedNotes('originjournalchild'), { records: [], complete: true })
+  assert.deepEqual(requests[0], { after: interrupted.cursor, through: interrupted.through, limit: 250 })
+  await assert.rejects(() => reopened.importDerived(signedLate), /unavailable/i)
+  cached.set(late.id, statusFor(lateUpdate))
+  const current = await reopened.importDerived(await origin.exportDerived(late.id, signing))
+  assert.equal(current.markdown, lateUpdate.markdown)
+
+  journal = rollback
+  const frozenHead = origin.readDerivedExportChanges().cursor
+  assert.deepEqual(rollback.readDerivedExportChanges({ after: frozenHead }), { error: 'cursor_reset_required' })
+  assert.deepEqual(await reopened.searchCopiedNotes('originjournalchild'), { records: [], complete: false })
+  assert.deepEqual(requests.at(-1), { after: frozenHead, limit: 250 })
+  await expectUnavailable(openDestination(trusted), imported)
+  requests.length = 0
+  assert.deepEqual(await reopened.searchCopiedNotes('originjournalchild'), { records: [], complete: true })
+  assert.deepEqual(requests[0], { after: null, limit: 250 })
+  await expectUnavailable(reopened, imported)
+  assert.deepEqual(await reopened.recall([current.id]), { records: [current], unavailable: [] })
+
+  const destinationGrant = policy.fixture.clients.codex.id
+  await policy.database.prepare('UPDATE connections SET revoked_at = ? WHERE id = ?').bind(policy.fixture.now, destinationGrant).run()
+  try {
+    assert.deepEqual(await origin.checkDerivedExports([late.id]), [statusFor(lateUpdate)])
+    await expectUnavailable(openDestination(trusted), current)
+    assert.deepEqual((await reopened.searchCopiedNotes('latejournalartifact')).records, [])
+  } finally {
+    await policy.database.prepare('UPDATE connections SET revoked_at = NULL WHERE id = ?').bind(destinationGrant).run()
+  }
+})
+
+test('fences a delayed initial issuer page across reset and keeps same-name key observations independent', async (t) => {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  db.exec("CREATE TABLE receiver_derived_imports (issuer TEXT NOT NULL); INSERT INTO receiver_derived_imports VALUES ('trial')")
+  const issuer = 'trial'
+  const firstKey = issuerFingerprint(generateKeyPairSync('ed25519').publicKey)
+  const secondKey = issuerFingerprint(generateKeyPairSync('ed25519').publicKey)
+  const originId = randomUUID()
+  const originInputs = [{ issuer, originId, revision: 1, ancestors: [] }]
+  const page = (cursor, revision) => ({
+    changes: [{ record_id: originId, revision }], cursor, through: cursor, has_more: false,
+  })
+  const open = (fingerprint, changes) => new PortableIssuerSync({
+    database: (read) => read(db),
+    write: (write) => write(db),
+    issuers: new Map([[issuer, { fingerprint, changes }]]),
+  })
+  const requested = Promise.withResolvers()
+  const respond = Promise.withResolvers()
+  const old = open(firstKey, (request) => {
+    requested.resolve(request)
+    return respond.promise
+  })
+  const delayed = old.refresh()
+  assert.deepEqual(await requested.promise, { after: null, limit: 250 })
+
+  const requests = []
+  const current = open(firstKey, (request) => {
+    requests.push(request)
+    if (requests.length === 1) return page('first-branch', 3)
+    if (requests.length === 2) return { error: 'cursor_reset_required' }
+    return page('second-branch', 2)
+  })
+  assert.equal((await current.refresh()).complete, true)
+  assert.equal((await current.refresh()).complete, false)
+  const checkpoint = db.prepare('SELECT cursor, version FROM receiver_issuer_checkpoints WHERE issuer = ? AND fingerprint = ?')
+  const reset = checkpoint.get(issuer, firstKey)
+  assert.equal(reset.cursor, null)
+  respond.resolve(page('stalled-branch', 7))
+  assert.deepEqual(await delayed, { complete: false, proofs: [] })
+  assert.deepEqual(checkpoint.get(issuer, firstKey), reset)
+
+  assert.equal((await current.refresh()).complete, true)
+  assert.deepEqual(requests.map(({ after }) => after), [null, 'first-branch', null])
+  assert.equal(checkpoint.get(issuer, firstKey).cursor, 'second-branch')
+  assert.equal(current.notSuperseded(db, originInputs), false)
+  assert.equal(current.notSuperseded(db, [{ ...originInputs[0], revision: 3 }]), true)
+
+  const otherRequests = []
+  const other = open(secondKey, (request) => {
+    otherRequests.push(request)
+    return page('different-key', 1)
+  })
+  assert.equal((await other.refresh()).complete, true)
+  assert.deepEqual(otherRequests, [{ after: null, limit: 250 }])
+  assert.equal(other.notSuperseded(db, originInputs), true)
+  assert.equal(current.notSuperseded(db, originInputs), false)
+  assert.equal(checkpoint.get(issuer, secondKey).cursor, 'different-key')
 })

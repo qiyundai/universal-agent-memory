@@ -3,6 +3,7 @@ import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
+import { issuerFingerprint } from './portable-attestations.mjs'
 import { PortableDerivations } from './portable-derivations.mjs'
 
 const maxRecords = 100
@@ -262,7 +263,11 @@ export class PortableReceiver {
       if (!name.trim() || !issuer?.publicKey || typeof issuer.check !== 'function') {
         throw new TypeError('Each issuer needs a pinned public key and an authenticated status reader.')
       }
-      return [name, { publicKey: issuer.publicKey, check: issuer.check.bind(issuer) }]
+      const fingerprint = issuerFingerprint(issuer.publicKey)
+      if (issuer.changes !== undefined && (typeof issuer.changes !== 'function' || !fingerprint)) {
+        throw new TypeError('An issuer change reader needs a pinned Ed25519 public key and an authenticated journal reader.')
+      }
+      return [name, { publicKey: issuer.publicKey, fingerprint, check: issuer.check.bind(issuer), changes: issuer.changes?.bind(issuer) }]
     }))
     this.#derivations = new PortableDerivations({
       database: (action) => this.#database(action),
@@ -809,6 +814,10 @@ export class PortableReceiver {
 
   checkDerivedExports(recordIds) {
     return this.#derivations.checkExports(recordIdsForRequest(recordIds))
+  }
+
+  readDerivedExportChanges(options) {
+    return this.#derivations.readExportChanges(options)
   }
 
   importDerived(attestation) {

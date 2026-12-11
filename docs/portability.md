@@ -48,6 +48,14 @@ Pass the signed bundle to `importDerived(bundle)`. The destination verifies the 
 
 When an issuer reports a newer available version of a signed ancestor, search can skip other imports pinned to that ancestor revision under the same issuer. A bare `unavailable` response withholds the affected copy. Bulk revisions to unrelated origin records can still leave search incomplete until the receiver can check enough candidates.
 
+### Follow issuer revisions
+
+For many unrelated origin changes, an issuer can expose `readDerivedExportChanges({ after, through, limit })` through its authenticated metadata transport. Configure the destination's issuer with `changes(request, { signal })` alongside `check`. The journal records writes by the current native derivation writer in the same transaction as the new revision. It seeds existing native derived revisions when first opened. Forwarded imports keep their original issuer and are independently checked.
+
+Omit `after` for an empty current checkpoint or pass `after: null` to start the journal. A page contains `changes`, `cursor`, `through`, and `has_more`. Changes are ordered `{ record_id, revision }` notices, capped at 250 per page. Reuse the opaque `cursor` as `after` and the same `through` until the frozen page range finishes. An unrecognized, restored, or forked cursor returns `{ error: 'cursor_reset_required' }`.
+
+Search persists the highest observed revision for each origin ID with its checkpoint and processes a bounded number of pages per call. It reports incomplete coverage during catch-up or a feed failure. On reset, it replays from the retained start. A previously authenticated higher revision still supersedes the same origin or ancestor under the same pinned issuer key, including when a copy is imported after the event was read. Use increasing revisions for a deliberate revert. The issuer status and source grants are still checked for every import search or recall returns.
+
 The envelope has `payload` and `signature` fields. Both are unpadded base64url strings. The payload is compact UTF-8 JSON signed as the ASCII bytes of `uam-derived-v1.` followed by the encoded payload. The signature uses [Ed25519](https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7). Use these JSON field orders and preserve the order of array elements.
 
 | Object | Fields in order |
