@@ -6,7 +6,6 @@ import { isDeepStrictEqual } from 'node:util'
 
 const maxRecords = 100
 const activeStatuses = new Set(['active', 'approved'])
-const inactiveStatuses = new Set(['archived', 'superseded', 'proposed'])
 const receiverSchema = `
   CREATE TABLE IF NOT EXISTS receiver_source (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -165,7 +164,7 @@ export class PortableReceiver {
     })
   }
 
-  async #call(name, args) {
+  async #check(args) {
     const id = randomUUID()
     let response
     let body
@@ -177,7 +176,9 @@ export class PortableReceiver {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/event-stream',
         },
-        body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+        body: JSON.stringify({
+          jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'check_memory_revisions', arguments: args },
+        }),
       })
       if (!response.ok) return { reason: 'source_unavailable' }
       body = await response.text()
@@ -207,7 +208,8 @@ export class PortableReceiver {
     }
     if (!eligible.length) return { records, unavailable }
 
-    const status = await this.#call('check_memory_revisions', { space_id: this.#spaceId, record_ids: eligible })
+    const knownRevisions = importMissing ? [] : eligible.map((id) => ({ record_id: id, revision: local.get(id).revision }))
+    const status = await this.#check({ space_id: this.#spaceId, record_ids: eligible, known_revisions: knownRevisions })
     const revisions = checkedRevisions(status.payload, eligible)
     if (!revisions) {
       for (const id of eligible) unavailable.push({ record_id: id, reason: status.reason ?? 'invalid_source_response' })
@@ -223,18 +225,16 @@ export class PortableReceiver {
         unavailable.push({ record_id: id, reason: 'source_unavailable' })
       } else if (copy && copy.revision > current.revision) {
         unavailable.push({ record_id: id, reason: 'source_rollback' })
-      } else if (copy && copy.revision === current.revision) {
-        candidates.push(copy)
       } else {
-        const source = await this.#call('read_memory', { record_id: id })
-        const record = readRecord(source.payload, id, this.#spaceId)
-        if (!record || record.revision < current.revision) {
-          const inactive = source.payload?.id === id && source.payload.space_id === this.#spaceId &&
-            inactiveStatuses.has(source.payload.status)
-          unavailable.push({ record_id: id, reason: source.reason ?? (inactive ? 'source_unavailable' : 'invalid_source_response') })
+        const sameRevision = copy?.revision === current.revision
+        const metadataOnly = sameRevision && !importMissing
+        const record = metadataOnly ? copy : readRecord(current.record, id, this.#spaceId)
+        if ((metadataOnly && current.record !== undefined) || !record || record.revision !== current.revision ||
+          (sameRevision && !isDeepStrictEqual(copy, record))) {
+          unavailable.push({ record_id: id, reason: 'invalid_source_response' })
           continue
         }
-        changed.push(record)
+        if (!sameRevision) changed.push(record)
         candidates.push(record)
       }
     }

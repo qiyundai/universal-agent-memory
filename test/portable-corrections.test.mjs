@@ -76,6 +76,10 @@ async function update(record, markdown) {
   return result.structuredContent
 }
 
+function portableRecord({ id, space_id, path, title, markdown, revision, status }) {
+  return { id, space_id, path, title, markdown, revision, status }
+}
+
 async function receiverFixture(t, client, fetch) {
   const directory = await mkdtemp(join(tmpdir(), 'uam-portable-test-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
@@ -97,12 +101,26 @@ test('checks only current revisions available in the reader’s authorized space
   const proposed = await create('portability/proposed.md', 'A proposed future change.', 'decision')
   const absent = randomUUID()
   const recordIds = [fixture.stateId, fixture.privateId, fixture.otherId, proposed.id, absent]
-  const { result } = await call('reader', 'check_memory_revisions', { space_id: fixture.space, record_ids: recordIds })
+  const scope = { space_id: fixture.space, record_ids: recordIds }
+  const { result } = await call('reader', 'check_memory_revisions', scope)
   assert.equal(result.isError, false)
-  assert.deepEqual(result.structuredContent, { records: [
+  const metadata = { records: [
     { record_id: fixture.stateId, status: 'available', revision: 1 },
     ...recordIds.slice(1).map((record_id) => ({ record_id, status: 'unavailable' })),
-  ] })
+  ] }
+  assert.deepEqual(result.structuredContent, metadata)
+  const existing = await call('reader', 'read_memory', { record_id: fixture.stateId })
+  const initial = await call('reader', 'check_memory_revisions', { ...scope, known_revisions: [] })
+  assert.deepEqual(initial.result.structuredContent.records, [
+    { ...metadata.records[0], record: portableRecord(existing.result.structuredContent) },
+    ...metadata.records.slice(1),
+  ])
+  for (const revision of [1, 2]) {
+    const checked = await call('reader', 'check_memory_revisions', {
+      ...scope, known_revisions: [{ record_id: fixture.stateId, revision }],
+    })
+    assert.deepEqual(checked.result.structuredContent, metadata)
+  }
   const denied = await call('reader', 'check_memory_revisions', { space_id: fixture.privateSpace, record_ids: [fixture.privateId] })
   assert.equal(denied.result.isError, true)
   assert.equal(denied.result.structuredContent.code, 'not_found')
@@ -116,11 +134,21 @@ test('checks only current revisions available in the reader’s authorized space
 test('refreshes a separate persistent copy once and keeps unrelated Markdown unchanged', async (t) => {
   const workaround = await create('portability/quartz.md', original)
   const calls = []
-  const { file, options, receiver } = await receiverFixture(t, 'reader', trackedFetch(calls))
+  let sourceRecords
+  const fetch = trackedFetch(calls, async (_, request) => {
+    const reply = await worker.fetch(request)
+    const { result } = await readEnvelope(reply.clone())
+    sourceRecords = result.structuredContent.records
+    return reply
+  })
+  const { file, options, receiver } = await receiverFixture(t, 'reader', fetch)
   const ids = [workaround.id, fixture.stateId]
+  const scope = { space_id: fixture.space, record_ids: ids }
+  const checkCall = (known_revisions) => ({ name: 'check_memory_revisions', arguments: { ...scope, known_revisions } })
   const imported = await receiver.importRecords(ids)
   assert.deepEqual(imported.unavailable, [])
   assert.equal(imported.records.find(({ id }) => id === workaround.id).markdown, original)
+  assert.deepEqual(calls, [checkCall([])])
   const copied = await readFile(file)
   assert.equal(copied.subarray(0, 16).toString(), 'SQLite format 3\0')
   assert.equal(copied.includes(fixture.clients.reader.token), false)
@@ -144,14 +172,17 @@ test('refreshes a separate persistent copy once and keeps unrelated Markdown unc
   assert.equal(fresh.revision, 2)
   assert.deepEqual(result.records.find(({ id }) => id === workaround.id), fresh)
   assert.deepEqual(after.records.find(({ id }) => id === fixture.stateId), before.records.find(({ id }) => id === fixture.stateId))
-  assert.deepEqual(calls, [
-    { name: 'check_memory_revisions', arguments: { space_id: fixture.space, record_ids: ids } },
-    { name: 'read_memory', arguments: { record_id: workaround.id } },
+  assert.deepEqual(calls, [checkCall(ids.map((record_id) => ({ record_id, revision: 1 })))])
+  assert.deepEqual(sourceRecords, [
+    { record_id: workaround.id, status: 'available', revision: 2, record: portableRecord(revised) },
+    { record_id: fixture.stateId, status: 'available', revision: 1 },
   ])
 
   calls.length = 0
   assert.deepEqual(await reopened.recall(ids), result)
-  assert.deepEqual(calls, [{ name: 'check_memory_revisions', arguments: { space_id: fixture.space, record_ids: ids } }])
+  const known = [{ record_id: workaround.id, revision: 2 }, { record_id: fixture.stateId, revision: 1 }]
+  assert.deepEqual(calls, [checkCall(known)])
+  assert.deepEqual(sourceRecords, known.map((row) => ({ ...row, status: 'available' })))
 })
 
 test('withholds copied text when the source is offline, rolled back, archived, or revoked', async (t) => {
@@ -159,6 +190,7 @@ test('withholds copied text when the source is offline, rolled back, archived, o
   const retained = await create('portability/retained.md', 'Unrelated import settings.')
   const calls = []
   let mode = 'live'
+  let bodyRevision = 1
   const fetch = trackedFetch(calls, (rpc, request) => {
     if (mode === 'offline') throw new Error('Source offline')
     if (mode === 'replay' && rpc.params?.name === 'check_memory_revisions') {
@@ -166,8 +198,11 @@ test('withholds copied text when the source is offline, rolled back, archived, o
         records: [{ record_id: outdated.id, status: 'available', revision: 1 }],
       } } })
     }
-    if (mode === 'stale-body' && rpc.params?.name === 'read_memory') {
-      return Response.json({ jsonrpc: '2.0', id: rpc.id, result: { structuredContent: outdated } })
+    if (mode === 'mismatched-body' && rpc.params?.name === 'check_memory_revisions') {
+      return Response.json({ jsonrpc: '2.0', id: rpc.id, result: { structuredContent: {
+        records: [{ record_id: outdated.id, status: 'available', revision: 2,
+          record: { ...portableRecord(outdated), revision: bodyRevision } }],
+      } } })
     }
     return worker.fetch(request)
   })
@@ -175,11 +210,13 @@ test('withholds copied text when the source is offline, rolled back, archived, o
   assert.deepEqual((await receiver.importRecords([outdated.id, retained.id])).unavailable, [])
   await update(outdated, corrected)
 
-  mode = 'stale-body'
-  assert.deepEqual(await receiver.recall([outdated.id]), {
-    records: [], unavailable: [{ record_id: outdated.id, reason: 'invalid_source_response' }],
-  })
-  assert.equal((await receiver.snapshot()).records.find(({ id }) => id === outdated.id).revision, 1)
+  mode = 'mismatched-body'
+  for (bodyRevision of [1, 3]) {
+    assert.deepEqual(await receiver.recall([outdated.id]), {
+      records: [], unavailable: [{ record_id: outdated.id, reason: 'invalid_source_response' }],
+    })
+    assert.equal((await receiver.snapshot()).records.find(({ id }) => id === outdated.id).revision, 1)
+  }
 
   mode = 'live'
   const current = await receiver.recall([outdated.id])
@@ -218,7 +255,7 @@ test('does not serve or persist an older response after another receiver commits
   let pause = false
   const fetch = trackedFetch([], async (rpc, request) => {
     const response = await worker.fetch(request)
-    if (pause && rpc.params?.name === 'read_memory') {
+    if (pause && rpc.params?.name === 'check_memory_revisions') {
       captured.resolve(response.clone())
       await release.promise
     }
@@ -235,11 +272,12 @@ test('does not serve or persist an older response after another receiver commits
   try {
     const response = await Promise.race([
       captured.promise,
-      delayedRecall.then(() => assert.fail('Expected a pending publisher body response.')),
+      delayedRecall.then(() => assert.fail('Expected a pending publisher batch response.')),
     ])
     const { result } = await readEnvelope(response)
-    assert.equal(result.structuredContent.revision, 2)
-    assert.equal(result.structuredContent.markdown, corrected)
+    assert.deepEqual(result.structuredContent.records, [
+      { record_id: originalNote.id, status: 'available', revision: 2, record: portableRecord(revisionTwo) },
+    ])
     const revisionThree = await update(revisionTwo, 'Quartz 4.4 adds native compatibility diagnostics.')
     const secondRecall = await secondReceiver.recall([originalNote.id])
     assert.deepEqual(secondRecall.unavailable, [])

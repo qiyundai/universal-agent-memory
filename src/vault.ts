@@ -387,19 +387,27 @@ export class Vault {
     return this.read(file.id, file.revision)
   }
 
-  async checkRevisions(spaceId: string, recordIds: string[]) {
+  async checkRevisions(spaceId: string, recordIds: string[], knownRevisions?: { record_id: string; revision: number }[]) {
     requireSpace(this.principal, spaceId)
     const ids = [...new Set(recordIds)]
+    const known = Object.fromEntries((knownRevisions ?? []).map(({ record_id, revision }) => [record_id, revision]))
     const { results } = await this.db.prepare(`
-      SELECT id, revision FROM records
-      WHERE id IN (SELECT value FROM json_each(?)) AND space_id = ? AND status IN ('active', 'approved')
-    `).bind(JSON.stringify(ids), spaceId).all<{ id: string; revision: number }>()
+      SELECT id, revision,
+        CASE WHEN ?3 AND revision > COALESCE(json_extract(?4, '$."' || id || '"'), 0) THEN
+          json_object('id', id, 'space_id', space_id, 'path', path, 'title', title,
+                      'markdown', markdown, 'revision', revision, 'status', status)
+        END AS changed
+      FROM records
+      WHERE id IN (SELECT value FROM json_each(?1)) AND space_id = ?2 AND status IN ('active', 'approved')
+    `).bind(JSON.stringify(ids), spaceId, Number(knownRevisions !== undefined), JSON.stringify(known))
+      .all<{ id: string; revision: number; changed: string | null }>()
     await this.assertSpaceAccess(spaceId)
-    const revisions = new Map(results.map(({ id, revision }) => [id, revision]))
+    const revisions = new Map(results.map((record) => [record.id, record]))
     return { records: ids.map((id) => {
-      const revision = revisions.get(id)
-      return revision === undefined ? { record_id: id, status: 'unavailable' }
-        : { record_id: id, status: 'available', revision }
+      const current = revisions.get(id)
+      return current ? { record_id: id, status: 'available', revision: current.revision,
+        ...(current.changed ? { record: JSON.parse(current.changed) } : {}) }
+        : { record_id: id, status: 'unavailable' }
     }) }
   }
 
