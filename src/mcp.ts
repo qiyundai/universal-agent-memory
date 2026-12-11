@@ -110,6 +110,14 @@ export function memoryMcp(vault: Vault, oauth = false, env: EvidenceEnvironment 
       _meta: security(readScope),
     }, async ({ record_id, revision }) => runTool(() => vault.read(record_id, revision)))
 
+    server.registerTool('check_memory_revisions', {
+      title: 'Check current memory revisions',
+      description: 'Check whether copies of memories can still be used in one authorized space. Returns current revisions for active or approved records and reports other requested records as unavailable.',
+      inputSchema: z.object({ space_id: recordId, record_ids: z.array(recordId).min(1).max(100) }),
+      annotations: { readOnlyHint: true },
+      _meta: security(readScope),
+    }, async ({ space_id, record_ids }) => runTool(() => vault.checkRevisions(space_id, record_ids)))
+
     server.registerTool('get_related_memory', {
       title: 'Follow memory links',
       description: 'Find directly linked records and backlinks in the shared space, with evidence and unresolved paths.',

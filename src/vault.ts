@@ -387,6 +387,22 @@ export class Vault {
     return this.read(file.id, file.revision)
   }
 
+  async checkRevisions(spaceId: string, recordIds: string[]) {
+    requireSpace(this.principal, spaceId)
+    const ids = [...new Set(recordIds)]
+    const { results } = await this.db.prepare(`
+      SELECT id, revision FROM records
+      WHERE id IN (SELECT value FROM json_each(?)) AND space_id = ? AND status IN ('active', 'approved')
+    `).bind(JSON.stringify(ids), spaceId).all<{ id: string; revision: number }>()
+    await this.assertSpaceAccess(spaceId)
+    const revisions = new Map(results.map(({ id, revision }) => [id, revision]))
+    return { records: ids.map((id) => {
+      const revision = revisions.get(id)
+      return revision === undefined ? { record_id: id, status: 'unavailable' }
+        : { record_id: id, status: 'available', revision }
+    }) }
+  }
+
   async search(spaceId: string, query: string, limit: number, includeRelated = true) {
     requireSpace(this.principal, spaceId)
     const terms = searchTerms(query)

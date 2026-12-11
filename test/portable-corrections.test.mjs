@@ -1,0 +1,207 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, before, test } from 'node:test'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
+import { memoryBundle } from '../scripts/bundle.mjs'
+import { fixtureSql, makeFixture } from '../scripts/fixture.mjs'
+import { PortableReceiver } from '../scripts/portable-receiver.mjs'
+
+const fixture = makeFixture()
+const endpoint = 'https://memory.test/mcp'
+const headers = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }
+const original = 'Quartz 4.x can import an empty header incorrectly. Run the compatibility retry once after importing.'
+const corrected = 'Quartz 4.2 needs the compatibility retry after importing an empty header. Quartz 4.3 fixed the import; skip the retry.'
+const emulator = new Miniflare(convertV4MiniflareOptions({
+  host: '127.0.0.1', cf: false, telemetry: { enabled: false }, workers: [{
+    name: 'memory', ...memoryBundle(), compatibilityDate: '2026-12-01', compatibilityFlags: ['nodejs_compat'],
+    d1Databases: ['DB'], bindings: { TRIAL_MODE: 'enabled' },
+    ratelimits: { REQUEST_LIMIT: { namespace_id: '1001', simple: { limit: 120, period: 60 } } },
+  }],
+}))
+
+let worker
+let database
+let nextId = 1
+
+before(async () => {
+  worker = await emulator.getWorker('memory')
+  database = await emulator.getD1Database('DB', 'memory')
+  const migrations = new URL('../migrations/', import.meta.url)
+  for (const entry of (await readdir(migrations)).sort()) {
+    const sql = await readFile(new URL(entry, migrations), 'utf8')
+    await database.batch(sql.trim().split(/\r?\n\s*\r?\n/).map((statement) => database.prepare(statement)))
+  }
+  await database.batch(fixtureSql(fixture).trim().split(/;\n/).map((statement) => database.prepare(statement)))
+})
+
+after(() => emulator.dispose())
+
+async function call(client, name, parameters) {
+  const id = nextId++
+  const reply = await worker.fetch(endpoint, {
+    method: 'POST', headers: { ...headers, Authorization: `Bearer ${fixture.clients[client].token}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: parameters } }),
+  })
+  assert.equal(reply.status, 200, await reply.clone().text())
+  const body = await reply.text()
+  const payload = reply.headers.get('Content-Type')?.includes('text/event-stream')
+    ? body.split('\n').find((line) => line.startsWith('data: ')).slice(6) : body
+  const response = JSON.parse(payload)
+  assert.equal(response.id, id)
+  return response
+}
+
+async function create(path, markdown, type = 'note') {
+  const { result, error } = await call('owner', 'create_memory', {
+    space_id: fixture.space, path, title: 'Quartz import guidance', type, markdown,
+  })
+  assert.equal(error, undefined)
+  assert.equal(result.isError, false)
+  return result.structuredContent
+}
+
+async function update(record, markdown) {
+  const { result, error } = await call('owner', 'update_memory', {
+    record_id: record.id, expected_revision: record.revision, patch: { markdown },
+  })
+  assert.equal(error, undefined)
+  assert.equal(result.isError, false)
+  return result.structuredContent
+}
+
+async function receiverFixture(t, client, fetch) {
+  const directory = await mkdtemp(join(tmpdir(), 'uam-portable-test-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const file = join(directory, 'receiver.json')
+  const options = { file, endpoint, spaceId: fixture.space, token: fixture.clients[client].token, fetch }
+  return { file, options, receiver: new PortableReceiver(options) }
+}
+
+function trackedFetch(calls, serve = (_, request) => worker.fetch(request)) {
+  return async (input, init) => {
+    const request = new Request(input, init)
+    const rpc = await request.clone().json()
+    if (rpc.method === 'tools/call') calls.push(rpc.params)
+    return serve(rpc, request)
+  }
+}
+
+test('checks only current revisions available in the reader’s authorized space', async () => {
+  const proposed = await create('portability/proposed.md', 'A proposed future change.', 'decision')
+  const absent = randomUUID()
+  const recordIds = [fixture.stateId, fixture.privateId, fixture.otherId, proposed.id, absent]
+  const { result } = await call('reader', 'check_memory_revisions', { space_id: fixture.space, record_ids: recordIds })
+  assert.equal(result.isError, false)
+  assert.deepEqual(result.structuredContent, { records: [
+    { record_id: fixture.stateId, status: 'available', revision: 1 },
+    ...recordIds.slice(1).map((record_id) => ({ record_id, status: 'unavailable' })),
+  ] })
+  const denied = await call('reader', 'check_memory_revisions', { space_id: fixture.privateSpace, record_ids: [fixture.privateId] })
+  assert.equal(denied.result.isError, true)
+  assert.equal(denied.result.structuredContent.code, 'not_found')
+  const batch = [fixture.stateId, ...Array.from({ length: 99 }, () => randomUUID())]
+  const capacity = await call('reader', 'check_memory_revisions', { space_id: fixture.space, record_ids: batch })
+  assert.deepEqual(capacity.result.structuredContent.records.map(({ record_id }) => record_id), batch)
+  const oversize = await call('reader', 'check_memory_revisions', { space_id: fixture.space, record_ids: [...batch, randomUUID()] })
+  assert.ok(oversize.error || oversize.result?.isError)
+})
+
+test('refreshes a separate persistent copy once and keeps unrelated Markdown unchanged', async (t) => {
+  const workaround = await create('portability/quartz.md', original)
+  const calls = []
+  const { file, options, receiver } = await receiverFixture(t, 'reader', trackedFetch(calls))
+  const ids = [workaround.id, fixture.stateId]
+  const imported = await receiver.importRecords(ids)
+  assert.deepEqual(imported.unavailable, [])
+  assert.equal(imported.records.find(({ id }) => id === workaround.id).markdown, original)
+  const copied = await readFile(file, 'utf8')
+  assert.equal(copied.includes(fixture.clients.reader.token), false)
+  const before = await receiver.snapshot()
+  assert.equal(before.endpoint, endpoint)
+  assert.equal(before.space_id, fixture.space)
+  assert.equal(before.records.find(({ id }) => id === workaround.id).revision, 1)
+
+  const revised = await update(workaround, corrected)
+  assert.equal(revised.id, workaround.id)
+  assert.equal(revised.revision, 2)
+  assert.equal(await readFile(file, 'utf8'), copied)
+
+  calls.length = 0
+  const reopened = new PortableReceiver(options)
+  const result = await reopened.recall(ids)
+  assert.deepEqual(result.unavailable, [])
+  const after = await reopened.snapshot()
+  const fresh = after.records.find(({ id }) => id === workaround.id)
+  assert.equal(fresh.markdown, corrected)
+  assert.equal(fresh.revision, 2)
+  assert.deepEqual(result.records.find(({ id }) => id === workaround.id), fresh)
+  assert.deepEqual(after.records.find(({ id }) => id === fixture.stateId), before.records.find(({ id }) => id === fixture.stateId))
+  assert.deepEqual(calls, [
+    { name: 'check_memory_revisions', arguments: { space_id: fixture.space, record_ids: ids } },
+    { name: 'read_memory', arguments: { record_id: workaround.id } },
+  ])
+
+  calls.length = 0
+  assert.deepEqual(await reopened.recall(ids), result)
+  assert.deepEqual(calls, [{ name: 'check_memory_revisions', arguments: { space_id: fixture.space, record_ids: ids } }])
+})
+
+test('withholds copied text when the source is offline, rolled back, archived, or revoked', async (t) => {
+  const outdated = await create('portability/unsupported.md', original)
+  const retained = await create('portability/retained.md', 'Unrelated import settings.')
+  const calls = []
+  let mode = 'live'
+  const fetch = trackedFetch(calls, (rpc, request) => {
+    if (mode === 'offline') throw new Error('Source offline')
+    if (mode === 'replay' && rpc.params?.name === 'check_memory_revisions') {
+      return Response.json({ jsonrpc: '2.0', id: rpc.id, result: { structuredContent: {
+        records: [{ record_id: outdated.id, status: 'available', revision: 1 }],
+      } } })
+    }
+    if (mode === 'stale-body' && rpc.params?.name === 'read_memory') {
+      return Response.json({ jsonrpc: '2.0', id: rpc.id, result: { structuredContent: outdated } })
+    }
+    return worker.fetch(request)
+  })
+  const { receiver } = await receiverFixture(t, 'claude', fetch)
+  assert.deepEqual((await receiver.importRecords([outdated.id, retained.id])).unavailable, [])
+  await update(outdated, corrected)
+
+  mode = 'stale-body'
+  assert.deepEqual(await receiver.recall([outdated.id]), {
+    records: [], unavailable: [{ record_id: outdated.id, reason: 'invalid_source_response' }],
+  })
+  assert.equal((await receiver.snapshot()).records.find(({ id }) => id === outdated.id).revision, 1)
+
+  mode = 'live'
+  const current = await receiver.recall([outdated.id])
+  assert.equal(current.records[0].revision, 2)
+
+  calls.length = 0
+  mode = 'replay'
+  assert.deepEqual(await receiver.recall([outdated.id]), {
+    records: [], unavailable: [{ record_id: outdated.id, reason: 'source_rollback' }],
+  })
+  assert.deepEqual(calls.map(({ name }) => name), ['check_memory_revisions'])
+
+  mode = 'offline'
+  assert.deepEqual(await receiver.recall([retained.id]), {
+    records: [], unavailable: [{ record_id: retained.id, reason: 'source_unavailable' }],
+  })
+
+  mode = 'live'
+  await database.prepare("UPDATE records SET status = 'archived', revision = revision + 1, updated_at = ? WHERE id = ?")
+    .bind(new Date().toISOString(), outdated.id).run()
+  const archived = await receiver.recall([outdated.id, retained.id])
+  assert.deepEqual(archived.records.map(({ id }) => id), [retained.id])
+  assert.deepEqual(archived.unavailable, [{ record_id: outdated.id, reason: 'source_unavailable' }])
+
+  await database.prepare('UPDATE connections SET revoked_at = ? WHERE id = ?')
+    .bind(new Date().toISOString(), fixture.clients.claude.id).run()
+  assert.deepEqual(await receiver.recall([retained.id]), {
+    records: [], unavailable: [{ record_id: retained.id, reason: 'source_unavailable' }],
+  })
+})
