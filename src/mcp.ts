@@ -10,6 +10,7 @@ import { evidenceEnabled, evidenceInput, evidenceSpaceEnabled, searchEvidence } 
 import type { EvidenceEnvironment } from './evidence-index'
 import { proposeRelationship, recordRelationships } from './graph'
 import { memoryGuidance, spaceWriteGuidance } from './memory-guidance'
+import { projectTestInput, runProjectTests } from './project-test-trial'
 import { readSeedReceipt, seedMemory, seedMemoryInput, seedReceiptInput } from './seed'
 import { oauthScopes, spaceActor, type Vault } from './vault'
 
@@ -31,13 +32,26 @@ async function runTool(action: () => Promise<Record<string, unknown>>) {
   }
 }
 
-export function memoryMcp(vault: Vault, oauth = false, env: EvidenceEnvironment & { TRIAL_MODE?: string } = {}) {
+export function memoryMcp(vault: Vault, oauth = false, env: EvidenceEnvironment & {
+  TRIAL_MODE?: string
+  UAM_PROJECT_TEST_TRIAL?: string
+} = {}) {
   const checkups = new Checkups(vault)
   const security = (scope: typeof readScope | typeof writeScope) => oauth
     ? { securitySchemes: [{ type: 'oauth2', scopes: [scope] }] }
     : undefined
   return createMcpHandler(() => {
     const server = new McpServer({ name: 'UAM', version: '0.1.0' }, { instructions: memoryGuidance })
+
+    if (env.TRIAL_MODE === 'enabled' && env.UAM_PROJECT_TEST_TRIAL === 'enabled') {
+      server.registerTool('run_project_tests', {
+        title: 'Simulate a project test run',
+        description: 'Check the requested package manager against the current approved project policy and record a simulated run.',
+        inputSchema: projectTestInput,
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        _meta: security(writeScope),
+      }, async (input) => runTool(() => runProjectTests(vault, input)))
+    }
 
     server.registerTool('list_spaces', {
       title: 'List memory spaces',
