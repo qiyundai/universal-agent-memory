@@ -14,7 +14,15 @@ Call `check_memory_revisions` over MCP with `space_id` and up to 100 `record_ids
 
 Before using an available copy, match the source space, record ID, and revision. Apply a newer body atomically and keep any newer revision already committed by a concurrent refresh. A row with `status: "unavailable"`, an invalid reply, a lower source revision, or a failed request means the receiver should withhold the copy. Keep credentials separate from persisted note data.
 
-The reference receiver verifies IDs supplied by the caller. A receiver that searches local copies must refresh its search data to discover terms newly introduced by a correction. The local [portable correction trial](../scripts/portable-correction-trial.mjs) exercises an import, a source edit, and recall from two fresh MCP clients.
+The local [portable correction trial](../scripts/portable-correction-trial.mjs) exercises an import, a source edit, and recall from two fresh MCP clients.
+
+### Refresh local search from changes
+
+Call `read_memory_changes` with `space_id` to capture a checkpoint before importing copies. Pass that checkpoint as `after` to read change notices. Pass an explicit `null` to start at the beginning of the retained journal. A page contains `changes`, `cursor`, `through`, and `has_more`. When `has_more` is true, continue with the returned `cursor` as `after` and the same `through`. Treat cursor values as opaque. Each notice gives the `record_id` and `revision` of an event in the authorized space. A record may appear more than once. The feed includes metadata for archives and deletions.
+
+Check the current revisions for changed IDs that the receiver has copied. Set `include_cursor: true` to get a cursor from the same publisher snapshot as the revision results and changed bodies. Pass that cursor as `witness` on subsequent checks and feed pages to confirm that the publisher still recognizes the state used for those copies. Commit each applied page together with its local search updates and checkpoint. Withhold local search results when access, continuity, or coverage through the verified cursor cannot be established. A `cursor_reset_required` error calls for fresh verification of the selected copies against the restored source. Resetting a cursor alone cannot verify existing copies.
+
+The reference receiver's `beginFollowing()` captures the checkpoint. Its `searchCopiedNotes(query)` returns `complete` with the results. When enabled on an existing receiver, it revalidates the previously copied IDs before serving search results. The incremental path fetches bodies only for changed copies. The publisher provides space-wide change metadata to readers of that space, and the receiver keeps its explicitly imported set.
 
 ## Pilot configuration and recovery
 

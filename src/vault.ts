@@ -5,6 +5,7 @@ import type { createRecord, recordPatch, sourceReference } from './contracts'
 import { queryRelatedRecords } from './graph'
 import type { ImportOrigin, ImportPreview, ReviewedImport } from './imports'
 import { linkedPaths } from './markdown'
+import { assertCurrentChangeSpaceAccess, cursorResetRequired, prepareMemoryChangePosition, type MemoryChangePosition } from './portable-changes'
 import { searchMatches, searchTerms } from './search'
 import type { SeedOrigin } from './seed'
 import { createTeamAgent, teamAccessEnabled, teamAgentSpace, teamSpaces, type TeamEnvironment,
@@ -66,6 +67,7 @@ type RecordRow = {
 }
 
 type SourceReference = z.infer<typeof sourceReference>
+type RevisionCheckRow = { id: string; revision: number; changed: string | null }
 
 export async function hashToken(token: string): Promise<string> {
   const encoded = new TextEncoder().encode(token)
@@ -387,11 +389,16 @@ export class Vault {
     return this.read(file.id, file.revision)
   }
 
-  async checkRevisions(spaceId: string, recordIds: string[], knownRevisions?: { record_id: string; revision: number }[]) {
+  async checkRevisions(spaceId: string, recordIds: string[], knownRevisions?: { record_id: string; revision: number }[],
+    { includeCursor, witness }: { includeCursor?: boolean; witness?: string } = {}) {
     requireSpace(this.principal, spaceId)
+    if (witness !== undefined && !includeCursor) {
+      await assertCurrentChangeSpaceAccess(this, spaceId)
+      throw cursorResetRequired()
+    }
     const ids = [...new Set(recordIds)]
     const known = Object.fromEntries((knownRevisions ?? []).map(({ record_id, revision }) => [record_id, revision]))
-    const { results } = await this.db.prepare(`
+    const readRevisions = this.db.prepare(`
       SELECT id, revision,
         CASE WHEN ?3 AND revision > COALESCE(json_extract(?4, '$."' || id || '"'), 0) THEN
           json_object('id', id, 'space_id', space_id, 'path', path, 'title', title,
@@ -400,15 +407,26 @@ export class Vault {
       FROM records
       WHERE id IN (SELECT value FROM json_each(?1)) AND space_id = ?2 AND status IN ('active', 'approved')
     `).bind(JSON.stringify(ids), spaceId, Number(knownRevisions !== undefined), JSON.stringify(known))
-      .all<{ id: string; revision: number; changed: string | null }>()
-    await this.assertSpaceAccess(spaceId)
-    const revisions = new Map(results.map((record) => [record.id, record]))
-    return { records: ids.map((id) => {
-      const current = revisions.get(id)
-      return current ? { record_id: id, status: 'available', revision: current.revision,
-        ...(current.changed ? { record: JSON.parse(current.changed) } : {}) }
-        : { record_id: id, status: 'unavailable' }
-    }) }
+    const [checked, position] = includeCursor
+      ? await this.db.batch<RevisionCheckRow | MemoryChangePosition>([readRevisions, prepareMemoryChangePosition(this.db, spaceId, witness)])
+      : [await readRevisions.all<RevisionCheckRow>()]
+    if (includeCursor) await assertCurrentChangeSpaceAccess(this, spaceId)
+    else await this.assertSpaceAccess(spaceId)
+    const head = position?.results[0]
+    const cursor = head && 'cursor' in head ? head.cursor : undefined
+    if (includeCursor && (!head || !('witness_valid' in head) || !head.witness_valid ||
+      (head.sequence !== null && cursor === null))) throw cursorResetRequired()
+    const revisions = new Map(checked?.results.filter((record): record is RevisionCheckRow => 'id' in record)
+      .map((record) => [record.id, record]))
+    return {
+      records: ids.map((id) => {
+        const current = revisions.get(id)
+        return current ? { record_id: id, status: 'available', revision: current.revision,
+          ...(current.changed ? { record: JSON.parse(current.changed) } : {}) }
+          : { record_id: id, status: 'unavailable' }
+      }),
+      ...(cursor !== undefined ? { cursor } : {}),
+    }
   }
 
   async search(spaceId: string, query: string, limit: number, includeRelated = true) {

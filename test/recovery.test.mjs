@@ -157,6 +157,35 @@ test('authenticates the archive, rejects unrelated controls, and requires a dist
   }
 })
 
+test('rotates even retained feed cursors when restoring an earlier snapshot', () => {
+  const fixture = makeFixture()
+  const key = archiveKey()
+  const source = randomUUID()
+  const current = createRecoveryDatabase()
+  const target = createRecoveryDatabase()
+  try {
+    fixtureDatabase(current, fixture)
+    const archive = snapshot(current, key, source, before)
+    current.prepare('UPDATE records SET revision = 2, markdown = ? WHERE id = ?')
+      .run('post-backup guidance', fixture.stateId)
+    const currentCursors = new Set(current.prepare('SELECT portable_cursor FROM changes').all().map((row) => row.portable_cursor))
+    const currentHigh = current.prepare('SELECT MAX(sequence) AS high FROM changes').get().high
+    const controls = snapshot(current, key, source, after)
+    const { statements } = prepareRecovery(archive, controls, key, randomUUID(), restored)
+    applyRecovery(target, statements)
+
+    const restoredChange = target.prepare('SELECT portable_cursor, revision FROM changes WHERE record_id = ?').get(fixture.stateId)
+    assert.equal(restoredChange.revision, 1)
+    assert.match(restoredChange.portable_cursor, /^[a-f0-9]{32}$/)
+    assert.ok(!currentCursors.has(restoredChange.portable_cursor))
+    insertNote(target, fixture, randomUUID(), 'after-recovery.md', 'new independent change')
+    assert.ok(target.prepare('SELECT MAX(sequence) AS high FROM changes').get().high > currentHigh)
+  } finally {
+    current.close()
+    target.close()
+  }
+})
+
 test('captures current import provenance and revision-linked review data', () => {
   const fixture = makeFixture()
   const key = archiveKey()

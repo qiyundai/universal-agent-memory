@@ -10,6 +10,7 @@ import { evidenceEnabled, evidenceInput, evidenceSpaceEnabled, searchEvidence } 
 import type { EvidenceEnvironment } from './evidence-index'
 import { proposeRelationship, recordRelationships } from './graph'
 import { memoryGuidance, spaceWriteGuidance } from './memory-guidance'
+import { memoryChangeInput, readMemoryChanges } from './portable-changes'
 import { readSeedReceipt, seedMemory, seedMemoryInput, seedReceiptInput } from './seed'
 import { oauthScopes, spaceActor, type Vault } from './vault'
 
@@ -112,15 +113,26 @@ export function memoryMcp(vault: Vault, oauth = false, env: EvidenceEnvironment 
 
     server.registerTool('check_memory_revisions', {
       title: 'Check current memory revisions',
-      description: 'Check whether copies of memories can still be used in one authorized space. Returns current revisions for active or approved records. Optionally provide known_revisions to include only new or newer copies in the same response.',
+      description: 'Check whether copies of memories can still be used in one authorized space. Returns current revisions for active or approved records. Provide known_revisions for new or newer copies, or include_cursor for the change cursor from the same snapshot. With include_cursor, pass a prior witness cursor to verify it still belongs to this space.',
       inputSchema: z.object({
         space_id: recordId,
         record_ids: z.array(recordId).min(1).max(100),
         known_revisions: z.array(z.object({ record_id: recordId, revision: revisionNumber })).max(100).optional(),
+        include_cursor: z.boolean().optional(),
+        witness: z.string().optional(),
       }),
       annotations: { readOnlyHint: true },
       _meta: security(readScope),
-    }, async ({ space_id, record_ids, known_revisions }) => runTool(() => vault.checkRevisions(space_id, record_ids, known_revisions)))
+    }, async ({ space_id, record_ids, known_revisions, include_cursor, witness }) =>
+      runTool(() => vault.checkRevisions(space_id, record_ids, known_revisions, { includeCursor: include_cursor, witness })))
+
+    server.registerTool('read_memory_changes', {
+      title: 'Read memory change notices',
+      description: 'Read ordered record IDs and revision numbers in one authorized space. Omit after to obtain the current cursor without reading changes, or pass null to read from the start. Pass the returned through cursor when continuing a page series. Pass a prior witness cursor to verify it still belongs to this space.',
+      inputSchema: memoryChangeInput,
+      annotations: { readOnlyHint: true },
+      _meta: security(readScope),
+    }, async (input) => runTool(() => readMemoryChanges(vault, input)))
 
     server.registerTool('get_related_memory', {
       title: 'Follow memory links',

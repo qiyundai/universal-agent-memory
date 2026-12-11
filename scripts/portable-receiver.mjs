@@ -5,6 +5,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 
 const maxRecords = 100
+const changePageSize = 40
+const maxChangePages = 256
 const activeStatuses = new Set(['active', 'approved'])
 const receiverSchema = `
   CREATE TABLE IF NOT EXISTS receiver_source (
@@ -20,7 +22,71 @@ const receiverSchema = `
     revision INTEGER NOT NULL CHECK(revision > 0),
     status TEXT NOT NULL CHECK(status IN ('active', 'approved'))
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS receiver_follow (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    cursor TEXT,
+    witness TEXT,
+    version INTEGER NOT NULL DEFAULT 0
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS receiver_hidden (
+    id TEXT PRIMARY KEY REFERENCES receiver_records(id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS receiver_pending (
+    id TEXT PRIMARY KEY REFERENCES receiver_records(id)
+  ) STRICT;
 `
+
+const searchSchema = `
+  CREATE VIRTUAL TABLE receiver_search USING fts5(path, title, markdown, tokenize = 'unicode61');
+  INSERT INTO receiver_search(rowid, path, title, markdown)
+    SELECT rowid, path, title, markdown FROM receiver_records;
+  CREATE TRIGGER receiver_search_insert AFTER INSERT ON receiver_records BEGIN
+    INSERT INTO receiver_search(rowid, path, title, markdown) VALUES (new.rowid, new.path, new.title, new.markdown);
+  END;
+  CREATE TRIGGER receiver_search_update AFTER UPDATE ON receiver_records BEGIN
+    DELETE FROM receiver_search WHERE rowid = old.rowid;
+    INSERT INTO receiver_search(rowid, path, title, markdown)
+      SELECT new.rowid, new.path, new.title, new.markdown
+      WHERE NOT EXISTS (SELECT 1 FROM receiver_hidden WHERE id = new.id);
+  END;
+  CREATE TRIGGER receiver_search_hide AFTER INSERT ON receiver_hidden BEGIN
+    DELETE FROM receiver_search WHERE rowid = (SELECT rowid FROM receiver_records WHERE id = new.id);
+  END;
+  CREATE TRIGGER receiver_search_show AFTER DELETE ON receiver_hidden BEGIN
+    INSERT INTO receiver_search(rowid, path, title, markdown)
+      SELECT rowid, path, title, markdown FROM receiver_records WHERE id = old.id;
+  END;
+`
+
+function transaction(db, action) {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const result = action()
+    db.exec('COMMIT')
+    return result
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
+
+function followState(db) {
+  return db.prepare('SELECT cursor, witness, version FROM receiver_follow').get()
+}
+
+function saveCopies(db, records) {
+  if (!records.length) return
+  const save = db.prepare(`
+    INSERT INTO receiver_records (id, path, title, markdown, revision, status) VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      path = excluded.path, title = excluded.title, markdown = excluded.markdown,
+      revision = excluded.revision, status = excluded.status
+    WHERE excluded.revision > receiver_records.revision
+  `)
+  for (const { id, path, title, markdown, revision, status } of records) {
+    save.run(id, path, title, markdown, revision, status)
+  }
+}
 
 function validRevision(value) {
   return Number.isSafeInteger(value) && value > 0
@@ -65,6 +131,32 @@ function checkedRevisions(value, ids) {
     checked.set(row.record_id, row)
   }
   return checked
+}
+
+function validCursor(value) {
+  return value === null || (typeof value === 'string' && value.length > 0 && value.length <= 128)
+}
+
+function validRevisionWitness(revisions, observed, previous) {
+  if (!validCursor(observed)) return false
+  return observed !== null || (!previous && ![...revisions.values()].some(({ status }) => status === 'available'))
+}
+
+function checkedPage(page, after, through) {
+  if (!page || !Array.isArray(page.changes) || page.changes.length > changePageSize ||
+    !validCursor(page.cursor) || !validCursor(page.through) || typeof page.has_more !== 'boolean' ||
+    (through !== undefined && page.through !== through)) return undefined
+  if (after === undefined) {
+    return !page.changes.length && page.cursor === page.through && !page.has_more ? page : undefined
+  }
+  if (!page.changes.length) {
+    return page.cursor === after && page.through === after && !page.has_more ? page : undefined
+  }
+  if (!page.cursor || !page.through || page.cursor === after || page.has_more !== (page.cursor !== page.through)) {
+    return undefined
+  }
+  return page.changes.every((entry) => entry && typeof entry.record_id === 'string' && entry.record_id &&
+    validRevision(entry.revision)) ? page : undefined
 }
 
 export class PortableReceiver {
@@ -137,34 +229,36 @@ export class PortableReceiver {
     return records
   }
 
-  #admittedRecords(candidates, changed) {
-    if (!candidates.length) return new Map()
-    const ids = candidates.map(({ id }) => id)
-    return this.#database((db) => {
-      if (!changed.length) return this.#select(db, ids)
-      const save = db.prepare(`
-        INSERT INTO receiver_records (id, path, title, markdown, revision, status) VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          path = excluded.path, title = excluded.title, markdown = excluded.markdown,
-          revision = excluded.revision, status = excluded.status
-        WHERE excluded.revision > receiver_records.revision
-      `)
-      db.exec('BEGIN IMMEDIATE')
-      try {
-        for (const { id, path, title, markdown, revision, status } of changed) {
-          save.run(id, path, title, markdown, revision, status)
-        }
-        const admitted = this.#select(db, ids)
-        db.exec('COMMIT')
-        return admitted
-      } catch (error) {
-        db.exec('ROLLBACK')
-        throw error
-      }
-    })
+  #unverified(db, ids) {
+    const requested = JSON.stringify(ids)
+    return new Set(db.prepare(`
+      SELECT id FROM receiver_hidden WHERE id IN (SELECT value FROM json_each(?1))
+      UNION SELECT id FROM receiver_pending WHERE id IN (SELECT value FROM json_each(?1))
+    `).all(requested).map(({ id }) => id))
   }
 
-  async #check(args) {
+  #admittedRecords(candidates, changed, following, witness) {
+    if (!candidates.length) return new Map()
+    const ids = candidates.map(({ id }) => id)
+    return this.#database((db) => transaction(db, () => {
+      if (followState(db)?.version !== following?.version) return new Map()
+      saveCopies(db, changed)
+      const admitted = this.#select(db, ids)
+      if (following) {
+        const show = db.prepare('DELETE FROM receiver_hidden WHERE id = ?')
+        let unhidden = 0
+        for (const candidate of candidates) {
+          if (isDeepStrictEqual(candidate, admitted.get(candidate.id))) unhidden += Number(show.run(candidate.id).changes)
+        }
+        if (changed.length || unhidden || witness !== following.witness) {
+          db.prepare('UPDATE receiver_follow SET witness = ?, version = version + 1').run(witness)
+        }
+      }
+      return admitted
+    }))
+  }
+
+  async #call(name, args) {
     const id = randomUUID()
     let response
     let body
@@ -177,7 +271,7 @@ export class PortableReceiver {
           Accept: 'application/json, text/event-stream',
         },
         body: JSON.stringify({
-          jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'check_memory_revisions', arguments: args },
+          jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args },
         }),
       })
       if (!response.ok) return { reason: 'source_unavailable' }
@@ -201,17 +295,22 @@ export class PortableReceiver {
     const records = []
     const unavailable = []
     if (!ids.length) return { records, unavailable }
-    const local = this.#database((db) => this.#select(db, ids))
+    const { local, following, unverified } = this.#database((db) => ({
+      local: this.#select(db, ids), following: followState(db), unverified: this.#unverified(db, ids),
+    }))
     const eligible = ids.filter((id) => importMissing || local.has(id))
     for (const id of ids) {
       if (!importMissing && !local.has(id)) unavailable.push({ record_id: id, reason: 'not_imported' })
     }
     if (!eligible.length) return { records, unavailable }
 
-    const knownRevisions = importMissing ? [] : eligible.map((id) => ({ record_id: id, revision: local.get(id).revision }))
-    const status = await this.#check({ space_id: this.#spaceId, record_ids: eligible, known_revisions: knownRevisions })
+    const knownRevisions = importMissing ? [] : eligible.filter((id) => !unverified.has(id))
+      .map((id) => ({ record_id: id, revision: local.get(id).revision }))
+    const status = await this.#call('check_memory_revisions', { space_id: this.#spaceId, record_ids: eligible,
+      known_revisions: knownRevisions, ...(following ? { include_cursor: true, witness: following.witness ?? undefined } : {}) })
     const revisions = checkedRevisions(status.payload, eligible)
-    if (!revisions) {
+    const witness = status.payload?.cursor
+    if (!revisions || (following && !validRevisionWitness(revisions, witness, following.witness))) {
       for (const id of eligible) unavailable.push({ record_id: id, reason: status.reason ?? 'invalid_source_response' })
       return { records, unavailable }
     }
@@ -227,7 +326,7 @@ export class PortableReceiver {
         unavailable.push({ record_id: id, reason: 'source_rollback' })
       } else {
         const sameRevision = copy?.revision === current.revision
-        const metadataOnly = sameRevision && !importMissing
+        const metadataOnly = sameRevision && !importMissing && !unverified.has(id)
         const record = metadataOnly ? copy : readRecord(current.record, id, this.#spaceId)
         if ((metadataOnly && current.record !== undefined) || !record || record.revision !== current.revision ||
           (sameRevision && !isDeepStrictEqual(copy, record))) {
@@ -238,7 +337,7 @@ export class PortableReceiver {
         candidates.push(record)
       }
     }
-    const admitted = this.#admittedRecords(candidates, changed)
+    const admitted = this.#admittedRecords(candidates, changed, following, witness)
     for (const candidate of candidates) {
       const checked = admitted.get(candidate.id)
       if (isDeepStrictEqual(checked, candidate)) {
@@ -251,6 +350,127 @@ export class PortableReceiver {
     return { records, unavailable }
   }
 
+  async #beginFollowing() {
+    if (this.#database(followState)) return true
+    const response = await this.#call('read_memory_changes', { space_id: this.#spaceId })
+    const head = checkedPage(response.payload)
+    if (!head) return false
+    return this.#database((db) => transaction(db, () => {
+      if (followState(db)) return true
+      db.exec(searchSchema)
+      db.exec('INSERT INTO receiver_pending(id) SELECT id FROM receiver_records')
+      db.prepare('INSERT INTO receiver_follow(singleton, cursor, witness) VALUES (1, ?, ?)').run(head.cursor, head.cursor)
+      return true
+    }))
+  }
+
+  async #resolveChanges(latest, witness, pending = false) {
+    if (!latest.size) return { records: [], hidden: [], witness }
+    const { local, unverified } = this.#database((db) => ({
+      local: this.#select(db, [...latest.keys()]), unverified: pending ? new Set(latest.keys()) : this.#unverified(db, [...latest.keys()]),
+    }))
+    const ids = [...local.keys()]
+    if (!ids.length) return { records: [], hidden: [], witness }
+    const knownRevisions = ids.filter((id) => !unverified.has(id)).map((id) => ({ record_id: id, revision: local.get(id).revision }))
+    const response = await this.#call('check_memory_revisions', { space_id: this.#spaceId, record_ids: ids,
+      known_revisions: knownRevisions, include_cursor: true, witness: witness ?? undefined })
+    const revisions = checkedRevisions(response.payload, ids)
+    const observed = response.payload?.cursor
+    if (!revisions || !validRevisionWitness(revisions, observed, witness)) return undefined
+    const records = []
+    const hidden = []
+    for (const id of ids) {
+      const current = revisions.get(id)
+      const saved = local.get(id)
+      if (current.status === 'unavailable') {
+        hidden.push(id)
+        continue
+      }
+      const metadataOnly = current.revision === saved.revision && !unverified.has(id)
+      const record = metadataOnly ? saved : readRecord(current.record, id, this.#spaceId)
+      if (!record || record.revision !== current.revision || (metadataOnly && current.record !== undefined)) return undefined
+      if (current.revision < Math.max(saved.revision, latest.get(id)) ||
+        (current.revision === saved.revision && !isDeepStrictEqual(saved, record))) {
+        if (!pending && !unverified.has(id)) return undefined
+        hidden.push(id)
+        continue
+      }
+      records.push(record)
+    }
+    return { records, hidden, witness: observed }
+  }
+
+  #applyChanges(state, page, changes, match, pendingIds = []) {
+    return this.#database((db) => transaction(db, () => {
+      if (followState(db).version !== state.version) return undefined
+      saveCopies(db, changes.records)
+      const hide = db.prepare('INSERT INTO receiver_hidden(id) VALUES (?) ON CONFLICT DO NOTHING')
+      const show = db.prepare('DELETE FROM receiver_hidden WHERE id = ?')
+      for (const id of changes.hidden) hide.run(id)
+      for (const { id } of changes.records) show.run(id)
+      if (pendingIds.length) {
+        const verified = db.prepare('DELETE FROM receiver_pending WHERE id = ?')
+        for (const id of pendingIds) verified.run(id)
+      }
+      if (pendingIds.length || state.cursor !== page.cursor || state.witness !== changes.witness) {
+        db.prepare('UPDATE receiver_follow SET cursor = ?, witness = ?, version = version + 1')
+          .run(page.cursor, changes.witness)
+      }
+      const complete = !pendingIds.length && !page.has_more && page.cursor === changes.witness
+      if (!complete || !match) return { records: [], complete }
+      const ids = db.prepare(`
+        SELECT r.id FROM receiver_search JOIN receiver_records r ON r.rowid = receiver_search.rowid
+        WHERE receiver_search MATCH ? ORDER BY rank, r.id LIMIT 20
+      `).all(match).map(({ id }) => id)
+      const records = ids.length ? this.#select(db, ids) : new Map()
+      return { records: ids.map((id) => records.get(id)), complete }
+    }))
+  }
+
+  async #searchCopiedNotes(match) {
+    const incomplete = { records: [], complete: false }
+    if (!await this.#beginFollowing()) return incomplete
+    let continuation
+    for (let step = 0; step < maxChangePages; step++) {
+      const { state, pending } = this.#database((db) => ({ state: followState(db),
+        pending: db.prepare('SELECT id FROM receiver_pending ORDER BY id LIMIT ?').all(changePageSize).map(({ id }) => id),
+      }))
+      if (pending.length) {
+        const changes = await this.#resolveChanges(new Map(pending.map((id) => [id, 0])), state.witness, true)
+        if (!changes) return incomplete
+        this.#applyChanges(state, { cursor: state.cursor, has_more: false }, changes, match, pending)
+        continue
+      }
+      const through = continuation?.after === state.cursor ? continuation.through : undefined
+      const response = await this.#call('read_memory_changes', { space_id: this.#spaceId, after: state.cursor,
+        through, witness: state.witness ?? undefined, limit: changePageSize })
+      const page = checkedPage(response.payload, state.cursor, through)
+      if (!page || (state.witness && !page.through)) return incomplete
+      const witness = through === undefined ? page.through : state.witness
+      const latest = new Map()
+      for (const { record_id, revision } of page.changes) {
+        latest.set(record_id, Math.max(latest.get(record_id) ?? 0, revision))
+      }
+      const changes = await this.#resolveChanges(latest, witness)
+      if (!changes) return incomplete
+      const result = this.#applyChanges(state, page, changes, match)
+      if (result?.complete) return result
+      continuation = result && page.has_more ? { after: page.cursor, through: page.through } : undefined
+    }
+    return incomplete
+  }
+
+  beginFollowing() {
+    return this.#serial(() => this.#beginFollowing())
+  }
+
+  searchCopiedNotes(query) {
+    if (typeof query !== 'string') throw new TypeError('Provide search text.')
+    const terms = query.normalize('NFKC').match(/[\p{L}\p{N}]+/gu) ?? []
+    const match = [...new Set(terms)].slice(0, 16).map((term) => `"${term}"`).join(' AND ')
+    return this.#serial(() => this.#searchCopiedNotes(match))
+  }
+
   importRecords(recordIds) {
     return this.#serial(() => this.#recall(recordIds, true))
   }
@@ -260,10 +480,10 @@ export class PortableReceiver {
   }
 
   snapshot() {
-    return this.#serial(() => this.#database((db) => ({
-      endpoint: this.#endpoint,
-      space_id: this.#spaceId,
-      records: [...this.#select(db).values()],
-    })))
+    return this.#serial(() => this.#database((db) => {
+      const hidden = new Set(db.prepare('SELECT id FROM receiver_hidden UNION SELECT id FROM receiver_pending').all().map(({ id }) => id))
+      return { endpoint: this.#endpoint, space_id: this.#spaceId,
+        records: [...this.#select(db).values()].filter(({ id }) => !hidden.has(id)) }
+    }))
   }
 }
