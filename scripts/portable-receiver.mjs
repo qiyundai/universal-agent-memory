@@ -6,6 +6,8 @@ import { isDeepStrictEqual } from 'node:util'
 
 const maxRecords = 100
 const changePageSize = 40
+const pipelinePageSize = 160
+const deferredBodyBatchSize = 8
 const maxChangePages = 256
 const activeStatuses = new Set(['active', 'approved'])
 const receiverSchema = `
@@ -142,8 +144,8 @@ function validRevisionWitness(revisions, observed, previous) {
   return observed !== null || (!previous && ![...revisions.values()].some(({ status }) => status === 'available'))
 }
 
-function checkedPage(page, after, through) {
-  if (!page || !Array.isArray(page.changes) || page.changes.length > changePageSize ||
+function checkedPage(page, after, through, pageSize = changePageSize) {
+  if (!page || !Array.isArray(page.changes) || page.changes.length > pageSize ||
     !validCursor(page.cursor) || !validCursor(page.through) || typeof page.has_more !== 'boolean' ||
     (through !== undefined && page.through !== through)) return undefined
   if (after === undefined) {
@@ -157,6 +159,16 @@ function checkedPage(page, after, through) {
   }
   return page.changes.every((entry) => entry && typeof entry.record_id === 'string' && entry.record_id &&
     validRevision(entry.revision)) ? page : undefined
+}
+
+function checkedPipeline(value, ids, witness) {
+  if (!Array.isArray(value?.deferred_record_ids)) return undefined
+  const wanted = new Set(ids)
+  const deferred = new Set(value.deferred_record_ids)
+  if (deferred.size !== value.deferred_record_ids.length || [...deferred].some((id) => !wanted.has(id))) return undefined
+  const checks = checkedRevisions(value, ids.filter((id) => !deferred.has(id)))
+  if (!checks || !validRevisionWitness(checks, value.cursor, witness)) return undefined
+  return { checks, deferred: [...deferred], witness: value.cursor }
 }
 
 export class PortableReceiver {
@@ -274,7 +286,7 @@ export class PortableReceiver {
           jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args },
         }),
       })
-      if (!response.ok) return { reason: 'source_unavailable' }
+      if (!response.ok) return { reason: 'source_unavailable', rejectedArguments: response.status === 400 }
       body = await response.text()
     } catch {
       return { reason: 'source_unavailable' }
@@ -282,7 +294,9 @@ export class PortableReceiver {
     try {
       const envelope = responseEnvelope(body, response.headers.get('content-type') ?? '', id)
       if (envelope?.jsonrpc !== '2.0' || envelope.id !== id) return { reason: 'invalid_source_response' }
-      if (envelope.error || envelope.result?.isError) return { reason: 'source_unavailable' }
+      if (envelope.error || envelope.result?.isError) {
+        return { reason: 'source_unavailable', rejectedArguments: envelope.error?.code === -32602 }
+      }
       if (!envelope.result?.structuredContent) return { reason: 'invalid_source_response' }
       return { payload: envelope.result.structuredContent }
     } catch {
@@ -364,24 +378,45 @@ export class PortableReceiver {
     }))
   }
 
-  async #resolveChanges(latest, witness, pending = false) {
-    if (!latest.size) return { records: [], hidden: [], witness }
+  #copiesToVerify(latest, pending = false) {
+    if (!latest.size) return { local: new Map(), unverified: new Set(), knownRevisions: [] }
+    const affectedIds = [...latest.keys()]
     const { local, unverified } = this.#database((db) => ({
-      local: this.#select(db, [...latest.keys()]), unverified: pending ? new Set(latest.keys()) : this.#unverified(db, [...latest.keys()]),
+      local: this.#select(db, affectedIds), unverified: pending ? new Set(affectedIds) : this.#unverified(db, affectedIds),
     }))
+    const knownRevisions = [...local.values()].filter(({ id }) => !unverified.has(id))
+      .map(({ id, revision }) => ({ record_id: id, revision }))
+    return { local, unverified, knownRevisions }
+  }
+
+  async #verifyChanges(selection, witness, pipeline) {
+    const { local, knownRevisions } = selection
     const ids = [...local.keys()]
-    if (!ids.length) return { records: [], hidden: [], witness }
-    const knownRevisions = ids.filter((id) => !unverified.has(id)).map((id) => ({ record_id: id, revision: local.get(id).revision }))
-    const response = await this.#call('check_memory_revisions', { space_id: this.#spaceId, record_ids: ids,
-      known_revisions: knownRevisions, include_cursor: true, witness: witness ?? undefined })
-    const revisions = checkedRevisions(response.payload, ids)
-    const observed = response.payload?.cursor
-    if (!revisions || !validRevisionWitness(revisions, observed, witness)) return undefined
+    const initial = pipeline === undefined ? { checks: new Map(), deferred: ids, witness } : checkedPipeline(pipeline, ids, witness)
+    if (!initial) return undefined
+    const { checks, deferred } = initial
+    const batchSize = pipeline === undefined ? maxRecords : deferredBodyBatchSize
+    let observed = initial.witness
+    for (let offset = 0; offset < deferred.length; offset += batchSize) {
+      const group = deferred.slice(offset, offset + batchSize)
+      const inGroup = new Set(group)
+      const response = await this.#call('check_memory_revisions', { space_id: this.#spaceId, record_ids: group,
+        known_revisions: knownRevisions.filter(({ record_id }) => inGroup.has(record_id)),
+        include_cursor: true, witness: observed ?? undefined })
+      const revisions = checkedRevisions(response.payload, group)
+      if (!revisions || !validRevisionWitness(revisions, response.payload.cursor, observed)) return undefined
+      observed = response.payload.cursor
+      for (const [id, revision] of revisions) checks.set(id, revision)
+    }
+    return { checks, witness: observed }
+  }
+
+  #resolveChanges(latest, selection, { checks, witness }, pending = false) {
+    const { local, unverified } = selection
     const records = []
     const hidden = []
-    for (const id of ids) {
-      const current = revisions.get(id)
-      const saved = local.get(id)
+    for (const [id, saved] of local) {
+      const current = checks.get(id)
       if (current.status === 'unavailable') {
         hidden.push(id)
         continue
@@ -397,7 +432,7 @@ export class PortableReceiver {
       }
       records.push(record)
     }
-    return { records, hidden, witness: observed }
+    return { records, hidden, witness }
   }
 
   #applyChanges(state, page, changes, match, pendingIds = []) {
@@ -431,31 +466,56 @@ export class PortableReceiver {
     const incomplete = { records: [], complete: false }
     if (!await this.#beginFollowing()) return incomplete
     let continuation
+    let pipelineAvailable = true
     for (let step = 0; step < maxChangePages; step++) {
       const { state, pending } = this.#database((db) => ({ state: followState(db),
         pending: db.prepare('SELECT id FROM receiver_pending ORDER BY id LIMIT ?').all(changePageSize).map(({ id }) => id),
       }))
       if (pending.length) {
-        const changes = await this.#resolveChanges(new Map(pending.map((id) => [id, 0])), state.witness, true)
+        const withPending = new Map(pending.map((id) => [id, 0]))
+        const selection = this.#copiesToVerify(withPending, true)
+        const verified = await this.#verifyChanges(selection, state.witness)
+        if (!verified) return incomplete
+        const changes = this.#resolveChanges(withPending, selection, verified, true)
         if (!changes) return incomplete
         this.#applyChanges(state, { cursor: state.cursor, has_more: false }, changes, match, pending)
         continue
       }
-      const through = continuation?.after === state.cursor ? continuation.through : undefined
-      const response = await this.#call('read_memory_changes', { space_id: this.#spaceId, after: state.cursor,
-        through, witness: state.witness ?? undefined, limit: changePageSize })
-      const page = checkedPage(response.payload, state.cursor, through)
+      if (continuation?.after !== state.cursor) continuation = undefined
+      const through = continuation?.through
+      let page = continuation?.page
+      if (!page) {
+        const response = await this.#call('read_memory_changes', { space_id: this.#spaceId, after: state.cursor,
+          through, witness: state.witness ?? undefined, limit: changePageSize })
+        page = checkedPage(response.payload, state.cursor, through)
+      }
       if (!page || (state.witness && !page.through)) return incomplete
       const witness = through === undefined ? page.through : state.witness
       const latest = new Map()
       for (const { record_id, revision } of page.changes) {
         latest.set(record_id, Math.max(latest.get(record_id) ?? 0, revision))
       }
-      const changes = await this.#resolveChanges(latest, witness)
+      const selection = this.#copiesToVerify(latest)
+      let prefetched
+      let checks
+      if (pipelineAvailable && (page.has_more || selection.local.size > maxRecords)) {
+        const next = { space_id: this.#spaceId, after: page.cursor, through: page.through,
+          witness: witness ?? undefined, limit: changePageSize }
+        let response = await this.#call('read_memory_changes', { ...next,
+          pipeline: { record_ids: [...selection.local.keys()], known_revisions: selection.knownRevisions, limit: pipelinePageSize } })
+        if (response.rejectedArguments) response = await this.#call('read_memory_changes', next)
+        checks = response.payload?.checked_revisions
+        pipelineAvailable = checks !== undefined
+        prefetched = checkedPage(response.payload, page.cursor, page.through, pipelineAvailable ? pipelinePageSize : changePageSize)
+        if (!prefetched) return incomplete
+      }
+      const verified = await this.#verifyChanges(selection, witness, checks)
+      if (!verified) return incomplete
+      const changes = this.#resolveChanges(latest, selection, verified)
       if (!changes) return incomplete
       const result = this.#applyChanges(state, page, changes, match)
       if (result?.complete) return result
-      continuation = result && page.has_more ? { after: page.cursor, through: page.through } : undefined
+      continuation = result && page.has_more ? { after: page.cursor, through: page.through, page: prefetched } : undefined
     }
     return incomplete
   }

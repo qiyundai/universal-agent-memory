@@ -128,7 +128,7 @@ export function memoryMcp(vault: Vault, oauth = false, env: EvidenceEnvironment 
 
     server.registerTool('read_memory_changes', {
       title: 'Read memory change notices',
-      description: 'Read ordered record IDs and revision numbers in one authorized space. Omit after to obtain the current cursor without reading changes, or pass null to read from the start. Pass the returned through cursor when continuing a page series. Pass a prior witness cursor to verify it still belongs to this space.',
+      description: 'Read ordered record IDs and revision numbers in one authorized space. Omit after to obtain the current cursor without reading changes, or pass null to read from the start. Pass the returned through cursor when continuing a page series. Pass a prior witness cursor to verify it still belongs to this space. Use pipeline to verify selected copies from the preceding page alongside the next page.',
       inputSchema: memoryChangeInput,
       annotations: { readOnlyHint: true },
       _meta: security(readScope),

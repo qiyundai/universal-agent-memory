@@ -24,6 +24,8 @@ Check the current revisions for changed IDs that the receiver has copied. Set `i
 
 The reference receiver's `beginFollowing()` captures the checkpoint. Its `searchCopiedNotes(query)` returns `complete` with the results. When enabled on an existing receiver, it revalidates the previously copied IDs before serving search results. The incremental path fetches bodies only for changed copies. The publisher provides space-wide change metadata to readers of that space, and the receiver keeps its explicitly imported set.
 
+For multi-page catch-up, `read_memory_changes` can also accept `pipeline` with `record_ids`, `known_revisions`, and an optional `limit` up to 160. Supply the copied IDs from the preceding page and use the same request to read the next page of notices. The optional `checked_revisions` object contains `records`, a snapshot `cursor`, and `deferred_record_ids`. Fetch any deferred IDs with `check_memory_revisions` before committing the preceding page. The publisher defers changed bodies after the inline byte budget, while keeping smaller status responses in the page. Receivers can use the separate checks when the publisher returns only change notices.
+
 ## Pilot configuration and recovery
 
 Bind a private Cloudflare R2 bucket as `PORTABILITY_BUCKET` on each environment that enables archive import and export. Keep the bucket private. Archive uploads in hosted environments are restricted to vaults or organizations in `UAM_PILOT_VAULTS`. Users download through the authenticated vault route, and a space manager can remove attachments under **Import memories → Manage attachments**. Configure a periodic Worker cleanup invocation for expired previews and unpublished objects. The application also cleans up when imports are staged or discarded.
