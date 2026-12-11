@@ -219,7 +219,7 @@ export class PortableReceiver {
   #derivations
   #queue = Promise.resolve()
 
-  constructor({ file, endpoint, spaceId, token, fetch: fetchImpl = globalThis.fetch, publishers = {} }) {
+  constructor({ file, endpoint, spaceId, token, fetch: fetchImpl = globalThis.fetch, publishers = {}, issuers = {} }) {
     const url = new URL(endpoint)
     const loopback = new Set(['localhost', '127.0.0.1', '[::1]'])
     if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback.has(url.hostname))) ||
@@ -255,12 +255,22 @@ export class PortableReceiver {
       authorities.add(connection.authority)
       connections.set(name, connection)
     }
+    if (!issuers || typeof issuers !== 'object' || Array.isArray(issuers)) {
+      throw new TypeError('Provide named derived attestation issuers.')
+    }
+    const trustedIssuers = new Map(Object.entries(issuers).map(([name, issuer]) => {
+      if (!name.trim() || !issuer?.publicKey || typeof issuer.check !== 'function') {
+        throw new TypeError('Each issuer needs a pinned public key and an authenticated status reader.')
+      }
+      return [name, { publicKey: issuer.publicKey, check: issuer.check.bind(issuer) }]
+    }))
     this.#derivations = new PortableDerivations({
       database: (action) => this.#database(action),
       write: (action) => this.#database((db) => transaction(db, () => action(db))),
       spaceId,
       publishers: connections,
       localRevisions: (db, ids) => this.#localCopyRevisions(db, ids),
+      issuers: trustedIssuers,
     })
   }
 
@@ -318,10 +328,10 @@ export class PortableReceiver {
   }
 
   #localCopyRevisions(db, ids) {
-    const rows = db.prepare(`SELECT r.id, r.revision FROM receiver_records r
+    const rows = db.prepare(`SELECT r.id, r.revision, h.id AS hidden FROM receiver_records r
       LEFT JOIN receiver_hidden h ON h.id = r.id
-      WHERE h.id IS NULL AND r.id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ids))
-    return new Map(rows.map(({ id, revision }) => [id, revision]))
+      WHERE r.id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ids))
+    return new Map(rows.map(({ id, revision, hidden }) => [id, hidden ? Infinity : revision]))
   }
 
   #admittedRecords(candidates, changed, following, witness) {
@@ -790,6 +800,19 @@ export class PortableReceiver {
 
   derive(output, render) {
     return this.#derivations.derive(output, render)
+  }
+
+  exportDerived(id, options) {
+    recordIdsForRequest([id])
+    return this.#derivations.exportDerived(id, options)
+  }
+
+  checkDerivedExports(recordIds) {
+    return this.#derivations.checkExports(recordIdsForRequest(recordIds))
+  }
+
+  importDerived(attestation) {
+    return this.#serial(() => this.#derivations.importDerived(attestation))
   }
 
   snapshot() {

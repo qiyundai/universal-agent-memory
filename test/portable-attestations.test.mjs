@@ -1,0 +1,349 @@
+import assert from 'node:assert/strict'
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { after, before, test } from 'node:test'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
+import { memoryBundle } from '../scripts/bundle.mjs'
+import { fixtureSql, makeFixture } from '../scripts/fixture.mjs'
+import { signDerived } from '../scripts/portable-attestations.mjs'
+import { PortableReceiver } from '../scripts/portable-receiver.mjs'
+
+const primary = { name: 'primary', endpoint: 'https://primary.test/mcp', fixture: makeFixture() }
+const policyFixture = makeFixture()
+for (const client of Object.values(policyFixture.clients)) {
+  if (client.scope === policyFixture.space) client.scope = primary.fixture.space
+}
+policyFixture.space = primary.fixture.space
+const policy = { name: 'policy', endpoint: 'https://policy.test/mcp', fixture: policyFixture }
+const publishers = [primary, policy]
+for (const { fixture } of publishers) fixture.clients.codex.access = 'read'
+
+const workerBundle = memoryBundle()
+const emulator = new Miniflare(convertV4MiniflareOptions({
+  host: '127.0.0.1', cf: false, telemetry: { enabled: false },
+  workers: publishers.map(({ name }, index) => ({
+    name, ...workerBundle, compatibilityDate: '2026-12-01', compatibilityFlags: ['nodejs_compat'],
+    d1Databases: { DB: `${name}-attestations` }, bindings: { TRIAL_MODE: 'enabled' },
+    ratelimits: { REQUEST_LIMIT: { namespace_id: String(1011 + index), simple: { limit: 120, period: 60 } } },
+  })),
+}))
+
+before(async () => {
+  const migrations = new URL('../migrations/', import.meta.url)
+  const sqlFiles = await Promise.all((await readdir(migrations)).sort().map((file) => readFile(new URL(file, migrations), 'utf8')))
+  for (const publisher of publishers) {
+    publisher.worker = await emulator.getWorker(publisher.name)
+    publisher.database = await emulator.getD1Database('DB', publisher.name)
+    for (const sql of sqlFiles) {
+      await publisher.database.batch(sql.trim().split(/\r?\n\s*\r?\n/u).map((statement) => publisher.database.prepare(statement)))
+    }
+    await publisher.database.batch(fixtureSql(publisher.fixture).trim().split(/;\n/u)
+      .map((statement) => publisher.database.prepare(statement)))
+  }
+})
+
+after(() => emulator.dispose())
+
+async function insertNote(publisher, id, markdown) {
+  const { database, fixture } = publisher
+  await database.prepare(`
+    INSERT INTO records (id, space_id, path, title, type, status, markdown, sources, revision, created_at, updated_at, writer_id)
+    VALUES (?, ?, ?, 'Published handoff', 'note', 'active', ?, '[]', 1, ?, ?, ?)
+  `).bind(id, fixture.space, `attestations/${id}.md`, markdown, fixture.now, fixture.now, fixture.clients.owner.id).run()
+}
+
+async function updateNote(publisher, id, markdown) {
+  const reply = await publisher.worker.fetch(publisher.endpoint, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+      Authorization: `Bearer ${publisher.fixture.clients.owner.token}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'update_memory',
+      arguments: { record_id: id, expected_revision: 1, patch: { markdown } } } }),
+  })
+  assert.equal(reply.status, 200)
+  const { result } = await readEnvelope(reply)
+  assert.equal(result.isError, false)
+  return result.structuredContent
+}
+
+async function readEnvelope(reply) {
+  const text = await reply.text()
+  const data = reply.headers.get('Content-Type')?.includes('text/event-stream')
+    ? text.split('\n').find((line) => line.startsWith('data: '))?.slice(6) : text
+  return JSON.parse(data)
+}
+
+function receiverOptions(publisher, file, client, proofs) {
+  return {
+    file, endpoint: publisher.endpoint, spaceId: publisher.fixture.space, token: client.token,
+    fetch: async (input, init) => {
+      const response = await publisher.worker.fetch(new Request(input, init))
+      const { params } = JSON.parse(init.body)
+      if (proofs && response.ok && params.name === 'check_memory_revisions') {
+        const { result } = await readEnvelope(response.clone())
+        proofs.push({ authority: publisher.name, recordIds: params.arguments.record_ids,
+          transferredBodies: result?.structuredContent?.records?.filter((record) => record.record !== undefined).length })
+      }
+      return response
+    },
+  }
+}
+
+function statusFor(record) {
+  return { record_id: record.id, status: 'available', revision: record.revision,
+    digest: createHash('sha256').update(record.markdown, 'utf8').digest('hex') }
+}
+
+function artifact(path, id) {
+  return { path: `derived/${path}.md`, title: 'Transferable handoff', ...(id ? { id } : {}) }
+}
+
+function withManifest(bundle, manifest) {
+  return { ...bundle, payload: Buffer.from(JSON.stringify(manifest)).toString('base64url') }
+}
+
+async function expectUnavailable(receiver, ...records) {
+  assert.deepEqual(await receiver.recall(records.map(({ id }) => id)), {
+    records: [], unavailable: records.map(({ id }) => ({ record_id: id, reason: 'derived_unavailable' })),
+  })
+}
+
+function crowdImportedIndex(file, template, signed, privateKey, origins) {
+  const manifest = JSON.parse(Buffer.from(signed.payload, 'base64url').toString('utf8'))
+  const db = new DatabaseSync(file)
+  try {
+    db.exec('BEGIN IMMEDIATE')
+    const cloneRecord = db.prepare(`INSERT INTO receiver_derived
+      SELECT ?, path, title, markdown, revision, witness FROM receiver_derived WHERE id = ? RETURNING rowid`)
+    const cloneImport = db.prepare(`INSERT INTO receiver_derived_imports
+      SELECT ?, issuer, ?, origin_revision, authorities_json, ?, ? FROM receiver_derived_imports WHERE derived_id = ?`)
+    const cloneSources = db.prepare(`INSERT INTO receiver_derived_import_sources
+      SELECT ?, authority, record_id, revision, witness FROM receiver_derived_import_sources WHERE derived_id = ?`)
+    const cloneSearch = db.prepare('INSERT INTO receiver_derived_import_search(rowid, path, title, markdown) VALUES (?, ?, ?, ?)')
+    for (const [index, originId] of origins.entries()) {
+      const localId = `derived:!stale-import-${index}`
+      const { payload, signature } = signDerived({ ...manifest, record: { ...manifest.record, id: originId } }, privateKey)
+      const { rowid } = cloneRecord.get(localId, template.id)
+      cloneImport.run(localId, originId, payload, signature, template.id)
+      cloneSources.run(localId, template.id)
+      cloneSearch.run(rowid, template.path, template.title, template.markdown)
+    }
+    const firstWindow = db.prepare(`SELECT d.id FROM receiver_derived_import_search f
+      JOIN receiver_derived d ON d.rowid = f.rowid WHERE receiver_derived_import_search MATCH 'attestedhandoffmarker'
+      ORDER BY rank, d.id LIMIT ?`).all(origins.length)
+    assert.equal(firstWindow.length, origins.length)
+    assert.ok(firstWindow.every(({ id }) => id.startsWith('derived:!stale-import-')))
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  } finally {
+    db.close()
+  }
+}
+
+async function transferFixture(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'uam-portable-attestations-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const id = randomUUID()
+  await Promise.all([insertNote(primary, id, 'Use the north gate near the café.'),
+    insertNote(policy, id, 'An escort must sign the checklist Ω.')])
+
+  const originPolicy = new PortableReceiver(receiverOptions(policy, join(directory, 'origin-policy.sqlite'), policy.fixture.clients.reader))
+  const originOptions = receiverOptions(primary, join(directory, 'origin.sqlite'), primary.fixture.clients.reader)
+  const origin = new PortableReceiver({ ...originOptions, publishers: { policy: originPolicy } })
+  assert.deepEqual((await origin.importRecords([id])).unavailable, [])
+  assert.deepEqual((await originPolicy.importRecords([id])).unavailable, [])
+
+  const observations = []
+  const destinationPolicyOptions = receiverOptions(policy, join(directory, 'destination-policy.sqlite'), policy.fixture.clients.codex, observations)
+  const destinationOptions = receiverOptions(primary, join(directory, 'destination.sqlite'), primary.fixture.clients.codex, observations)
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const signing = { issuer: 'trial', privateKey }
+  const issuers = { trial: { publicKey, check: (ids) => origin.checkDerivedExports(ids) } }
+  const openDestination = () => new PortableReceiver({ ...destinationOptions,
+    publishers: { localPolicyName: new PortableReceiver(destinationPolicyOptions) }, issuers })
+  const render = (suffix = '') => async ({ readCopiedNotes }) => {
+    const [[first], [second]] = await Promise.all([readCopiedNotes([id]), readCopiedNotes([id], 'policy')])
+    return `Attestedhandoffmarker\n\n${first.markdown}\n${second.markdown}${suffix}`
+  }
+  const first = await origin.derive(artifact('handoff'), render())
+  const signed = await origin.exportDerived(first.id, signing)
+  return { id, directory, origin, originPolicy, first, signed, signing, issuers, render, observations, openDestination,
+    destinationOptions, destinationPolicyOptions }
+}
+
+test('imports signed Markdown with both scoped receipts and rejects unsigned changes or missing trust', async (t) => {
+  const { id, directory, origin, first, signed, issuers, observations, openDestination, destinationOptions, destinationPolicyOptions } =
+    await transferFixture(t)
+  const manifest = JSON.parse(Buffer.from(signed.payload, 'base64url').toString('utf8'))
+  assert.equal(manifest.version, 1)
+  assert.equal(manifest.issuer, 'trial')
+  assert.equal(manifest.record.id, first.id)
+  assert.equal(manifest.record.markdown, first.markdown)
+  assert.deepEqual(manifest.ancestors, [])
+  assert.equal(manifest.receipts.length, 2)
+  assert.deepEqual(manifest.receipts.map(({ witness, ...receipt }) => receipt).sort((a, b) => a.endpoint.localeCompare(b.endpoint)),
+    publishers.map(({ endpoint, fixture }) => ({ endpoint, space_id: fixture.space, record_id: id, revision: 1 }))
+      .sort((a, b) => a.endpoint.localeCompare(b.endpoint)))
+  assert.ok(manifest.receipts.every(({ witness }) => typeof witness === 'string' && witness.length > 0))
+  assert.notEqual(manifest.receipts[0].witness, manifest.receipts[1].witness)
+  const absent = `derived:${randomUUID()}`
+  assert.deepEqual(await origin.checkDerivedExports([first.id, absent]), [statusFor(first), { record_id: absent, status: 'unavailable' }])
+
+  const destination = openDestination()
+  const changed = { ...manifest, record: { ...manifest.record, markdown: 'Untrustedrender with altered instructions.' } }
+  await assert.rejects(() => destination.importDerived(withManifest(signed, changed)))
+  await assert.rejects(() => destination.importDerived(withManifest(signed, { ...manifest, receipts: manifest.receipts.slice(1) })))
+  const swapped = manifest.receipts.map((receipt, index) => ({ ...receipt, witness: manifest.receipts[1 - index].witness }))
+  await assert.rejects(() => destination.importDerived(withManifest(signed, { ...manifest, receipts: swapped })))
+  const badSignature = Buffer.from(signed.signature, 'base64url')
+  badSignature[0] ^= 1
+  await assert.rejects(() => destination.importDerived({ ...signed, signature: badSignature.toString('base64url') }))
+
+  const destinationPolicy = new PortableReceiver(destinationPolicyOptions)
+  const noIssuer = new PortableReceiver({ ...destinationOptions, publishers: { localPolicyName: destinationPolicy } })
+  await assert.rejects(() => noIssuer.importDerived(signed))
+  const inconsistentIssuer = new PortableReceiver({ ...destinationOptions, publishers: { localPolicyName: destinationPolicy },
+    issuers: { trial: { publicKey: issuers.trial.publicKey, check: async (ids) =>
+      (await origin.checkDerivedExports(ids)).map((status) => ({ ...status, digest: '0'.repeat(64) })) } } })
+  await assert.rejects(() => inconsistentIssuer.importDerived(signed))
+  const noPolicy = new PortableReceiver({ ...destinationOptions, issuers })
+  await assert.rejects(() => noPolicy.importDerived(signed))
+  const wrongPolicy = new PortableReceiver({ ...destinationPolicyOptions, file: join(directory, 'wrong-policy.sqlite'),
+    spaceId: policy.fixture.privateSpace, token: policy.fixture.clients.outsider.token })
+  const wrongScope = new PortableReceiver({ ...destinationOptions, publishers: { policy: wrongPolicy }, issuers })
+  await assert.rejects(() => wrongScope.importDerived(signed))
+
+  observations.length = 0
+  const imported = await destination.importDerived(signed)
+  assert.equal(imported.derived, true)
+  assert.equal(imported.markdown, first.markdown)
+  assert.notEqual(imported.id, first.id)
+  assert.deepEqual(new Set(observations.map(({ authority }) => authority)), new Set(['primary', 'policy']))
+  assert.ok(observations.every(({ recordIds, transferredBodies }) =>
+    recordIds.length === 1 && recordIds[0] === id && transferredBodies === 0))
+  assert.deepEqual((await destination.recall([id])).records, [])
+  assert.deepEqual((await destinationPolicy.recall([id])).records, [])
+  const reopened = openDestination()
+  assert.deepEqual(await reopened.recall([imported.id]), { records: [imported], unavailable: [] })
+  assert.deepEqual(await reopened.searchCopiedNotes('attestedhandoffmarker'), { records: [imported], complete: true })
+  assert.deepEqual(await reopened.searchCopiedNotes('untrustedrender'), { records: [], complete: true })
+})
+
+test('withholds imported artifacts and descendants when issuer status or the destination grant changes', async (t) => {
+  const { id, origin, first, signed, signing, render, openDestination } = await transferFixture(t)
+  const destination = openDestination()
+  const imported = await destination.importDerived(signed)
+  const renderChild = (parent) => async ({ readDerivedNote }) =>
+    `Transitiveattestation ${(await readDerivedNote(parent.id)).markdown}`
+  const child = await destination.derive(artifact('local-summary'), renderChild(imported))
+  assert.deepEqual(await destination.recall([imported.id, child.id]), { records: [imported, child], unavailable: [] })
+
+  const rerendered = await origin.derive(artifact('handoff', first.id), render('\nLayout updated without changing the source notes.'))
+  assert.equal(rerendered.revision, first.revision + 1)
+  assert.deepEqual(await origin.checkDerivedExports([first.id]), [statusFor(rerendered)])
+  const reopened = openDestination()
+  await expectUnavailable(reopened, imported, child)
+  assert.deepEqual((await reopened.searchCopiedNotes('transitiveattestation')).records, [])
+  await assert.rejects(() => reopened.importDerived(signed))
+
+  const refreshedBundle = await origin.exportDerived(first.id, signing)
+  const refreshed = await reopened.importDerived(refreshedBundle)
+  assert.equal(refreshed.id, imported.id)
+  assert.equal(refreshed.revision, imported.revision + 1)
+  assert.equal(refreshed.markdown, rerendered.markdown)
+  await expectUnavailable(reopened, child)
+  const refreshedChild = await reopened.derive(artifact('local-summary', child.id), renderChild(refreshed))
+  assert.equal(refreshedChild.revision, child.revision + 1)
+
+  const destinationGrant = policy.fixture.clients.codex.id
+  await policy.database.prepare('UPDATE connections SET revoked_at = ? WHERE id = ?').bind(policy.fixture.now, destinationGrant).run()
+  try {
+    assert.deepEqual(await origin.checkDerivedExports([first.id]), [statusFor(rerendered)])
+    await expectUnavailable(reopened, refreshed, refreshedChild)
+    assert.deepEqual((await reopened.searchCopiedNotes('attestedhandoffmarker')).records, [])
+    await assert.rejects(() => reopened.importDerived(refreshedBundle))
+  } finally {
+    await policy.database.prepare('UPDATE connections SET revoked_at = NULL WHERE id = ?').bind(destinationGrant).run()
+  }
+  assert.deepEqual(await reopened.recall([refreshed.id]), { records: [refreshed], unavailable: [] })
+
+  const corrected = await updateNote(policy, id, 'The escort must now sign the revised checklist.')
+  assert.equal(corrected.revision, 2)
+  assert.deepEqual(await origin.checkDerivedExports([first.id]), [{ record_id: first.id, status: 'unavailable' }])
+  await expectUnavailable(reopened, refreshed, refreshedChild)
+  await assert.rejects(() => reopened.importDerived(refreshedBundle))
+})
+
+test('checks a signed origin ancestor even when the issuer still reports the child as current', async (t) => {
+  const { origin, first, signing, render, issuers, destinationOptions, destinationPolicyOptions } = await transferFixture(t)
+  const child = await origin.derive(artifact('origin-child'), async ({ readDerivedNote }) =>
+    `Originchildmarker ${(await readDerivedNote(first.id)).markdown}`)
+  const attestation = await origin.exportDerived(child.id, signing)
+  const manifest = JSON.parse(Buffer.from(attestation.payload, 'base64url').toString('utf8'))
+  assert.deepEqual(manifest.ancestors, [{ id: first.id, revision: first.revision }])
+  const [cached] = await origin.checkDerivedExports([child.id])
+  assert.deepEqual(cached, statusFor(child))
+
+  const statusRequests = []
+  const destination = new PortableReceiver({ ...destinationOptions,
+    publishers: { localPolicyName: new PortableReceiver(destinationPolicyOptions) },
+    issuers: { trial: { publicKey: issuers.trial.publicKey, check: async (ids) => {
+      statusRequests.push(...ids)
+      return (await origin.checkDerivedExports(ids)).map((status) => status.record_id === child.id ? cached : status)
+    } } },
+  })
+  const imported = await destination.importDerived(attestation)
+  assert.deepEqual(await destination.recall([imported.id]), { records: [imported], unavailable: [] })
+
+  const parent = await origin.derive(artifact('handoff', first.id), render('\nThe parent layout changed.'))
+  assert.equal(parent.revision, first.revision + 1)
+  assert.deepEqual(await origin.checkDerivedExports([child.id, first.id]), [
+    { record_id: child.id, status: 'unavailable' }, statusFor(parent),
+  ])
+  statusRequests.length = 0
+  await expectUnavailable(destination, imported)
+  assert.deepEqual(new Set(statusRequests), new Set([child.id, first.id]))
+  assert.deepEqual((await destination.searchCopiedNotes('originchildmarker')).records, [])
+  await assert.rejects(() => destination.importDerived(attestation))
+})
+
+test('finds an independent import behind a full signed cohort sharing a corrected input', async (t) => {
+  const { id, origin, originPolicy, first, signed, signing, issuers, destinationOptions, destinationPolicyOptions } = await transferFixture(t)
+  const independentId = randomUUID()
+  await insertNote(policy, independentId, first.markdown)
+  assert.deepEqual((await originPolicy.importRecords([independentId])).unavailable, [])
+  const independent = await origin.derive(artifact('handoff'), async ({ readCopiedNotes }) => {
+    const [note] = await readCopiedNotes([independentId], 'policy')
+    return note.markdown
+  })
+  const origins = Array.from({ length: 128 }, (_, index) => `derived:cohort-origin-${index}`)
+  const cohort = new Set(origins)
+  const sourceId = (originId) => cohort.has(originId) ? first.id : originId
+  const destination = new PortableReceiver({ ...destinationOptions,
+    publishers: { localPolicyName: new PortableReceiver(destinationPolicyOptions) },
+    issuers: { trial: { publicKey: issuers.trial.publicKey, check: async (ids) => {
+      const proofs = await origin.checkDerivedExports([...new Set(ids.map(sourceId))])
+      const byId = new Map(proofs.map((proof) => [proof.record_id, proof]))
+      return ids.map((originId) => ({ ...byId.get(sourceId(originId)), record_id: originId }))
+    } } },
+  })
+  const mixed = await destination.importDerived(signed)
+  const valid = await destination.importDerived(await origin.exportDerived(independent.id, signing))
+  crowdImportedIndex(destinationOptions.file, mixed, signed, signing.privateKey, origins)
+  const before = await destination.searchCopiedNotes('attestedhandoffmarker')
+  assert.equal(before.complete, true)
+  assert.equal(before.records.length, 20)
+  assert.ok(before.records.every(({ id: localId }) => localId.startsWith('derived:!stale-import-')))
+
+  const correction = await updateNote(policy, id, 'The escort must now sign the revised checklist Ω.')
+  assert.equal(correction.revision, 2)
+  assert.deepEqual(await origin.checkDerivedExports([first.id, independent.id]), [
+    { record_id: first.id, status: 'unavailable' }, statusFor(independent),
+  ])
+  assert.deepEqual(await destination.searchCopiedNotes('attestedhandoffmarker'), { records: [valid], complete: true })
+  await expectUnavailable(destination, mixed)
+})

@@ -40,6 +40,23 @@ Keep the named publisher connections configured when reopening the derived store
 
 To verify multiple saved receipts together, send `witnesses` with up to 100 cursor tokens and `include_cursor: true` on `check_memory_revisions`. The optional `verified_witnesses` array lists only supplied tokens that still belong to the requested space. The publisher verifies them in the same snapshot as the returned note revisions and cursor. The receiver falls back to separate checks when an older publisher does not support the array. If a verification needs multiple requests, their returned cursors must agree before the receiver uses the results together.
 
+### Transfer a derived note with its receipts
+
+An issuer can call `exportDerived(id, { issuer, privateKey })` to sign an available, locally derived note. A destination configures trusted issuers by name through `issuers: { name: { publicKey, check } }` when creating its receiver. The host-provided `check(ids, { signal })` authenticates a metadata read to the issuer and returns the same array as `checkDerivedExports(ids)`. Each row has `record_id` and `status`. An available row also has `revision` and `digest`, the lowercase SHA-256 of the exact UTF-8 Markdown. The caller supplies the issuer trust configuration separately from the bundle.
+
+Pass the signed bundle to `importDerived(bundle)`. The destination verifies the signature with its pinned Ed25519 key, checks the current origin and signed ancestor revisions, then verifies all source receipts using its own publisher connections. It needs publisher read grants without bringing over the issuer's credentials or the original Markdown source bodies. A newer signed revision of the same issuer artifact updates its destination ID. Subsequent recall checks both the issuer status and the publisher receipts again. Imported notes can be read through a managed renderer, which preserves their dependencies when it creates a descendant. To forward a copy, forward its signed bundle unchanged and configure trust separately at the next destination.
+
+The envelope has `payload` and `signature` fields. Both are unpadded base64url strings. The payload is compact UTF-8 JSON signed as the ASCII bytes of `uam-derived-v1.` followed by the encoded payload. The signature uses [Ed25519](https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7). Use these JSON field orders and preserve the order of array elements.
+
+| Object | Fields in order |
+|---|---|
+| Payload | `version` (1), `issuer`, `record`, `receipts`, `ancestors` |
+| Record | `id`, `space_id`, `path`, `title`, `markdown`, `revision`, `status` (`active`), `derived` (`true`) |
+| Receipt | `endpoint`, `space_id`, `record_id`, `revision`, `witness` |
+| Ancestor | `id`, `revision` |
+
+Connect to the issuer and publishers configured by the host. A URL or issuer label inside a bundle never creates a connection or assigns a grant. The origin status check and each publisher check establish their own point-in-time verification.
+
 ## Pilot configuration and recovery
 
 Bind a private Cloudflare R2 bucket as `PORTABILITY_BUCKET` on each environment that enables archive import and export. Keep the bucket private. Archive uploads in hosted environments are restricted to vaults or organizations in `UAM_PILOT_VAULTS`. Users download through the authenticated vault route, and a space manager can remove attachments under **Import memories → Manage attachments**. Configure a periodic Worker cleanup invocation for expired previews and unpublished objects. The application also cleans up when imports are staged or discarded.

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { inspectDerived, markdownDigest, signDerived, verifyDerived } from './portable-attestations.mjs'
 
 const maxDependencies = 100
 const maxResults = 20
@@ -45,8 +46,35 @@ const scopedSchema = `
     END;
 `
 
+const importSchema = `
+  CREATE TABLE IF NOT EXISTS receiver_derived_imports (
+    derived_id TEXT PRIMARY KEY REFERENCES receiver_derived(id),
+    issuer TEXT NOT NULL,
+    origin_id TEXT NOT NULL,
+    origin_revision INTEGER NOT NULL CHECK(origin_revision > 0),
+    authorities_json TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    UNIQUE (issuer, origin_id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS receiver_derived_import_sources (
+    derived_id TEXT NOT NULL REFERENCES receiver_derived_imports(derived_id) ON DELETE CASCADE,
+    authority TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision > 0),
+    witness TEXT NOT NULL,
+    PRIMARY KEY (derived_id, authority, record_id)
+  ) STRICT;
+  CREATE VIRTUAL TABLE IF NOT EXISTS receiver_derived_import_search USING fts5(path, title, markdown, tokenize = 'unicode61');
+  CREATE TRIGGER IF NOT EXISTS receiver_derived_import_update BEFORE UPDATE ON receiver_derived
+    WHEN EXISTS (SELECT 1 FROM receiver_derived_imports WHERE derived_id = old.id) BEGIN
+      SELECT RAISE(ABORT, 'Import a verified replacement for this derived copy.');
+    END;
+`
+
 const loadSql = `
   SELECT d.id, d.path, d.title, d.markdown, d.revision, d.witness,
+    i.issuer, i.origin_id, i.origin_revision, i.payload, i.signature,
     (SELECT json_group_array(json_object('id', record_id, 'revision', revision))
        FROM receiver_derived_sources WHERE derived_id = d.id) AS sources,
     (SELECT json_group_array(json_object('id', record_id, 'revision', revision, 'authority', authority, 'witness', witness))
@@ -59,23 +87,24 @@ const loadSql = `
     AND NOT EXISTS (SELECT 1 FROM receiver_derived_sources s
       LEFT JOIN receiver_records r ON r.id = s.record_id
       LEFT JOIN receiver_hidden h ON h.id = r.id
-      WHERE s.derived_id = d.id AND (r.id IS NULL OR r.revision > s.revision OR h.id IS NOT NULL))
+      WHERE s.derived_id = d.id AND (r.revision > s.revision OR h.id IS NOT NULL))
     AND NOT EXISTS (SELECT 1 FROM receiver_derived_scoped_sources s
       LEFT JOIN receiver_records r ON r.id = s.record_id
       LEFT JOIN receiver_hidden h ON h.id = r.id
       WHERE s.derived_id = d.id AND s.authority = (SELECT json_array(endpoint, space_id) FROM receiver_source)
-      AND (r.id IS NULL OR r.revision > s.revision OR h.id IS NOT NULL)) AS locally_current
+      AND (r.revision > s.revision OR h.id IS NOT NULL)) AS locally_current
   FROM receiver_derived d
+  LEFT JOIN receiver_derived_imports i ON i.derived_id = d.id
 `
 
 function initializeScopedSchema(db) {
   const names = db.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table'
-    AND name IN ('receiver_derived', 'receiver_derived_scoped_sources')`).all()
+    AND name IN ('receiver_derived', 'receiver_derived_scoped_sources', 'receiver_derived_imports', 'receiver_derived_import_sources')`).all()
   if (!names.length) return false
-  if (names.length === 1) {
+  if (names.length < 4) {
     db.exec('SAVEPOINT initialize_scoped_receipts')
     try {
-      db.exec(scopedSchema)
+      db.exec(scopedSchema + importSchema)
       db.exec('RELEASE initialize_scoped_receipts')
     } catch (error) {
       db.exec('ROLLBACK TO initialize_scoped_receipts; RELEASE initialize_scoped_receipts')
@@ -86,11 +115,13 @@ function initializeScopedSchema(db) {
 }
 
 function derivedEntries(rows, spaceId, primary) {
-  return rows.map(({ id, path, title, markdown, revision, witness, sources, scoped_sources, ancestors, locally_current }) => {
+  return rows.map(({ id, path, title, markdown, revision, witness, sources, scoped_sources, ancestors, locally_current,
+    issuer, origin_id, origin_revision, payload, signature }) => {
     const scoped = JSON.parse(scoped_sources)
     const receipts = scoped.length ? scoped : JSON.parse(sources).map((source) => ({ ...source, authority: primary, witness }))
     return { record: { id, space_id: spaceId, path, title, markdown, revision, status: 'active', derived: true },
-      receipts, ancestors: JSON.parse(ancestors), locallyCurrent: Boolean(locally_current) }
+      receipts, ancestors: JSON.parse(ancestors), locallyCurrent: Boolean(locally_current),
+      imported: issuer === null ? undefined : { issuer, id: origin_id, revision: origin_revision, bundle: { payload, signature } } }
   })
 }
 
@@ -112,7 +143,59 @@ function refList(dependencies) {
 }
 
 function copiesNotNewer(copies, refs) {
-  return refs.every(({ id, revision }) => copies.has(id) && copies.get(id) <= revision)
+  return refs.every(({ id, revision }) => !copies.has(id) || copies.get(id) <= revision)
+}
+
+function statusRows(ids, rows) {
+  if (!Array.isArray(rows) || rows.length !== ids.length) return undefined
+  const requested = new Set(ids)
+  const statuses = new Map()
+  for (const row of rows) {
+    if (!row || !requested.has(row.record_id) || statuses.has(row.record_id)) return undefined
+    if (row.status === 'available') {
+      if (!Number.isSafeInteger(row.revision) || row.revision < 1 || typeof row.digest !== 'string' || !/^[a-f0-9]{64}$/u.test(row.digest)) return undefined
+    } else if (row.status !== 'unavailable') return undefined
+    statuses.set(row.record_id, row)
+  }
+  return statuses
+}
+
+async function checkIssuer(issuer, ids) {
+  const abort = new AbortController()
+  let timer
+  try {
+    const deadline = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        abort.abort()
+        resolve(undefined)
+      }, 5000)
+    })
+    const rows = await Promise.race([issuer.check(ids, { signal: abort.signal }), deadline])
+    return statusRows(ids, rows)
+  } catch {
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function qualifiedReceipts(payload) {
+  return payload.receipts.map(({ endpoint, space_id, record_id, revision, witness }) => ({
+    authority: JSON.stringify([endpoint, space_id]), id: record_id, revision, witness,
+  }))
+}
+
+function rememberImportedSources(db, id, receipts) {
+  const insert = db.prepare('INSERT INTO receiver_derived_import_sources VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING')
+  for (const source of receipts) insert.run(id, source.authority, source.id, source.revision, source.witness)
+}
+
+function ordered(items, key) {
+  return [...items].sort((left, right) => {
+    const a = key(left)
+    const b = key(right)
+    return a < b ? -1 : a > b ? 1 : 0
+  })
 }
 
 function supersededReceipts(entries, revisions) {
@@ -130,7 +213,7 @@ function artifactText(value, field, max) {
 }
 
 export class PortableDerivations {
-  constructor({ database, write, spaceId, publishers, localRevisions }) {
+  constructor({ database, write, spaceId, publishers, localRevisions, issuers }) {
     this.database = database
     this.write = write
     this.spaceId = spaceId
@@ -138,12 +221,73 @@ export class PortableDerivations {
     this.primary = publishers.get('default').authority
     this.byAuthority = new Map([...publishers.values()].map((publisher) => [publisher.authority, publisher]))
     this.localRevisions = localRevisions
+    this.issuers = issuers
   }
 
-  #load(ids) {
+  #load(ids, onlyImported = false) {
     if (!ids.length) return []
     return this.database((db) => initializeScopedSchema(db) ? derivedEntries(db.prepare(`${loadSql}
-      WHERE d.id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ids)), this.spaceId, this.primary) : [])
+      WHERE d.id IN (SELECT value FROM json_each(?)) AND (? = 0 OR i.derived_id IS NOT NULL)`)
+      .all(JSON.stringify(ids), Number(onlyImported)), this.spaceId, this.primary) : [])
+  }
+
+  #importProof(entry) {
+    const stored = entry.imported
+    const issuer = this.issuers.get(stored.issuer)
+    if (!issuer) return undefined
+    const payload = verifyDerived(stored.bundle, issuer.publicKey)
+    if (!payload || payload.issuer !== stored.issuer || payload.record.id !== stored.id ||
+      payload.record.revision !== stored.revision || payload.record.markdown !== entry.record.markdown ||
+      payload.record.title !== entry.record.title || payload.record.path !== entry.record.path) return undefined
+    return { id: entry.record.id, issuer: payload.issuer, originId: payload.record.id, revision: payload.record.revision,
+      digest: markdownDigest(payload.record.markdown), receipts: qualifiedReceipts(payload), ancestors: payload.ancestors }
+  }
+
+  async #verifyOrigins(entries) {
+    const ids = [...new Set(entries.flatMap(({ ancestors }) => ancestors.map(({ id }) => id)))]
+    const parents = new Map(this.#load(ids, true).map((entry) => [entry.record.id, entry]))
+    const imports = new Map([...entries, ...parents.values()].filter(({ imported }) => imported)
+      .map((entry) => [entry.record.id, this.#importProof(entry)]))
+    const candidates = entries.filter(({ record, ancestors }) =>
+      (!imports.has(record.id) || imports.get(record.id)) && ancestors.every(({ id, revision }) =>
+        !imports.has(id) || (parents.get(id)?.record.revision === revision && imports.get(id))))
+    const needed = new Set(candidates.flatMap(({ record, ancestors }) => [record.id, ...ancestors.map(({ id }) => id)]))
+    const groups = Map.groupBy([...imports.values()].filter((item) => item && needed.has(item.id)), ({ issuer }) => issuer)
+    const confirmed = new Set()
+    const checked = new Set()
+    let complete = true
+    await Promise.all([...groups].map(async ([name, group]) => {
+      const originIds = [...new Set(group.flatMap(({ originId, ancestors }) => [originId, ...ancestors.map(({ id }) => id)]))]
+      const current = new Map()
+      for (let offset = 0; offset < originIds.length; offset += maxDependencies) {
+        const statuses = await checkIssuer(this.issuers.get(name), originIds.slice(offset, offset + maxDependencies))
+        if (!statuses) {
+          complete = false
+          return
+        }
+        for (const [id, status] of statuses) current.set(id, status)
+      }
+      for (const { id, originId, revision, digest, ancestors } of group) {
+        checked.add(id)
+        const status = current.get(originId)
+        if (status?.status === 'available' && status.revision === revision && status.digest === digest && ancestors.every((ancestor) => {
+          const currentAncestor = current.get(ancestor.id)
+          return currentAncestor?.status === 'available' && currentAncestor.revision === ancestor.revision
+        })) confirmed.add(id)
+      }
+    }))
+    const rejected = []
+    const records = candidates.flatMap((entry) => {
+      const inputs = [entry.record, ...entry.ancestors]
+      const proof = imports.get(entry.record.id)
+      const failures = inputs.filter(({ id }) => imports.has(id) && !confirmed.has(id))
+      if (failures.length) {
+        if (proof && failures.every(({ id }) => checked.has(id))) rejected.push({ ...entry, receipts: proof.receipts })
+        return []
+      }
+      return [proof ? { ...entry, receipts: proof.receipts } : entry]
+    })
+    return { records, rejected, complete }
   }
 
   async #verifyTogether(publisher, ids, witnesses, expectedHead) {
@@ -205,8 +349,10 @@ export class PortableDerivations {
     return result ? { heads: new Map(result.verified.map(({ id, head }) => [id, head])), superseded: result.superseded } : undefined
   }
 
-  async #admit(entries, expectedHead, excludePrimary = false) {
-    const candidates = entries.filter(({ locallyCurrent, receipts }) => locallyCurrent && receipts.length &&
+  async #admit(entries, expectedHead, excludePrimary = false, { pendingImport = false, rankOverflow = false } = {}) {
+    const origins = await this.#verifyOrigins(entries.filter(({ locallyCurrent }) => locallyCurrent))
+    const proofOnly = rankOverflow && origins.records.length < maxResults ? origins.rejected : []
+    const candidates = [...origins.records, ...proofOnly].filter(({ receipts }) => receipts.length &&
       receipts.every(({ authority }) => this.byAuthority.has(authority) && (!excludePrimary || authority !== this.primary)))
     const checks = new Map()
     for (const { record, receipts } of candidates) {
@@ -233,7 +379,9 @@ export class PortableDerivations {
         proofs.set(authority, undefined)
       }
     }
+    const eligible = new Set(origins.records.map(({ record }) => record.id))
     const verified = candidates.flatMap((entry) => {
+      if (!eligible.has(entry.record.id)) return []
       const heads = new Map()
       for (const { authority } of entry.receipts) {
         const head = proofs.get(authority)?.heads.get(entry.record.id)
@@ -245,10 +393,10 @@ export class PortableDerivations {
     const current = verified.length ? this.write((db) => {
       const refs = verified.flatMap(({ receipts }) => receipts.filter(({ authority }) => authority === this.primary))
       const copies = this.localRevisions(db, [...new Set(refs.map(({ id }) => id))])
-      return verified.filter(({ record, ancestors, receipts }) => derivedRevisionsEqual(db, [record, ...ancestors]) &&
+      return verified.filter(({ record, ancestors, receipts }) => (pendingImport || derivedRevisionsEqual(db, [record, ...ancestors])) &&
         copiesNotNewer(copies, receipts.filter(({ authority }) => authority === this.primary)))
     }) : []
-    return { records: current, complete: [...proofs.values()].every(Boolean),
+    return { records: current, complete: origins.complete && [...proofs.values()].every(Boolean),
       primaryComplete: !excludePrimary && (!proofs.has(this.primary) || Boolean(proofs.get(this.primary))),
       superseded: [...proofs.values()].flatMap((proof) => proof?.superseded ?? []) }
   }
@@ -279,7 +427,18 @@ export class PortableDerivations {
             AND s.revision = json_extract(stale.value, '$.revision') AND s.witness = json_extract(stale.value, '$.witness')
           WHERE s.derived_id = d.id) ORDER BY rank, d.id LIMIT ?`)
         .all(match, JSON.stringify(authorities), JSON.stringify([...excluded.values()]), candidateLimit)
-      return { entries: derivedEntries([...legacy, ...scoped], this.spaceId, this.primary), atLimit: scoped.length === candidateLimit }
+      const imported = this.issuers.size ? db.prepare(`${loadSql}
+        JOIN receiver_derived_import_search ON receiver_derived_import_search.rowid = d.rowid
+        WHERE receiver_derived_import_search MATCH ? AND i.issuer IN (SELECT value FROM json_each(?)) AND NOT EXISTS (
+          SELECT 1 FROM json_each(i.authorities_json) WHERE value NOT IN (SELECT value FROM json_each(?)))
+        AND NOT EXISTS (SELECT 1 FROM receiver_derived_import_sources s JOIN json_each(?) stale
+          ON s.authority = json_extract(stale.value, '$.authority') AND s.record_id = json_extract(stale.value, '$.id')
+          AND s.revision = json_extract(stale.value, '$.revision') AND s.witness = json_extract(stale.value, '$.witness')
+          WHERE s.derived_id = d.id)
+        ORDER BY rank, d.id LIMIT ?`).all(match, JSON.stringify([...this.issuers.keys()]), JSON.stringify(authorities),
+          JSON.stringify([...excluded.values()]), candidateLimit) : []
+      return { entries: derivedEntries([...legacy, ...scoped, ...imported], this.spaceId, this.primary),
+        atLimit: scoped.length === candidateLimit || imported.length === candidateLimit }
     })
   }
 
@@ -291,7 +450,7 @@ export class PortableDerivations {
     let primaryComplete = !excludePrimary
     for (let pass = 0; pass < maxSearchPasses; pass++) {
       const { entries, atLimit } = this.#searchCandidates(match, excludePrimary, excluded)
-      const admitted = await this.#admit(entries, expectedHead, excludePrimary)
+      const admitted = await this.#admit(entries, expectedHead, excludePrimary, { rankOverflow: atLimit })
       complete &&= admitted.complete
       primaryComplete &&= admitted.primaryComplete
       records = admitted.records.slice(0, maxResults).map(({ record }) => record)
@@ -304,6 +463,82 @@ export class PortableDerivations {
       if (before === excluded.size) break
     }
     return { records, complete: false, primaryComplete }
+  }
+
+  async exportDerived(id, { issuer, privateKey } = {}) {
+    const { records: [entry] } = await this.#admit(this.#load([id]).filter(({ imported }) => !imported))
+    if (!entry) throw new Error('The derived record is unavailable for export.')
+    const receipts = ordered(entry.receipts, ({ authority, id }) => JSON.stringify([authority, id]))
+      .map(({ authority, id: record_id, revision, witness }) => {
+      const [endpoint, space_id] = JSON.parse(authority)
+      return { endpoint, space_id, record_id, revision, witness }
+    })
+    return signDerived({ version: 1, issuer, record: entry.record, receipts,
+      ancestors: ordered(entry.ancestors, ({ id }) => id) }, privateKey)
+  }
+
+  async checkExports(ids) {
+    const { records } = await this.#admit(this.#load(ids))
+    const current = new Map(records.map(({ record }) => [record.id, record]))
+    return ids.map((record_id) => {
+      const record = current.get(record_id)
+      return record ? { record_id, status: 'available', revision: record.revision, digest: markdownDigest(record.markdown) } :
+        { record_id, status: 'unavailable' }
+    })
+  }
+
+  async importDerived(input) {
+    const inspected = inspectDerived(input)
+    const issuer = this.issuers.get(inspected?.issuer)
+    if (!issuer) throw new Error('The derived attestation issuer is unavailable or invalid.')
+    const bundle = { payload: input.payload, signature: input.signature }
+    const payload = verifyDerived(bundle, issuer.publicKey)
+    if (!payload) throw new Error('The derived attestation signature is invalid.')
+    const { record: original } = payload
+    const id = `derived:${randomUUID()}`
+    const record = { ...original, id, space_id: this.spaceId, revision: 1 }
+    const imported = { issuer: payload.issuer, id: original.id, revision: original.revision, bundle }
+    const pending = { record, imported, receipts: [], ancestors: [], locallyCurrent: true }
+    const { records: [admitted] } = await this.#admit([pending], undefined, false, { pendingImport: true })
+    if (!admitted) throw new Error('The derived artifact or one of its sources is unavailable.')
+    const sources = Map.groupBy(admitted.receipts, ({ authority }) => authority)
+    for (const [authority, refs] of sources) {
+      if (authority !== this.primary && !copiesNotNewer(this.byAuthority.get(authority).localRevisions(refs.map(({ id }) => id)), refs)) {
+        throw new Error('A source changed during import.')
+      }
+    }
+    return this.write((db) => {
+      db.exec(schema)
+      initializeScopedSchema(db)
+      const primary = sources.get(this.primary) ?? []
+      if (!copiesNotNewer(this.localRevisions(db, primary.map(({ id }) => id)), primary)) {
+        throw new Error('A source changed during import.')
+      }
+      const existing = db.prepare(`SELECT d.id, d.path, d.title, d.markdown, d.revision, i.origin_revision, i.payload, i.signature
+        FROM receiver_derived_imports i JOIN receiver_derived d ON d.id = i.derived_id
+        WHERE i.issuer = ? AND i.origin_id = ?`).get(payload.issuer, original.id)
+      if (existing && existing.origin_revision > original.revision) throw new Error('A newer derived copy is already stored.')
+      if (existing && existing.origin_revision === original.revision) {
+        if (existing.payload !== bundle.payload || existing.signature !== bundle.signature || existing.markdown !== record.markdown ||
+          existing.path !== record.path || existing.title !== record.title) throw new Error('Conflicting derived copies share an origin revision.')
+        rememberImportedSources(db, existing.id, admitted.receipts)
+        return { ...record, id: existing.id, revision: existing.revision }
+      }
+      const result = { ...record, id: existing?.id ?? id, revision: (existing?.revision ?? 0) + 1 }
+      db.prepare('DELETE FROM receiver_derived_imports WHERE derived_id = ?').run(result.id)
+      const { rowid } = db.prepare(`INSERT INTO receiver_derived VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET path = excluded.path, title = excluded.title, markdown = excluded.markdown,
+          revision = excluded.revision, witness = excluded.witness RETURNING rowid`)
+        .get(result.id, result.path, result.title, result.markdown, result.revision, admitted.receipts[0].witness)
+      db.prepare('DELETE FROM receiver_derived_import_search WHERE rowid = ?').run(rowid)
+      db.prepare('INSERT INTO receiver_derived_import_search(rowid, path, title, markdown) VALUES (?, ?, ?, ?)')
+        .run(rowid, result.path, result.title, result.markdown)
+      const authorities = [...new Set(admitted.receipts.map(({ authority }) => authority))]
+      db.prepare('INSERT INTO receiver_derived_imports VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(result.id, payload.issuer, original.id, original.revision, JSON.stringify(authorities), bundle.payload, bundle.signature)
+      rememberImportedSources(db, result.id, admitted.receipts)
+      return result
+    })
   }
 
   async #verifyBeforeSave(publisher, refs, anchors) {
@@ -334,7 +569,7 @@ export class PortableDerivations {
     if (typeof render !== 'function') throw new TypeError('Provide a managed Markdown renderer.')
     const existing = this.#load([id])[0]
     const previous = existing?.record.revision
-    if (existingId !== undefined && (!existing || existing.receipts.some(({ authority }) => !this.byAuthority.has(authority)))) {
+    if (existingId !== undefined && (!existing || existing.imported || existing.receipts.some(({ authority }) => !this.byAuthority.has(authority)))) {
       throw new Error('The derived record is unavailable.')
     }
     const captured = new Map()
@@ -387,6 +622,9 @@ export class PortableDerivations {
     artifactText(markdown, 'Markdown', 24_000)
     if (failed || !sourceCount) throw new Error('A derivation needs available managed inputs.')
     const parents = refList(ancestors)
+    const importedParents = this.#load(parents.map(({ id }) => id), true)
+    const origin = await this.#verifyOrigins(importedParents)
+    if (origin.records.length !== importedParents.length) throw new Error('An imported input changed during derivation.')
     const verified = await Promise.all([...captured].map(async ([authority, { revisions, witnesses }]) => {
       const publisher = this.byAuthority.get(authority)
       const refs = refList(revisions)
