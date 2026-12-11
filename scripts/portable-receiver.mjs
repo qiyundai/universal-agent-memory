@@ -8,6 +8,7 @@ const maxRecords = 100
 const changePageSize = 40
 const pipelinePageSize = 160
 const deferredBodyBatchSize = 8
+const stagedCheckBytes = 192 * 1024
 const maxChangePages = 256
 const activeStatuses = new Set(['active', 'approved'])
 const receiverSchema = `
@@ -35,6 +36,18 @@ const receiverSchema = `
   ) STRICT;
   CREATE TABLE IF NOT EXISTS receiver_pending (
     id TEXT PRIMARY KEY REFERENCES receiver_records(id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS receiver_staged_page (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    id TEXT NOT NULL,
+    base_version INTEGER NOT NULL,
+    step INTEGER NOT NULL DEFAULT 0,
+    page_json TEXT NOT NULL,
+    witness TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS receiver_staged_checks (
+    record_id TEXT PRIMARY KEY,
+    check_json TEXT NOT NULL
   ) STRICT;
 `
 
@@ -74,6 +87,18 @@ function transaction(db, action) {
 
 function followState(db) {
   return db.prepare('SELECT cursor, witness, version FROM receiver_follow').get()
+}
+
+function clearStage(db) {
+  db.exec('DELETE FROM receiver_staged_checks; DELETE FROM receiver_staged_page;')
+}
+
+function stageIsCurrent(db, stage) {
+  return Boolean(db.prepare('SELECT 1 FROM receiver_staged_page WHERE id = ? AND step = ?').get(stage.id, stage.step))
+}
+
+function discardStaleStage(db, version) {
+  if (db.prepare('SELECT 1 FROM receiver_staged_page WHERE base_version <> ?').get(version)) clearStage(db)
 }
 
 function saveCopies(db, records) {
@@ -157,7 +182,7 @@ function checkedPage(page, after, through, pageSize = changePageSize) {
   if (!page.cursor || !page.through || page.cursor === after || page.has_more !== (page.cursor !== page.through)) {
     return undefined
   }
-  return page.changes.every((entry) => entry && typeof entry.record_id === 'string' && entry.record_id &&
+  return page.changes.every((entry) => entry && typeof entry.record_id === 'string' && entry.record_id && entry.record_id.length <= 128 &&
     validRevision(entry.revision)) ? page : undefined
 }
 
@@ -169,6 +194,19 @@ function checkedPipeline(value, ids, witness) {
   const checks = checkedRevisions(value, ids.filter((id) => !deferred.has(id)))
   if (!checks || !validRevisionWitness(checks, value.cursor, witness)) return undefined
   return { checks, deferred: [...deferred], witness: value.cursor }
+}
+
+function pageIdentity(page) {
+  return { changes: page.changes.map(({ record_id, revision }) => ({ record_id, revision })),
+    cursor: page.cursor, through: page.through, has_more: page.has_more }
+}
+
+function latestChanges(page) {
+  const latest = new Map()
+  for (const { record_id, revision } of page.changes) {
+    latest.set(record_id, Math.max(latest.get(record_id) ?? 0, revision))
+  }
+  return latest
 }
 
 export class PortableReceiver {
@@ -264,6 +302,7 @@ export class PortableReceiver {
         }
         if (changed.length || unhidden || witness !== following.witness) {
           db.prepare('UPDATE receiver_follow SET witness = ?, version = version + 1').run(witness)
+          clearStage(db)
         }
       }
       return admitted
@@ -389,16 +428,13 @@ export class PortableReceiver {
     return { local, unverified, knownRevisions }
   }
 
-  async #verifyChanges(selection, witness, pipeline) {
+  async #finishChecks(selection, initial, batchSize, saveBatch) {
     const { local, knownRevisions } = selection
-    const ids = [...local.keys()]
-    const initial = pipeline === undefined ? { checks: new Map(), deferred: ids, witness } : checkedPipeline(pipeline, ids, witness)
-    if (!initial) return undefined
     const { checks, deferred } = initial
-    const batchSize = pipeline === undefined ? maxRecords : deferredBodyBatchSize
     let observed = initial.witness
     for (let offset = 0; offset < deferred.length; offset += batchSize) {
       const group = deferred.slice(offset, offset + batchSize)
+      if (group.some((id) => !local.has(id))) return undefined
       const inGroup = new Set(group)
       const response = await this.#call('check_memory_revisions', { space_id: this.#spaceId, record_ids: group,
         known_revisions: knownRevisions.filter(({ record_id }) => inGroup.has(record_id)),
@@ -406,9 +442,127 @@ export class PortableReceiver {
       const revisions = checkedRevisions(response.payload, group)
       if (!revisions || !validRevisionWitness(revisions, response.payload.cursor, observed)) return undefined
       observed = response.payload.cursor
+      if (saveBatch && !saveBatch(revisions, observed)) return undefined
       for (const [id, revision] of revisions) checks.set(id, revision)
     }
     return { checks, witness: observed }
+  }
+
+  #verifiedStageRows(latest, selection, checks, witness) {
+    const local = new Map()
+    for (const id of checks.keys()) {
+      const copy = selection.local.get(id)
+      if (!copy) return undefined
+      local.set(id, copy)
+    }
+    const resolved = this.#resolveChanges(latest, { ...selection, local }, { checks, witness })
+    if (!resolved) return undefined
+    const rows = []
+    for (const [id, row] of checks) {
+      const record = readRecord(row.record, id, this.#spaceId)
+      const proof = row.status === 'unavailable' ? { record_id: id, status: row.status } :
+        { record_id: id, status: row.status, revision: row.revision, ...(record && { record }) }
+      const checkJson = JSON.stringify(proof)
+      if (Buffer.byteLength(checkJson) > stagedCheckBytes) return undefined
+      rows.push([id, checkJson])
+    }
+    return rows
+  }
+
+  #writeStage(state, page, witness, rows, { prior, remove = [] } = {}) {
+    return this.#database((db) => transaction(db, () => {
+      if (followState(db)?.version !== state.version) return undefined
+      if (prior) {
+        if (!stageIsCurrent(db, prior)) return undefined
+        db.prepare('UPDATE receiver_staged_page SET step = step + 1, witness = ?').run(witness)
+      } else {
+        discardStaleStage(db, state.version)
+        if (db.prepare('SELECT 1 FROM receiver_staged_page').get()) return undefined
+        db.prepare('INSERT INTO receiver_staged_page(singleton, id, base_version, page_json, witness) VALUES (1, ?, ?, ?, ?)')
+          .run(randomUUID(), state.version, JSON.stringify(pageIdentity(page)), witness)
+      }
+      if (remove.length) {
+        db.prepare('DELETE FROM receiver_staged_checks WHERE record_id IN (SELECT value FROM json_each(?))')
+          .run(JSON.stringify(remove))
+      }
+      const save = db.prepare(`INSERT INTO receiver_staged_checks VALUES (?, ?)
+        ON CONFLICT(record_id) DO UPDATE SET check_json = excluded.check_json`)
+      for (const row of rows) save.run(...row)
+      return db.prepare('SELECT id, step FROM receiver_staged_page').get()
+    }))
+  }
+
+  #readStage(db, state) {
+    const stage = db.prepare('SELECT id, step, page_json, witness FROM receiver_staged_page WHERE base_version = ?').get(state.version)
+    if (!stage) return undefined
+    const page = JSON.parse(stage.page_json)
+    const rows = db.prepare('SELECT record_id, check_json FROM receiver_staged_checks ORDER BY record_id').all()
+    const checks = checkedRevisions({ records: rows.map(({ check_json }) => JSON.parse(check_json)) }, rows.map(({ record_id }) => record_id))
+    return { id: stage.id, step: stage.step, page, checks, witness: stage.witness }
+  }
+
+  async #resumeStage(state, stage) {
+    const page = checkedPage(stage.page, state.cursor, stage.page.through, pipelinePageSize)
+    if (!page || !stage.checks || !validCursor(stage.witness) || !stage.witness) return undefined
+    const latest = latestChanges(page)
+    const selection = this.#copiesToVerify(latest)
+    const stagedIds = [...stage.checks.keys()]
+    if (stagedIds.some((id) => !selection.local.has(id))) return undefined
+    const known = [...stage.checks.values()].filter(({ status }) => status === 'available')
+      .map(({ record_id, revision }) => ({ record_id, revision }))
+    const args = { space_id: this.#spaceId, after: state.cursor, through: page.through, witness: stage.witness }
+    const response = await this.#call('read_memory_changes', { ...args,
+      pipeline: { record_ids: stagedIds, known_revisions: known, limit: page.changes.length } })
+    if (response.rejectedArguments || (response.payload && response.payload.checked_revisions === undefined)) {
+      const ordinary = response.payload ? response : await this.#call('read_memory_changes', args)
+      if (!checkedPage(ordinary.payload, state.cursor, page.through)) return undefined
+      const cleared = this.#database((db) => transaction(db, () => {
+        if (!stageIsCurrent(db, stage)) return false
+        clearStage(db)
+        return true
+      }))
+      return cleared ? { useOrdinaryPages: true } : undefined
+    }
+    const replayed = checkedPage(response.payload, state.cursor, page.through, pipelinePageSize)
+    if (!replayed || !isDeepStrictEqual(pageIdentity(replayed), page)) return undefined
+    const verified = checkedPipeline(response.payload.checked_revisions, stagedIds, stage.witness)
+    if (!verified) return undefined
+    for (const [id, row] of verified.checks) {
+      const prior = stage.checks.get(id)
+      if (row.status !== 'available' || prior.status !== 'available') continue
+      if (row.revision < prior.revision) return undefined
+      if (row.revision === prior.revision) {
+        if (row.record !== undefined) return undefined
+        verified.checks.set(id, prior)
+      }
+    }
+    const rows = this.#verifiedStageRows(latest, selection, verified.checks, verified.witness)
+    if (!rows) return undefined
+    const saved = this.#writeStage(state, page, verified.witness, rows, { prior: stage, remove: verified.deferred })
+    if (!saved) return undefined
+    const deferred = [...selection.local.keys()].filter((id) => !verified.checks.has(id))
+    return { page, latest, selection, start: { ...verified, deferred }, stage: saved }
+  }
+
+  async #verifyPage(state, page, latest, selection, initial, { stage, pipelined = false } = {}) {
+    const { checks, deferred, witness } = initial
+    if (!stage && deferred.length && checks.size) {
+      const rows = this.#verifiedStageRows(latest, selection, checks, witness)
+      if (!rows || !witness) return undefined
+      stage = this.#writeStage(state, page, witness, rows)
+      if (!stage) return undefined
+    }
+    const saveBatch = stage && ((revisions, observed) => {
+      const rows = this.#verifiedStageRows(latest, selection, revisions, observed)
+      if (!rows || !observed) return false
+      stage = this.#writeStage(state, page, observed, rows, { prior: stage })
+      return Boolean(stage)
+    })
+    const batchSize = stage || pipelined ? deferredBodyBatchSize : maxRecords
+    const verified = await this.#finishChecks(selection, initial, batchSize, saveBatch)
+    if (!verified) return undefined
+    const changes = this.#resolveChanges(latest, selection, verified)
+    return changes ? { changes, stage } : undefined
   }
 
   #resolveChanges(latest, selection, { checks, witness }, pending = false) {
@@ -435,9 +589,12 @@ export class PortableReceiver {
     return { records, hidden, witness }
   }
 
-  #applyChanges(state, page, changes, match, pendingIds = []) {
+  #applyChanges(state, page, changes, match, { pendingIds = [], stage } = {}) {
     return this.#database((db) => transaction(db, () => {
       if (followState(db).version !== state.version) return undefined
+      const stageChanged = stage ? !stageIsCurrent(db, stage) :
+        db.prepare('SELECT 1 FROM receiver_staged_page WHERE base_version = ?').get(state.version)
+      if (stageChanged) return undefined
       saveCopies(db, changes.records)
       const hide = db.prepare('INSERT INTO receiver_hidden(id) VALUES (?) ON CONFLICT DO NOTHING')
       const show = db.prepare('DELETE FROM receiver_hidden WHERE id = ?')
@@ -450,6 +607,7 @@ export class PortableReceiver {
       if (pendingIds.length || state.cursor !== page.cursor || state.witness !== changes.witness) {
         db.prepare('UPDATE receiver_follow SET cursor = ?, witness = ?, version = version + 1')
           .run(page.cursor, changes.witness)
+        clearStage(db)
       }
       const complete = !pendingIds.length && !page.has_more && page.cursor === changes.witness
       if (!complete || !match) return { records: [], complete }
@@ -468,17 +626,35 @@ export class PortableReceiver {
     let continuation
     let pipelineAvailable = true
     for (let step = 0; step < maxChangePages; step++) {
-      const { state, pending } = this.#database((db) => ({ state: followState(db),
-        pending: db.prepare('SELECT id FROM receiver_pending ORDER BY id LIMIT ?').all(changePageSize).map(({ id }) => id),
-      }))
+      const { state, pending, staged } = this.#database((db) => {
+        const state = followState(db)
+        return { state, staged: this.#readStage(db, state),
+          pending: db.prepare('SELECT id FROM receiver_pending ORDER BY id LIMIT ?').all(changePageSize).map(({ id }) => id) }
+      })
       if (pending.length) {
         const withPending = new Map(pending.map((id) => [id, 0]))
         const selection = this.#copiesToVerify(withPending, true)
-        const verified = await this.#verifyChanges(selection, state.witness)
+        const verified = await this.#finishChecks(selection, { checks: new Map(), deferred: [...selection.local.keys()], witness: state.witness }, maxRecords)
         if (!verified) return incomplete
         const changes = this.#resolveChanges(withPending, selection, verified, true)
         if (!changes) return incomplete
-        this.#applyChanges(state, { cursor: state.cursor, has_more: false }, changes, match, pending)
+        this.#applyChanges(state, { cursor: state.cursor, has_more: false }, changes, match, { pendingIds: pending })
+        continue
+      }
+      if (staged) {
+        const resumed = await this.#resumeStage(state, staged)
+        if (!resumed) return incomplete
+        if (resumed.useOrdinaryPages) {
+          pipelineAvailable = false
+          continuation = undefined
+          continue
+        }
+        const { page, latest, selection, start, stage } = resumed
+        const applied = await this.#verifyPage(state, page, latest, selection, start, { stage })
+        if (!applied) return incomplete
+        const result = this.#applyChanges(state, page, applied.changes, match, { stage: applied.stage })
+        if (result?.complete) return result
+        continuation = result && page.has_more ? { after: page.cursor, through: page.through } : undefined
         continue
       }
       if (continuation?.after !== state.cursor) continuation = undefined
@@ -491,10 +667,7 @@ export class PortableReceiver {
       }
       if (!page || (state.witness && !page.through)) return incomplete
       const witness = through === undefined ? page.through : state.witness
-      const latest = new Map()
-      for (const { record_id, revision } of page.changes) {
-        latest.set(record_id, Math.max(latest.get(record_id) ?? 0, revision))
-      }
+      const latest = latestChanges(page)
       const selection = this.#copiesToVerify(latest)
       let prefetched
       let checks
@@ -509,11 +682,12 @@ export class PortableReceiver {
         prefetched = checkedPage(response.payload, page.cursor, page.through, pipelineAvailable ? pipelinePageSize : changePageSize)
         if (!prefetched) return incomplete
       }
-      const verified = await this.#verifyChanges(selection, witness, checks)
-      if (!verified) return incomplete
-      const changes = this.#resolveChanges(latest, selection, verified)
-      if (!changes) return incomplete
-      const result = this.#applyChanges(state, page, changes, match)
+      const ids = [...selection.local.keys()]
+      const start = checks === undefined ? { checks: new Map(), deferred: ids, witness } : checkedPipeline(checks, ids, witness)
+      if (!start) return incomplete
+      const applied = await this.#verifyPage(state, page, latest, selection, start, { pipelined: checks !== undefined })
+      if (!applied) return incomplete
+      const result = this.#applyChanges(state, page, applied.changes, match, { stage: applied.stage })
       if (result?.complete) return result
       continuation = result && page.has_more ? { after: page.cursor, through: page.through, page: prefetched } : undefined
     }
