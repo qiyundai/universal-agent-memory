@@ -64,7 +64,7 @@ Each watch can register up to 250 distinct IDs. The issuer registers those IDs a
 
 Before accepting a new copy, the destination enrolls its exact signed dependencies and verifies them again with live issuer and source checks. A receiver changing from full replay to scoped replay enrolls its existing signed copies in bounded groups. If the issuer lost a membership receipt or its journal cursor, search reports incomplete coverage, preserves previously observed revisions, and re-enrolls the receiver’s copies. Cursors and receipts are opaque values bound to their subscription.
 
-If a signed ancestor is itself a local import, an authorized watch enrolls its local ID and revision in the issuer journal. Full-journal grants can also see that metadata. The forwarded bundle retains its original issuer and signature.
+If a signed ancestor is itself a local import, an authorized watch enrolls its local ID and revision. Those notices stay within authenticated subscriptions that enrolled the ancestor. The forwarded bundle retains its original issuer and signature.
 
 The envelope has `payload` and `signature` fields. Both are unpadded base64url strings. The payload is compact UTF-8 JSON signed as the ASCII bytes of `uam-derived-v1.` followed by the encoded payload. The signature uses [Ed25519](https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7). Use these JSON field orders and preserve the order of array elements.
 

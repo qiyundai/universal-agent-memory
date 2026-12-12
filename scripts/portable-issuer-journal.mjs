@@ -5,6 +5,7 @@ const tokenBytes = 16
 const tokenLength = tokenBytes * 2
 const tagLength = 43
 const membershipPrefix = 'issuer-membership-v1.'
+const nativeSequenceIndex = 'receiver_issuer_native_revisions_by_sequence'
 const start = { sequence: 0, token: 'start' }
 const schema = `
   CREATE TABLE IF NOT EXISTS receiver_issuer_journal (
@@ -16,6 +17,7 @@ const schema = `
     token TEXT NOT NULL UNIQUE,
     record_id TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 9007199254740991),
+    scoped_only INTEGER NOT NULL DEFAULT 0 CHECK(scoped_only IN (0, 1)),
     UNIQUE (record_id, revision)
   ) STRICT;
 `
@@ -58,8 +60,8 @@ const scopedPage = `SELECT e.token, e.record_id, e.revision
   WHERE m.subscription = ? AND m.join_version <= ? AND e.sequence = candidate.value
   ORDER BY e.sequence LIMIT ?`
 
-const insertAdvancingRevision = `INSERT INTO receiver_issuer_revisions (token, record_id, revision)
-  SELECT ?, ?, ? WHERE COALESCE((SELECT revision FROM receiver_issuer_revisions
+const insertAdvancingRevision = `INSERT INTO receiver_issuer_revisions (token, record_id, revision, scoped_only)
+  SELECT ?, ?, ?, ? WHERE COALESCE((SELECT revision FROM receiver_issuer_revisions
     WHERE record_id = ? ORDER BY revision DESC LIMIT 1), ?) < ?`
 
 function savepoint(db, action) {
@@ -82,8 +84,22 @@ function randomToken() {
   return randomBytes(tokenBytes).toString('hex')
 }
 
+function initializeJournalVisibility(db) {
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?").get(nativeSequenceIndex)) return
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('receiver_issuer_revisions') WHERE name = 'scoped_only'").get()) {
+    db.exec('ALTER TABLE receiver_issuer_revisions ADD COLUMN scoped_only INTEGER NOT NULL DEFAULT 0 CHECK(scoped_only IN (0, 1))')
+    if (tableExists(db, 'receiver_derived_imports')) {
+      db.exec(`UPDATE receiver_issuer_revisions SET scoped_only = 1
+        WHERE record_id IN (SELECT derived_id FROM receiver_derived_imports)`)
+    }
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS ${nativeSequenceIndex}
+    ON receiver_issuer_revisions(sequence) WHERE scoped_only = 0`)
+}
+
 function journalAnchor(db) {
   if (!tableExists(db, 'receiver_issuer_journal')) db.exec(schema)
+  initializeJournalVisibility(db)
   const existing = db.prepare('SELECT anchor FROM receiver_issuer_journal WHERE singleton = 1').get()
   if (existing) return existing.anchor
 
@@ -108,16 +124,22 @@ function requireRevision(id, revision) {
   if (!validText(id) || !Number.isSafeInteger(revision) || revision < 1) throw new TypeError('Provide an issuer record ID and a positive safe revision.')
 }
 
-function advanceRevision(insert, id, revision, missingRevision) {
-  return insert.run(randomToken(), id, revision, id, missingRevision, revision).changes === 1
+function advanceRevision(insert, id, revision, { scopedOnly = 0, missingRevision = 0 } = {}) {
+  return insert.run(randomToken(), id, revision, scopedOnly, id, missingRevision, revision).changes === 1
 }
 
 function observeRequestedRevisions(db, requested) {
   if (!tableExists(db, 'receiver_derived')) return
-  const rows = db.prepare(`SELECT d.id, d.revision FROM json_each(?) requested CROSS JOIN receiver_derived d
+  const imported = tableExists(db, 'receiver_derived_imports')
+    ? 'EXISTS (SELECT 1 FROM receiver_derived_imports i WHERE i.derived_id = d.id)'
+    : '0'
+  const rows = db.prepare(`SELECT d.id, d.revision, ${imported} AS scoped_only
+    FROM json_each(?) requested CROSS JOIN receiver_derived d
     WHERE d.id = requested.value ORDER BY requested.key`)
   const insert = db.prepare(insertAdvancingRevision)
-  for (const { id, revision } of rows.iterate(requested)) advanceRevision(insert, id, revision, 0)
+  for (const { id, revision, scoped_only } of rows.iterate(requested)) {
+    advanceRevision(insert, id, revision, { scopedOnly: scoped_only })
+  }
 }
 
 function validSubscription(value) {
@@ -136,8 +158,10 @@ function membershipVersion(db, subscription, membership) {
     .get(subscription, membership)?.version
 }
 
-function head(db) {
-  return db.prepare('SELECT sequence, token FROM receiver_issuer_revisions ORDER BY sequence DESC LIMIT 1').get() ?? start
+function head(db, scoped) {
+  const visibility = scoped ? '' : `INDEXED BY ${nativeSequenceIndex} WHERE scoped_only = 0`
+  return db.prepare(`SELECT sequence, token FROM receiver_issuer_revisions ${visibility}
+    ORDER BY sequence DESC LIMIT 1`).get() ?? start
 }
 
 function cursorPrefix(anchor, binding) {
@@ -163,14 +187,15 @@ function position(db, prefix, cursor, binding) {
     if (expected.length !== submitted.length || !timingSafeEqual(expected, submitted)) return undefined
   }
   if (token === start.token) return start
-  return db.prepare('SELECT sequence, token FROM receiver_issuer_revisions WHERE token = ?').get(token)
+  const visibility = binding ? '' : 'AND scoped_only = 0'
+  return db.prepare(`SELECT sequence, token FROM receiver_issuer_revisions WHERE token = ? ${visibility}`).get(token)
 }
 
 export function appendIssuerRevision(db, id, revision) {
   requireRevision(id, revision)
   savepoint(db, () => {
     journalAnchor(db)
-    if (!advanceRevision(db.prepare(insertAdvancingRevision), id, revision, 0)) {
+    if (!advanceRevision(db.prepare(insertAdvancingRevision), id, revision)) {
       throw new RangeError('The issuer revision must advance the last recorded revision.')
     }
   })
@@ -180,7 +205,8 @@ export function appendObservedIssuerRevision(db, id, revision) {
   requireRevision(id, revision)
   savepoint(db, () => {
     if (!tableExists(db, 'receiver_issuer_revisions')) return
-    advanceRevision(db.prepare(insertAdvancingRevision), id, revision, null)
+    initializeJournalVisibility(db)
+    advanceRevision(db.prepare(insertAdvancingRevision), id, revision, { scopedOnly: 1, missingRevision: null })
   })
 }
 
@@ -203,7 +229,7 @@ export function watchIssuerChanges(db, { subscription, record_ids, membership } 
 
     const requested = JSON.stringify(ids)
     observeRequestedRevisions(db, requested)
-    const end = head(db)
+    const end = head(db, true)
     const current = db.prepare(`SELECT version, token FROM receiver_issuer_membership_versions
       WHERE subscription = ? ORDER BY version DESC LIMIT 1`).get(key)
     const addition = db.prepare(`SELECT 1 FROM json_each(?) requested WHERE NOT EXISTS (
@@ -245,17 +271,20 @@ export function readIssuerChanges(db, { after, through, limit = maxPageSize, sub
     }
     const prefix = cursorPrefix(journalAnchor(db), binding)
     const end = through === undefined
-      ? head(db)
+      ? head(db, scoped)
       : position(db, prefix, through, binding)
     if (!end) return { error: 'cursor_reset_required' }
     const throughCursor = makeCursor(prefix, end.token, binding)
-    if (after === undefined) return { changes: [], cursor: throughCursor, through: throughCursor, has_more: false }
+    const emptyPage = { changes: [], cursor: throughCursor, through: throughCursor, has_more: false }
+    if (after === undefined) return emptyPage
 
     const previous = after === null ? start : position(db, prefix, after, binding)
     if (!previous || previous.sequence > end.sequence) return { error: 'cursor_reset_required' }
+    if (previous.sequence === end.sequence) return emptyPage
     const rows = scoped ? db.prepare(scopedPage).all(previous.sequence, end.sequence, pageSize + 1, key, version, pageSize + 1)
-      : db.prepare(`SELECT token, record_id, revision FROM receiver_issuer_revisions
-      WHERE sequence > ? AND sequence <= ? ORDER BY sequence LIMIT ?`).all(previous.sequence, end.sequence, pageSize + 1)
+      : db.prepare(`SELECT token, record_id, revision FROM receiver_issuer_revisions INDEXED BY ${nativeSequenceIndex}
+      WHERE scoped_only = 0 AND sequence > ? AND sequence <= ? ORDER BY sequence LIMIT ?`)
+        .all(previous.sequence, end.sequence, pageSize + 1)
     const hasMore = rows.length > pageSize
     const page = rows.slice(0, pageSize)
     return {

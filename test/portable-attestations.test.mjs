@@ -675,6 +675,7 @@ test('follows a local imported ancestor through a second issuer without re-signi
   const forwarded = await middle.importDerived(signed)
   const nested = await middle.derive(artifact('nested-scope'), async ({ readDerivedNote }) =>
     `Nestedscopehandoff ${(await readDerivedNote(forwarded.id)).markdown}`)
+  const legacyCheckpoint = middle.readDerivedExportChanges()
   const key = generateKeyPairSync('ed25519')
   const issuer = 'middle'
   const principal = { principal: 'second-destination' }
@@ -707,4 +708,9 @@ test('follows a local imported ancestor through a second issuer without re-signi
   assert.deepEqual(await receiver.searchCopiedNotes('nestedscopehandoff'), { records: [], complete: true })
   assert.deepEqual(notices, [{ record_id: forwarded.id, revision: 2 }])
   await expectUnavailable(receiver, copied)
+  assert.deepEqual(middle.readDerivedExportChanges({ after: legacyCheckpoint.cursor }), legacyCheckpoint)
+  const newNested = await middle.derive(artifact('nested-scope', nested.id), async ({ readDerivedNote }) =>
+    `Nestedscopehandoff ${(await readDerivedNote(forwarded.id)).markdown}`)
+  assert.deepEqual(middle.readDerivedExportChanges({ after: legacyCheckpoint.cursor }).changes,
+    [{ record_id: nested.id, revision: newNested.revision }])
 })
