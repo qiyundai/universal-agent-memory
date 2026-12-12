@@ -42,6 +42,8 @@ jobs:
         run: node scripts/portable-signed-batch-delivery-trial.mjs
       - name: Verify source rate-limit pacing across publisher restart
         run: node scripts/portable-source-pacing-trial.mjs
+      - name: Verify captured source bodies can be revalidated after a quota pause
+        run: node scripts/portable-publication-capture-reuse-trial.mjs
       - name: Verify batched corrections and source edits during publication
         run: node scripts/portable-publication-batch-trial.mjs
       - name: Verify ready notes progress past unavailable notes after restart

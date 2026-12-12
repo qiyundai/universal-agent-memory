@@ -3,6 +3,7 @@ import { createHash, generateKeyPairSync } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { derivedCommitment, verifyDerived } from '../scripts/portable-attestations.mjs'
 import { PortableReceiver } from '../scripts/portable-receiver.mjs'
@@ -179,4 +180,96 @@ test('a malformed legacy reply cannot disable digest negotiation for later captu
   assert.equal(calls[6].include_body_digests, true)
   assert.equal(calls.length, 8)
   checkPublication(second, malformed, signing)
+})
+
+test('publication restart reuses matching bytes, fetches an edit, and withholds a damaged copy', async (t) => {
+  const { fixture, worker, endpoint, directory } = await openDigestTrial(t)
+  const file = join(directory, 'issuer.sqlite')
+  const signing = { issuer: 'publication-reuse-fixture', ...generateKeyPairSync('ed25519') }
+  const owner = (tool, args) => callPortablePublisher(worker, fixture.clients.owner, tool, args)
+  const notes = []
+  for (const title of ['unchanged', 'edited while waiting', 'damaged local copy']) {
+    const markdown = 'Exact captured bytes for ' + title + ' 🧪.'
+    const note = await owner('create_memory', { space_id: fixture.space, path: 'reuse/' + notes.length + '.md',
+      title, type: 'note', markdown })
+    notes.push({ id: note.id, revision: note.revision, markdown })
+  }
+  const [unchanged, edited, corrupted] = notes
+  const ids = notes.map(({ id }) => id)
+  let blockProof = true
+  const calls = []
+  const receiver = () => new PortableReceiver({ endpoint, spaceId: fixture.space, token: fixture.clients.reader.token, file,
+    async fetch(url, options) {
+      const { params: { arguments: args } } = JSON.parse(options.body)
+      if (blockProof && args.include_body_digests && !Object.hasOwn(args, 'known_revisions')) {
+        return new Response(null, { status: 503 })
+      }
+      const reply = await readReply(await worker.fetch(url, options))
+      calls.push({ args, payload: reply.result.structuredContent })
+      return Response.json(reply)
+    },
+  })
+  assert.equal((await publishPortableNotes(receiver(), ids, signing)).size, 0)
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].payload.records.every(({ record, body_digest }) => record && body_digest === recordDigest(record)))
+
+  const markdown = 'The publisher corrected this Markdown after the first capture.'
+  const latest = await owner('update_memory', { record_id: edited.id, expected_revision: edited.revision, patch: { markdown } })
+  const db = new DatabaseSync(file)
+  try {
+    const damage = db.prepare('UPDATE receiver_records SET markdown = ? WHERE id = ? AND revision = ?')
+    assert.equal(damage.run('Different bytes at the same revision.', corrupted.id, corrupted.revision).changes, 1)
+  } finally {
+    db.close()
+  }
+  blockProof = false
+  calls.length = 0
+
+  const published = await publishPortableNotes(receiver(), ids, signing)
+  assert.deepEqual([...published.keys()].sort(), [unchanged.id, edited.id].sort())
+  checkPublication(published, unchanged, signing)
+  checkPublication(published, { id: edited.id, revision: latest.revision, markdown }, signing)
+  assert.equal(calls.length, 3)
+  const [capture, proof] = calls
+  assert.deepEqual(capture.args.known_revisions, notes.map(({ id, revision }) => ({ record_id: id, revision })))
+  assert.equal(capture.payload.includes_body_digests, true)
+  assert.deepEqual(capture.payload.records.filter(({ record }) => record).map(({ record_id }) => record_id), [edited.id])
+  assert.deepEqual([...proof.args.record_ids].sort(), [unchanged.id, edited.id].sort())
+  assert.equal(proof.args.witness, capture.payload.cursor)
+})
+
+test('a legacy omitted body requires two full reads before a cached note can be signed', async (t) => {
+  const { fixture, worker, endpoint, directory } = await openDigestTrial(t)
+  const file = join(directory, 'issuer.sqlite')
+  const signing = { issuer: 'publication-reuse-legacy-fixture', ...generateKeyPairSync('ed25519') }
+  const markdown = 'Legacy publication still needs the exact body twice.'
+  const note = await callPortablePublisher(worker, fixture.clients.owner, 'create_memory', {
+    space_id: fixture.space, path: 'reuse/history.md', title: 'Legacy note', type: 'note', markdown,
+  })
+  const config = { endpoint, spaceId: fixture.space, token: fixture.clients.reader.token, file }
+  const original = new PortableReceiver({ ...config, fetch: (url, options) => worker.fetch(url, options) })
+  const imported = await original.importRecords([note.id])
+  assert.equal(imported.records[0]?.markdown, markdown)
+  const calls = []
+  const historical = new PortableReceiver({ ...config,
+    async fetch(url, options) {
+      const request = JSON.parse(options.body)
+      const args = { ...request.params.arguments }
+      delete request.params.arguments.include_body_digests
+      const reply = await readReply(await worker.fetch(url, { ...options, body: JSON.stringify(request) }))
+      calls.push({ args, payload: reply.result.structuredContent })
+      return Response.json(reply)
+    },
+  })
+  const published = await publishPortableNotes(historical, [note.id], signing)
+  assert.equal(published.size, 1)
+  checkPublication(published, { ...note, markdown }, signing)
+  assert.equal(calls.length, 5)
+  assert.equal(calls[0].args.include_body_digests, true)
+  assert.deepEqual(calls[0].args.known_revisions, [{ record_id: note.id, revision: note.revision }])
+  assert.equal(calls[0].payload.records[0].record, undefined)
+  assert.ok(calls.every(({ args, payload }) => args.space_id === fixture.space && args.record_ids.length === 1 &&
+    args.record_ids[0] === note.id && !Object.hasOwn(payload, 'includes_body_digests')))
+  assert.deepEqual(calls.filter(({ payload }) => payload.records[0].record).map(({ payload }) => payload.records[0].record.markdown),
+    [markdown, markdown])
 })

@@ -590,7 +590,7 @@ export class PortableReceiver {
     return { revisions, witness: payload.cursor }
   }
 
-  async #recall(recordIds, importMissing, evidence, { reportPayloadLimit = false, publicationDigests = false } = {}) {
+  async #recall(recordIds, importMissing, evidence, { reportPayloadLimit = false, publicationCapture } = {}) {
     const ids = recordIdsForRequest(recordIds)
     const records = []
     const unavailable = []
@@ -605,22 +605,24 @@ export class PortableReceiver {
     if (!eligible.length) return { records, unavailable }
 
     const capture = evidence === 'capture'
-    const knownRevisions = importMissing || capture ? [] : eligible.filter((id) => !unverified.has(id))
+    const requestDigests = publicationCapture === 'conditional' && !this.#plainPublicationBodies
+    const knownRevisions = (requestDigests || (!importMissing && !capture)) ? eligible
+      .filter((id) => local.has(id) && !unverified.has(id))
       .map((id) => ({ record_id: id, revision: local.get(id).revision }))
+      : []
     const includeCursor = following || evidence
     const args = { space_id: this.#spaceId, record_ids: eligible, known_revisions: knownRevisions,
       ...(includeCursor ? { include_cursor: true, witness: following?.witness ?? undefined } : {}) }
-    const requestDigests = publicationDigests && !this.#plainPublicationBodies
     let status = await this.#call('check_memory_revisions', requestDigests ? { ...args, include_body_digests: true } : args)
     const retryPlain = requestDigests && !status.toolNotFound && (status.rpcInvalidParams || status.strictArgumentRejected)
-    if (retryPlain) status = await this.#call('check_memory_revisions', args)
+    if (retryPlain) status = await this.#call('check_memory_revisions', { ...args, known_revisions: [] })
     const { payload } = status
     const revisions = checkedRevisions(payload, eligible)
     const witness = payload?.cursor
-    const echoedDigests = publicationDigests && payload && Object.hasOwn(payload, 'includes_body_digests')
+    const echoedDigests = publicationCapture && payload && Object.hasOwn(payload, 'includes_body_digests')
     const digests = echoedDigests && requestDigests && !retryPlain && payload.includes_body_digests === true ? new Map() : undefined
     if (!revisions || (includeCursor && !validRevisionWitness(revisions, witness, following?.witness)) ||
-      (echoedDigests && !digests) || (publicationDigests && !digests &&
+      (echoedDigests && !digests) || (publicationCapture && !digests &&
         [...revisions.values()].some((row) => Object.hasOwn(row, 'body_digest')))) {
       for (const id of eligible) unavailable.push({ record_id: id, reason: status.reason ?? 'invalid_source_response' })
       return { records, unavailable, ...(reportPayloadLimit && status.payloadTooLarge ? { payloadTooLarge: true } : {}) }
@@ -628,18 +630,26 @@ export class PortableReceiver {
 
     const candidates = []
     const changed = []
+    const omittedLegacyBodies = []
+    const advertised = requestDigests && !retryPlain
+      ? new Map(knownRevisions.map(({ record_id, revision }) => [record_id, revision])) : undefined
     for (const id of eligible) {
       const current = revisions.get(id)
       const copy = local.get(id)
       if (current.status === 'unavailable') {
-        const reason = publicationDigests && current.record !== undefined ? 'invalid_source_response' : 'source_unavailable'
+        const reason = publicationCapture && current.record !== undefined ? 'invalid_source_response' : 'source_unavailable'
         unavailable.push({ record_id: id, reason })
       } else if (copy && copy.revision > current.revision) {
         unavailable.push({ record_id: id, reason: 'source_rollback' })
       } else {
         const sameRevision = copy?.revision === current.revision
         const metadataOnly = sameRevision && !importMissing && !capture && !unverified.has(id)
-        const record = metadataOnly ? copy : readRecord(current.record, id, this.#spaceId)
+        const omittedAdvertisedBody = current.record === undefined && advertised?.get(id) === current.revision
+        if (omittedAdvertisedBody && !digests) {
+          omittedLegacyBodies.push(id)
+          continue
+        }
+        const record = metadataOnly || omittedAdvertisedBody ? copy : readRecord(current.record, id, this.#spaceId)
         if ((metadataOnly && current.record !== undefined) || !record || record.revision !== current.revision ||
           (sameRevision && !isDeepStrictEqual(copy, record)) ||
           (digests && current.body_digest !== publicationBodyDigest(record))) {
@@ -650,6 +660,12 @@ export class PortableReceiver {
         if (!sameRevision) changed.push(record)
         candidates.push(record)
       }
+    }
+    if (omittedLegacyBodies.length) {
+      if (unavailable.every(({ reason }) => reason === 'source_unavailable')) {
+        return this.#recall(ids, importMissing, evidence, { reportPayloadLimit, publicationCapture: 'full' })
+      }
+      for (const id of omittedLegacyBodies) unavailable.push({ record_id: id, reason: 'invalid_source_response' })
     }
     const admitted = this.#admittedRecords(candidates, changed, following, witness)
     for (const candidate of candidates) {
@@ -1056,7 +1072,7 @@ export class PortableReceiver {
   }
 
   async #capturePublicationBatch(sourceIds) {
-    const imported = await this.#recall(sourceIds, true, 'capture', { reportPayloadLimit: true, publicationDigests: true })
+    const imported = await this.#recall(sourceIds, true, 'capture', { reportPayloadLimit: true, publicationCapture: 'conditional' })
     if (imported.digests) return this.#derivations.copyPublishedMarkdownBatch(imported.records, imported,
       (records, witness) => this.#verifyPublicationBodies(records, witness, imported.digests))
     const captured = imported.payloadTooLarge ? imported : await this.#recall(imported.records.map(({ id }) => id),

@@ -112,6 +112,8 @@ If the source rejects a body batch with HTTP 413, the follower retries the same 
 
 When a source supports body digests, the follower fetches the Markdown once and checks the captured revision, content digest, and cursor in a separate metadata request. The existing pre-signing source check still runs. Older sources continue through the two-body verification path.
 
+On retry, the follower can reuse a body retained in its source-bound SQLite store. The source must confirm its current availability, exact revision, and digest before the follower uses the cached bytes. A changed revision returns a new body and proceeds through the same verification. If an older source omits a body without a digest, the follower fetches the full body before completing historical verification.
+
 Concurrent publication workers can share a digest check or a final metadata check when they use the same source, grant, local state, transport, and witness cursor. The follower waits up to 40 ms for matching checks and sends up to 64 distinct IDs. When a batch yields no publishable notes, ready proofs finish before that worker pulls another batch. The follower verifies the exact requested set and each note receives only its own proof rows. A merged request rejected with HTTP 413 can retry its original smaller checks.
 
 ## Install the standalone receiver
@@ -170,6 +172,8 @@ Use `npm run test:portable-signed-service-repair` to replace two acknowledged wi
 Use `npm run test:portable-signed-batch-delivery` to restore 205 checkpoint rows and test interrupted acknowledgments, durable retry deadlines, and ready delivery during upstream stalls.
 
 Use `npm run test:portable-source-pacing` to check that a Worker rate limit survives a publisher restart, allows a ready checkpoint to deliver during the pause, and leaves pending publications available to resume.
+
+Use `npm run test:portable-publication-capture-reuse` to verify that captured bodies survive a quota pause and reopen. The trial checks which bodies the source returns again and verifies the final signed witness revisions.
 
 Use `npm run test:portable-publication-batch` to verify 192 corrections under a source quota and an edit that arrives during publication. The trial counts body reads, shared metadata checks, and signed witness commitments. The affected note stays pending until it can be published at its current revision. Add `-- --near-limit 192` to exercise Markdown bodies near the record size limit.
 
