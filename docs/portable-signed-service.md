@@ -161,6 +161,8 @@ The receiver saves HTTP 429 and 503 retry deadlines in its SQLite file. It accep
 
 The standalone receiver checks upstream proofs outside SQLite write transactions. It commits authenticated observations in short writes and checks for concurrent store changes before returning a copy. A conflicting operation can retry once within its original time budget. Enrollment saves the exact requested IDs and membership before contacting the issuer. If the reply is interrupted, the next invocation can repair that enrollment on the same subscription before extending it.
 
+An unchanged pull recall can finish during another copy's update when the receiver confirms its signed copy, associated issuer and witness observations, and publisher sources still agree. It saves the newest authenticated revision for each publisher endpoint, space, and source record. A correction learned through one copy can make another copy of the same source unavailable until the receiver verifies a current replacement. A publisher response that reports a source unavailable during verification can trigger a fresh check. Each returned copy still requires live verification. An older receiver's committed copy write triggers a conservative recheck when it shares the SQLite file with the newer receiver.
+
 Use explicit issuer, witness and publisher HTTPS URLs. Publisher URLs must match the receipt authorities exactly. The receiver verifies TLS certificates and hostnames and refuses redirects. If your services use a private CA, supply its PEM file with `NODE_EXTRA_CA_CERTS` when starting the adapter process. [Node.js certificate configuration](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
 
 ## Verify repeated corrections
@@ -182,6 +184,8 @@ Run `node scripts/portable-destination-refresh-trial.mjs` after `npm run build` 
 Run `node scripts/portable-destination-pacing-trial.mjs` after building to verify persisted cooldowns, independent healthy scopes and recovery after `Retry-After` expires.
 
 Run `node scripts/portable-destination-concurrency-trial.mjs` after building to verify recall from the same SQLite file during a held background proof. The trial checks that an older reply cannot reverse a verified correction and tests recovery after an enrollment reply is interrupted.
+
+Run `node scripts/portable-destination-receipt-concurrency-trial.mjs` after building to verify that unrelated corrections can land while a live proof is pending and that an observed source revision invalidates a stale derived copy even when the correction was installed through another copy.
 
 Run `npm run test:portable-signed-service-follow -- --adapter-command node --adapter-arg /path/to/your-adapter.mjs` to exercise source-driven corrections through your own adapter. The runner supplies disposable credentials and uses the [signed receiver protocol](./portability.md#test-a-signed-receiver-across-two-issuers).
 

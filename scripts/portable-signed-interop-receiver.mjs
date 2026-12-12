@@ -84,6 +84,14 @@ const schema = `
   CREATE TABLE IF NOT EXISTS recall_retry (scope TEXT PRIMARY KEY, retry_at INTEGER NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS witness_authority (slot INTEGER PRIMARY KEY, binding TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS copies (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL, signature TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS untracked_copy_writes (slot INTEGER PRIMARY KEY, generation INTEGER NOT NULL) STRICT;
+  INSERT OR IGNORE INTO untracked_copy_writes VALUES (1, 0);
+  ${['INSERT', 'UPDATE', 'DELETE'].map((action) => `CREATE TRIGGER IF NOT EXISTS count_copy_${action.toLowerCase()}
+    AFTER ${action} ON copies BEGIN UPDATE untracked_copy_writes SET generation = generation + 1 WHERE slot = 1; END;`).join('\n  ')}
+  CREATE TABLE IF NOT EXISTS publisher_observed (
+    authority TEXT NOT NULL, record_id TEXT NOT NULL, revision INTEGER NOT NULL, unavailable INTEGER NOT NULL,
+    PRIMARY KEY (authority, record_id)
+  ) STRICT, WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS observed (id TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS witness_observed (
     id TEXT PRIMARY KEY, revision INTEGER NOT NULL, commitment TEXT, conflict INTEGER NOT NULL DEFAULT 0 CHECK(conflict IN (0, 1))
@@ -843,7 +851,36 @@ async function verifyQuietOrigins(db, config, candidates) {
     matchesOriginStatus(statuses, candidate, requiresOriginCommitment(config, candidate))), complete }
 }
 
-async function publisherProof({ publishers, publisherHeads, signal }, key, space_id, ids, witnesses) {
+function rememberPublisher(db, authority, rows, verified, receipts) {
+  const proven = new Set(receipts.filter(({ witness }) => verified.has(witness)).map(({ record_id }) => record_id))
+  const write = db.prepare(`INSERT INTO publisher_observed AS previous VALUES (?, ?, ?, ?)
+    ON CONFLICT(authority, record_id) DO UPDATE SET revision = MAX(previous.revision, excluded.revision),
+      unavailable = previous.unavailable + excluded.unavailable
+    WHERE excluded.revision > previous.revision OR excluded.unavailable > 0`)
+  for (const id of proven) {
+    const row = rows.get(id)
+    const available = row.status === 'available'
+    write.run(authority, id, available ? row.revision : 0, Number(!available))
+  }
+}
+
+function publisherProofRows(proof, ids, witnesses) {
+  const rows = byId(proof.records, ids)
+  requireValue([...rows.values()].every((row) => !Object.hasOwn(row, 'record') &&
+    (row.status === 'unavailable' || (row.status === 'available' && revision(row.revision)))))
+  const requested = new Set(witnesses)
+  if (witnesses.length === 1) return { rows, verified: requested }
+  if (!Object.hasOwn(proof, 'verified_witnesses')) return undefined
+  requireValue(Array.isArray(proof.verified_witnesses) && proof.verified_witnesses.every((value) => requested.has(value)))
+  const verified = new Set(proof.verified_witnesses)
+  requireValue(verified.size === proof.verified_witnesses.length)
+  return { rows, verified }
+}
+
+async function publisherProof(db, { publishers, publisherHeads, signal, store }, key, receipts) {
+  const { space_id } = receipts[0]
+  const ids = [...new Set(receipts.map(({ record_id }) => record_id))]
+  const witnesses = [...new Set(receipts.map(({ witness }) => witness))]
   const host = publishers.get(key)
   requireValue(host)
   const id = randomUUID()
@@ -866,20 +903,18 @@ async function publisherProof({ publishers, publisherHeads, signal }, key, space
     (reply.result.isError === undefined || reply.result.isError === false))
   const proof = reply.result.structuredContent
   requireValue(object(proof) && text(proof.cursor, 128))
-  if (publisherHeads.has(key) && publisherHeads.get(key) !== proof.cursor) throw new SnapshotChanged()
-  if (!grouped) publisherHeads.set(key, proof.cursor)
-  const rows = byId(proof.records, ids)
-  requireValue([...rows.values()].every((row) => !Object.hasOwn(row, 'record') &&
-    (row.status === 'unavailable' || (row.status === 'available' && revision(row.revision)))))
-  let verified = new Set(witnesses)
-  if (grouped) {
-    if (!Object.hasOwn(proof, 'verified_witnesses')) return undefined
-    requireValue(Array.isArray(proof.verified_witnesses) && proof.verified_witnesses.every((value) => verified.has(value)))
-    verified = new Set(proof.verified_witnesses)
-    requireValue(verified.size === proof.verified_witnesses.length)
+  const changed = publisherHeads.has(key) && publisherHeads.get(key) !== proof.cursor
+  let result
+  try {
+    result = publisherProofRows(proof, ids, witnesses)
+  } catch (error) {
+    if (changed) throw new SnapshotChanged()
+    throw error
   }
-  if (grouped) publisherHeads.set(key, proof.cursor)
-  return { rows, verified }
+  if (result?.verified.size) store.observe(() => rememberPublisher(db, key, result.rows, result.verified, receipts))
+  if (changed) throw new SnapshotChanged()
+  if (result) publisherHeads.set(key, proof.cursor)
+  return result
 }
 
 function publisherMatches({ rows, verified }, receipts) {
@@ -905,7 +940,7 @@ function* publisherBatches(entries) {
   if (group.length) yield group
 }
 
-async function verifyQuietPublishers(config, candidates) {
+async function verifyQuietPublishers(db, config, candidates) {
   const scopes = new Map()
   for (const candidate of candidates) {
     for (const [key, receipts] of Map.groupBy(candidate.receipts, ({ endpoint, space_id }) => authorityKey(endpoint, space_id))) {
@@ -917,16 +952,12 @@ async function verifyQuietPublishers(config, candidates) {
   const verified = new Set(candidates)
   let complete = true
   async function checkGroup(key, group) {
-    const [{ space_id }] = group[0].receipts
-    const ids = [...new Set(group.flatMap(({ receipts }) => receipts.map(({ record_id }) => record_id)))]
-    const witnesses = [...new Set(group.map(({ receipts }) => receipts[0].witness))]
     try {
-      const proof = await publisherProof(config, key, space_id, ids, witnesses)
+      const proof = await publisherProof(db, config, key, group.flatMap(({ receipts }) => receipts))
       if (proof) {
         for (const { candidate, receipts } of group) if (!publisherMatches(proof, receipts)) verified.delete(candidate)
         return
       }
-      requireValue(witnesses.length > 1)
       for (const entries of Map.groupBy(group, ({ receipts }) => receipts[0].witness).values()) {
         await checkGroup(key, entries)
       }
@@ -944,11 +975,10 @@ async function verifyQuietPublishers(config, candidates) {
   return { verified, complete }
 }
 
-async function livePublishers(config, candidate) {
+async function livePublishers(db, config, candidate) {
   const groups = Map.groupBy(candidate.receipts, ({ endpoint, space_id }) => authorityKey(endpoint, space_id))
   const checks = [...groups].map(async ([key, receipts]) => {
-    const [{ space_id, witness }] = receipts
-    const proof = await publisherProof(config, key, space_id, receipts.map(({ record_id }) => record_id), [witness])
+    const proof = await publisherProof(db, config, key, receipts)
     return publisherMatches(proof, receipts)
   })
   const outcomes = await Promise.allSettled(checks)
@@ -961,7 +991,7 @@ async function livePublishers(config, candidate) {
 
 async function verifyLive(db, config, candidate) {
   return knownCurrent(db, candidate) && await liveOrigin(db, config, candidate) &&
-    await livePublishers(config, candidate)
+    await livePublishers(db, config, candidate)
 }
 
 function* savedCopies(db, { ids, issuer, secrets }) {
@@ -985,6 +1015,9 @@ function hasNewerRoot(db, { witness, quorum }, { id, revision }) {
 
 function stillAdmitted(db, { witness, quorum }, candidate) {
   if (!knownCurrent(db, candidate) || ((witness || quorum) && !knownWitnessCurrent(db, candidate))) return false
+  const source = db.prepare('SELECT revision FROM publisher_observed WHERE authority = ? AND record_id = ?')
+  if (!candidate.receipts.every(({ endpoint, space_id, record_id, revision }) =>
+    source.get(authorityKey(endpoint, space_id), record_id)?.revision === revision)) return false
   if (!quorum) return true
   const read = db.prepare('SELECT revision, commitment, conflict FROM quorum_observed WHERE member_key = ? AND id = ?')
   return quorum.members.filter((member) => candidate.origins.every((reference) =>
@@ -1002,9 +1035,10 @@ async function admitCopy(db, config, candidate) {
     !await verifyLive(db, config, candidate)) return { records: [], complete: true }
   return config.store.write(() => {
     if (!stillAdmitted(db, config, candidate)) return { records: [], complete: false }
-    db.prepare(`INSERT INTO copies VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
+    const { changes } = db.prepare(`INSERT INTO copies VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
       payload = excluded.payload, signature = excluded.signature WHERE excluded.revision > copies.revision`).run(
       id, revision, candidate.bundle.payload, candidate.bundle.signature)
+    if (changes) db.exec('UPDATE untracked_copy_writes SET generation = generation - 1 WHERE slot = 1')
     return { records: [candidate.record], complete: true }
   })
 }
@@ -1029,6 +1063,65 @@ async function pullCopy(db, config, { id, revision }) {
   return result.records.length ? candidate : undefined
 }
 
+const quietRecallProof = Symbol()
+
+function quietDependencyState(db, { witness, quorum }, { originIds, sourceIds }) {
+  const observed = db.prepare('SELECT revision FROM observed WHERE id = ?')
+  const aggregate = witness || quorum
+    ? db.prepare('SELECT revision, commitment, conflict FROM witness_observed WHERE id = ?')
+    : undefined
+  const members = quorum?.members.map((member) => quorumMemberKey(quorum, member)) ?? []
+  const memberProof = quorum
+    ? db.prepare('SELECT revision, commitment, conflict FROM quorum_observed WHERE member_key = ? AND id = ?')
+    : undefined
+  const source = db.prepare('SELECT unavailable FROM publisher_observed WHERE authority = ? AND record_id = ?')
+  return JSON.stringify({
+    untrackedCopies: db.prepare('SELECT generation FROM untracked_copy_writes WHERE slot = 1').get().generation,
+    origins: originIds.map((id) => [observed.get(id), aggregate?.get(id), ...members.map((key) => memberProof.get(key, id))]),
+    sources: sourceIds.map(([authority, id]) => source.get(authority, id)?.unavailable ?? 0),
+  })
+}
+
+function captureQuietProof(db, config, candidates) {
+  if (!candidates.length || candidates.length !== config.ids.length) return undefined
+  const { subscription, membership, pending } = currentScope(db)
+  if (!membership || pending) return undefined
+  config.store.assertCurrent()
+  const sources = new Map()
+  for (const candidate of candidates) {
+    for (const { endpoint, space_id, record_id } of candidate.receipts) {
+      const key = [authorityKey(endpoint, space_id), record_id]
+      sources.set(JSON.stringify(key), key)
+    }
+  }
+  const proof = {
+    subscription, membership, candidates: new Set(candidates),
+    schemaVersion: db.prepare('PRAGMA schema_version').get().schema_version,
+    originIds: [...new Set(candidates.flatMap(({ origins }) => origins.map(({ id }) => id)))],
+    sourceIds: [...sources.values()],
+  }
+  proof.state = quietDependencyState(db, config, proof)
+  config.store.assertCurrent()
+  return proof
+}
+
+function stillCurrentQuietResult(db, config, proof) {
+  const { subscription, membership, pending } = currentScope(db)
+  const { witness, quorum, issuer, pacing } = config
+  if (config.signal.aborted || pending || subscription !== proof.subscription || membership !== proof.membership ||
+    proof.schemaVersion !== db.prepare('PRAGMA schema_version').get().schema_version || pacing.paused(issuer.scope) ||
+    (quorum?.members ?? (witness ? [witness] : [])).some(({ scope }) => pacing.paused(scope))) return false
+  if (quietDependencyState(db, config, proof) !== proof.state) return false
+  const saved = db.prepare('SELECT payload, signature, revision FROM copies WHERE id = ?')
+  const watched = db.prepare('SELECT 1 FROM targets WHERE id = ? AND subscription = ?')
+  return proof.originIds.every((id) => watched.get(id, subscription)) &&
+    [...proof.candidates].every((candidate) => {
+      const row = saved.get(candidate.record.id)
+      return row?.revision === candidate.record.revision && row.payload === candidate.bundle.payload &&
+        row.signature === candidate.bundle.signature && !candidateDeferred(config, candidate) && stillAdmitted(db, config, candidate)
+    })
+}
+
 async function recallAndPull(db, config) {
   const copies = [...savedCopies(db, config)]
   if (!copies.length) return { records: [], complete: true }
@@ -1041,7 +1134,8 @@ async function recallAndPull(db, config) {
   if (!await prepareRecallScope(db, config) || !await drain(db, config)) return { records: [], complete: false }
   const quiet = agreement.candidates.filter((copy) => !hasNewerRoot(db, config, copy.record) && knownCurrent(db, copy))
   const origins = await verifyQuietOrigins(db, config, quiet)
-  const publishers = await verifyQuietPublishers(config, origins.verified)
+  const proof = captureQuietProof(db, config, origins.verified)
+  const publishers = await verifyQuietPublishers(db, config, origins.verified)
   const missing = new Set(agreement.missing)
   const retained = []
   let complete = ready.length === copies.length && origins.complete && publishers.complete
@@ -1063,7 +1157,11 @@ async function recallAndPull(db, config) {
     }
   }
   const current = retained.filter((candidate) => stillAdmitted(db, config, candidate))
-  return { records: current.map(({ record }) => record), complete: complete && current.length === retained.length }
+  const result = { records: current.map(({ record }) => record), complete: complete && current.length === retained.length }
+  if (proof && result.complete && current.length === config.ids.length && current.every((candidate) => proof.candidates.has(candidate))) {
+    result[quietRecallProof] = proof
+  }
+  return result
 }
 
 async function scopedOperation(db, config) {
@@ -1268,7 +1366,13 @@ async function execute(input, ids, secrets, storeRoot) {
       for (const target of [issuer, ...publishers.values(), ...witnesses]) target.store = store
       try {
         const result = await scopedOperation(db, config)
-        return store.write(() => result)
+        try {
+          return store.write(() => result)
+        } catch (error) {
+          const proof = result[quietRecallProof]
+          if (!(error instanceof StoreChanged) || !proof || !store.observe(() => stillCurrentQuietResult(db, config, proof))) throw error
+          return result
+        }
       } catch (error) {
         if (!(error instanceof StoreChanged)) throw error
       }
