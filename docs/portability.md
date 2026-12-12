@@ -40,6 +40,8 @@ On `import`, use `check_memory_revisions` with empty `known_revisions` and persi
 
 The default trial runs without model accounts. Pass `--codex-home /path/to/clean-authenticated-codex-profile` to test both Codex and Claude Code, or select one with `--live-agent codex` or `--live-agent claude`. Install and authenticate each selected agent. For Codex, supply the clean profile path. The agents use fresh sessions and separate receiving stores. Each response must give the right advice per version and the verification code unique to the revision it actually read.
 
+With Git and Python 3 installed, run `python3 -B scripts/portable-git-publisher-trial.py` or use `python` on Windows. The trial reads Markdown from real commits in a disposable Git repository and exposes the revision check through authenticated loopback HTTP. The same Python receiver imports once and reopens its store through both source corrections. The fixture also checks an unrelated commit, a rewound or missing ref, and a failed publisher request. It controls the repository's first-parent history and prints the path to its evidence JSON.
+
 ### Refresh local search from changes
 
 Call `read_memory_changes` with `space_id` to capture a checkpoint before importing copies. Pass that checkpoint as `after` to read change notices. Pass an explicit `null` to start at the beginning of the retained journal. A page contains `changes`, `cursor`, `through`, and `has_more`. When `has_more` is true, continue with the returned `cursor` as `after` and the same `through`. Treat cursor values as opaque. Each notice gives the `record_id` and `revision` of an event in the authorized space. A record may appear more than once. The feed includes metadata for archives and deletions.

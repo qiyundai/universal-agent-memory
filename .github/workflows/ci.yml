@@ -28,6 +28,8 @@ jobs:
       - run: npm test
       - name: Verify two corrections through an independent receiver
         run: node scripts/portable-interop-trial.mjs
+      - name: Verify two Markdown corrections from a Git publisher
+        run: python3 -B scripts/portable-git-publisher-trial.py
       - name: Verify correction delivery through separate signed services
         run: node scripts/portable-signed-service-trial.mjs
       - name: Verify correction delivery through trusted HTTPS endpoints
@@ -42,7 +44,7 @@ jobs:
         run: node scripts/portable-destination-pacing-trial.mjs
       - name: Verify foreground recall during destination refresh and interrupted enrollment
         run: node scripts/portable-destination-concurrency-trial.mjs
-      - name: Verify concurrent recalls with independent and shared publisher sources
+      - name: Verify witness, issuer, and source checks during concurrent corrections
         run: node scripts/portable-destination-receipt-concurrency-trial.mjs
       - name: Verify quiet witness restoration with selective checkpoint replay
         run: node scripts/portable-signed-service-trial.mjs --https --pull --follow --repair
