@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { issuerFingerprint } from './portable-attestations.mjs'
+import { PortableReceiver } from './portable-receiver.mjs'
 import { signRevisionCheckpoint, verifyRevisionCheckpoint } from './portable-revision-proof.mjs'
 import { retryDeadline } from './portable-retry-after.mjs'
 import { publishPortableNote, publishPortableNotes } from './portable-signed-publisher.mjs'
@@ -627,6 +628,8 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
     const availableWorkers = createPublicationReceiver ? maxPublicationWorkers : 1
     const batchSize = batchPublications ? Math.min(maxPublicationRecords, Math.ceil(jobs.length / availableWorkers)) : 1
     const workers = Math.min(Math.ceil(jobs.length / batchSize), availableWorkers)
+    const withPublicationChecks = batchPublications && workers > 1
+      ? PortableReceiver.coalescePublicationChecks(receiver, signal) : undefined
     const grouped = Map.groupBy(jobs, ({ correction_pending }) => correction_pending)
     const queues = [0, 1].map((lane) => ({ jobs: grouped.get(lane) ?? [], position: 0 }))
     const publish = async () => {
@@ -639,8 +642,10 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
         if (!batch.length) continue
         let results
         try {
-          if (batchPublications) results = await publishPortableNotes(publisher, batch.map(({ source_id }) => source_id), issuing)
-          else {
+          if (batchPublications) {
+            const publishBatch = () => publishPortableNotes(publisher, batch.map(({ source_id }) => source_id), issuing)
+            results = withPublicationChecks ? await withPublicationChecks(publisher, publishBatch) : await publishBatch()
+          } else {
             const [{ source_id }] = batch
             results = new Map([[source_id, await publishPortableNote(publisher, source_id, issuing)]])
           }

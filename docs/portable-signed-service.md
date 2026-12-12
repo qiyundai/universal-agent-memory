@@ -112,6 +112,8 @@ If the source rejects a body batch with HTTP 413, the follower retries the same 
 
 When a source supports body digests, the follower fetches the Markdown once and checks the captured revision, content digest, and cursor in a separate metadata request. The existing pre-signing source check still runs. Older sources continue through the two-body verification path.
 
+Concurrent publication workers can share a digest check or a final metadata check when they use the same source, grant, local state, transport, and witness cursor. The follower waits up to 40 ms for matching checks and sends up to 64 distinct IDs. It verifies the exact requested set and each note receives only its own proof rows. A merged request rejected with HTTP 413 can retry its original smaller checks.
+
 ## Install the standalone receiver
 
 Download `portable-signed-receiver` from the Artifacts section of a successful Core CI run. The archive contains the receiver module and its license. The module runs with Node.js 26.14.0, the version used by Core CI. It has no npm dependencies. [GitHub artifact downloads](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
@@ -169,7 +171,7 @@ Use `npm run test:portable-signed-batch-delivery` to restore 205 checkpoint rows
 
 Use `npm run test:portable-source-pacing` to check that a Worker rate limit survives a publisher restart, allows a ready checkpoint to deliver during the pause, and leaves pending publications available to resume.
 
-Use `npm run test:portable-publication-batch` to verify 100 corrections under a source quota and an edit that arrives during publication. The trial counts source requests and body reads, checks signed witness commitments, and verifies that the affected note stays pending until it can be published at its current revision.
+Use `npm run test:portable-publication-batch` to verify 192 corrections under a source quota and an edit that arrives during publication. The trial counts body reads, shared metadata checks, and signed witness commitments. The affected note stays pending until it can be published at its current revision. Add `-- --near-limit 192` to exercise Markdown bodies near the record size limit.
 
 Use `npm run test:portable-publication-fairness` to verify delivery past an unavailable queue prefix and check reservation expiry and stale results across concurrent runs.
 

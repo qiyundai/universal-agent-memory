@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
@@ -5,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { issuerFingerprint } from './portable-attestations.mjs'
 import { PortableDerivations } from './portable-derivations.mjs'
+import { collectPublicationChecks, maxPublicationCheckRecords } from './portable-publication-checks.mjs'
 import { retryDeadline } from './portable-retry-after.mjs'
 import { normalizeRevisionWitnesses } from './portable-witness-agreement.mjs'
 import { epochWitnessPolicy } from './portable-witness-epochs.mjs'
@@ -18,6 +20,7 @@ const deferredBodyBatchSize = 8
 const stagedCheckBytes = 192 * 1024
 const maxChangePages = 256
 const activeStatuses = new Set(['active', 'approved'])
+const publicationCheckScope = new AsyncLocalStorage()
 const receiverSchema = `
   CREATE TABLE IF NOT EXISTS receiver_source (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -337,6 +340,27 @@ export class PortableReceiver {
     return result
   }
 
+  static coalescePublicationChecks(anchor, signal) {
+    const native = (receiver) => receiver instanceof PortableReceiver && #endpoint in receiver &&
+      Object.getPrototypeOf(receiver) === PortableReceiver.prototype &&
+      receiver.sourceRetryAt === PortableReceiver.prototype.sourceRetryAt
+    if (!native(anchor)) return undefined
+    const check = collectPublicationChecks(signal,
+      (ids, witness, kind, signal) => anchor.#readPublicationCheck(ids, witness, kind, signal))
+    return (receiver, publish) => {
+      if (!native(receiver) || receiver.#endpoint !== anchor.#endpoint ||
+        receiver.#spaceId !== anchor.#spaceId || receiver.#token !== anchor.#token || receiver.#file !== anchor.#file ||
+        receiver.#paceSource !== anchor.#paceSource || receiver.#fetch !== anchor.#fetch) return publish()
+      return publicationCheckScope.run({ receiver, check, digestVerifiedIds: new Set() }, publish)
+    }
+  }
+
+  #publicationScope(ids, witness) {
+    const scope = publicationCheckScope.getStore()
+    return scope?.receiver === this && typeof witness === 'string' && validCursor(witness) &&
+      ids.length <= maxPublicationCheckRecords ? scope : undefined
+  }
+
   #database(action) {
     mkdirSync(dirname(this.#file), { recursive: true })
     try {
@@ -418,14 +442,15 @@ export class PortableReceiver {
     return this.#database((db) => db.prepare('SELECT retry_at FROM receiver_source_pacing WHERE singleton = 1').get()?.retry_at ?? 0)
   }
 
-  async #call(name, args) {
-    if (this.sourceRetryAt() > Date.now()) return { reason: 'source_unavailable' }
+  async #call(name, args, signal) {
+    if (signal?.aborted || this.sourceRetryAt() > Date.now()) return { reason: 'source_unavailable' }
     const id = randomUUID()
+    const timeout = AbortSignal.timeout(5000)
     let response
     let body
     try {
       response = await this.#fetch(this.#endpoint, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+        method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         headers: {
           Authorization: `Bearer ${this.#token}`,
           'Content-Type': 'application/json',
@@ -453,6 +478,10 @@ export class PortableReceiver {
         void response.body?.cancel().catch(() => {})
       }
       return { reason: 'source_unavailable', rejectedArguments: response.status === 400 }
+    }
+    if (signal?.aborted) {
+      void response.body?.cancel().catch(() => {})
+      return { reason: 'source_unavailable' }
     }
     try {
       body = await response.text()
@@ -484,12 +513,34 @@ export class PortableReceiver {
     }
   }
 
+  async #readPublicationCheck(ids, witness, kind, signal) {
+    const digests = kind === 'digest'
+    const { payload, payloadTooLarge } = await this.#call('check_memory_revisions', {
+      space_id: this.#spaceId, record_ids: ids, include_cursor: true, witness,
+      ...(digests ? { include_body_digests: true } : {}),
+    }, signal)
+    if (payloadTooLarge) return { payloadTooLarge }
+    const checks = checkedRevisions(payload, ids)
+    if (!checks || !payload.cursor || !validRevisionWitness(checks, payload.cursor, witness) ||
+      (digests ? payload.includes_body_digests !== true : Object.hasOwn(payload, 'includes_body_digests')) ||
+      Object.hasOwn(payload, 'verified_witnesses')) return undefined
+    const rows = new Map()
+    for (const [id, { status, revision, record, body_digest }] of checks) {
+      if (record !== undefined || (!digests && body_digest !== undefined)) continue
+      const validDigest = digests && status === 'available' && typeof body_digest === 'string' && /^[A-Za-z0-9_-]{43}$/u.test(body_digest)
+      rows.set(id, { record_id: id, status, ...(status === 'available' ? { revision } : {}),
+        ...(validDigest ? { body_digest } : {}) })
+    }
+    return { cursor: payload.cursor, rows }
+  }
+
   async #checkDerivedInputs(ids, witness) {
     const multiple = Array.isArray(witness)
-    const { payload, rejectedArguments } = await this.#call('check_memory_revisions', {
-      space_id: this.#spaceId, record_ids: ids, include_cursor: true,
-      ...(multiple ? { witnesses: witness } : { witness }),
-    })
+    const scope = this.#publicationScope(ids, witness)
+    const canShare = scope?.exporting && ids.every((id) => scope.digestVerifiedIds.has(id))
+    const { payload, rejectedArguments } = canShare ? await scope.check(ids, witness, 'status') ?? {}
+      : await this.#call('check_memory_revisions', { space_id: this.#spaceId, record_ids: ids, include_cursor: true,
+        ...(multiple ? { witnesses: witness } : { witness }) })
     if (multiple && rejectedArguments) return { unsupported: true }
     const checks = checkedRevisions(payload, ids)
     if (!checks || !validRevisionWitness(checks, payload.cursor, witness) || !payload.cursor ||
@@ -505,9 +556,10 @@ export class PortableReceiver {
 
   async #verifyPublicationBodies(records, witness, digests) {
     const ids = records.map(({ id }) => id)
-    const { payload } = await this.#call('check_memory_revisions', {
-      space_id: this.#spaceId, record_ids: ids, include_cursor: true, witness, include_body_digests: true,
-    })
+    const scope = this.#publicationScope(ids, witness)
+    const { payload } = scope ? await scope.check(ids, witness, 'digest') ?? {}
+      : await this.#call('check_memory_revisions', { space_id: this.#spaceId, record_ids: ids,
+        include_cursor: true, witness, include_body_digests: true })
     const checks = checkedRevisions(payload, ids)
     if (!checks || payload.includes_body_digests !== true || !payload.cursor ||
       !validRevisionWitness(checks, payload.cursor, witness)) return undefined
@@ -515,7 +567,10 @@ export class PortableReceiver {
     for (const { id, revision } of records) {
       const row = checks.get(id)
       if (row.status === 'available' && row.record === undefined && row.revision === revision &&
-        row.body_digest === digests.get(id)) revisions.set(id, revision)
+        row.body_digest === digests.get(id)) {
+        revisions.set(id, revision)
+        scope?.digestVerifiedIds.add(id)
+      }
     }
     return { revisions, witness: payload.cursor }
   }
@@ -1005,7 +1060,10 @@ export class PortableReceiver {
   }
 
   exportDerivedBatch(ids, options) {
-    return this.#derivations.exportDerivedBatch(recordIdsForRequest(ids), options)
+    const validated = recordIdsForRequest(ids)
+    const scope = publicationCheckScope.getStore()
+    if (scope?.receiver !== this) return this.#derivations.exportDerivedBatch(validated, options)
+    return publicationCheckScope.run({ ...scope, exporting: true }, () => this.#derivations.exportDerivedBatch(validated, options))
   }
 
   savePublishedBundle(bundle, signer) {

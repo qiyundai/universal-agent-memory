@@ -15,15 +15,22 @@ import { openRevisionWitnessService } from './portable-signed-service.mjs'
 import { callPortablePublisher, openPortablePublisher } from './portable-trial-fixture.mjs'
 
 const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.generated/build' }, baseline: { type: 'boolean' },
-  'cap-four': { type: 'boolean' }, 'before-digests': { type: 'boolean' } } })
-const controls = [values.baseline, values['cap-four'], values['before-digests']].filter(Boolean)
+  'cap-four': { type: 'boolean' }, 'before-digests': { type: 'boolean' }, 'before-coalescing': { type: 'boolean' },
+  'near-limit': { type: 'string' } } })
+const controls = [values.baseline, values['cap-four'], values['before-digests'], values['before-coalescing']].filter(Boolean)
 assert.ok(controls.length <= 1, 'Choose one control.')
-const digestTrial = controls.length === 0
+const coalescingTrial = controls.length === 0
+const digestTrial = coalescingTrial || values['before-coalescing']
+const nearLimit = values['near-limit'] !== undefined
+const nearLimitCount = nearLimit ? Number(values['near-limit']) : undefined
+assert.ok(!nearLimit || ((coalescingTrial || values['before-coalescing']) && [160, 192].includes(nearLimitCount)),
+  'Choose 160 or 192 notes for the near-limit comparison.')
 const raceNoteCount = 64
-const noteCount = values.baseline || values['cap-four'] ? raceNoteCount : 100
+const noteCount = values.baseline || values['cap-four'] ? raceNoteCount : values['before-digests'] ? 100 : nearLimitCount ?? 192
 const sliceSize = 16
+const metadataUnionLimit = 64
 const sourceQuota = values.baseline ? 1200 : 30
-const markdownPadding = values.baseline ? '' : '確'.repeat(23_950)
+const markdownPadding = values.baseline ? '' : '確'.repeat(nearLimit || values['cap-four'] || values['before-digests'] ? 23_950 : 256)
 const predecessorRevisionChecks = 256
 const issuer = 'publication-batch-trial'
 const signing = { issuer, ...generateKeyPairSync('ed25519') }
@@ -107,41 +114,42 @@ function verifySourceDigests(payload, args, metadataOnly) {
   }
 }
 
+async function sourceFetch(url, options) {
+  const { params: { name, arguments: args } } = JSON.parse(options.body)
+  const stage = phase
+  const headers = new Headers(options.headers)
+  const address = stage === 'correction' ? '192.0.2.200' : '198.51.100.' + (1 + Math.floor(setupReads++ / 20))
+  headers.set('CF-Connecting-IP', address)
+  const response = await publisher.worker.fetch(url, { ...options, headers })
+  const feed = name === 'read_memory_changes' || name === 'read_memory_change_groups'
+  const revisionCheck = name === 'check_memory_revisions' && (stage === 'correction' || stage === 'race')
+  const metadataOnly = !Object.hasOwn(args, 'known_revisions')
+  const reply = response.ok && (feed || revisionCheck) ? await sourceReply(response) : undefined
+  const payload = reply?.payload
+  const announced = payload?.groups?.flatMap(({ changes }) => changes ?? []) ?? payload?.changes ?? []
+  const bodies = revisionCheck ? payload?.records?.flatMap(({ record }) => record ? [record.id] : []) ?? [] : []
+  const digestCheck = name === 'check_memory_revisions' && metadataOnly && args.include_body_digests === true
+  const replyBytes = revisionCheck && !metadataOnly ? reply?.bytes ?? 0 : 0
+  requests.push({ phase: stage, tool: name, status: response.status, ids: args.record_ids?.length ?? 0,
+    metadataOnly, digestCheck, bodies, feed, announced, replyBytes, latest: payload?.latest_per_record === true })
+  if (digestTrial && revisionCheck && args.include_body_digests === true && response.ok) {
+    verifySourceDigests(payload, args, metadataOnly)
+  }
+  if (race && !race.edited && !race.editing && name === 'check_memory_revisions' && response.status === 200 &&
+    args.include_cursor === true && !metadataOnly && args.record_ids?.includes(race.note.id) && args.record_ids.length > 1) {
+    const captured = payload.records.find(({ record_id }) => record_id === race.note.id)?.record
+    if (captured?.revision === race.note.revision) {
+      assert.equal(captured.markdown, race.note.markdown)
+      race.editing = true
+      race.captureIds = [...args.record_ids]
+      race.edited = await edit(race.note, 'The fourth source revision arrived before the captured batch could commit.')
+    }
+  }
+  return response
+}
+
 function createReceiver() {
-  return new PortableReceiver({ ...source, file: issuerFile, token: fixture.clients.reader.token, paceSource: true,
-    async fetch(url, options) {
-      const { params: { name, arguments: args } } = JSON.parse(options.body)
-      const stage = phase
-      const headers = new Headers(options.headers)
-      const address = stage === 'correction' ? '192.0.2.200' : '198.51.100.' + (1 + Math.floor(setupReads++ / 20))
-      headers.set('CF-Connecting-IP', address)
-      const response = await publisher.worker.fetch(url, { ...options, headers })
-      const feed = name === 'read_memory_changes' || name === 'read_memory_change_groups'
-      const revisionCheck = name === 'check_memory_revisions' && (stage === 'correction' || stage === 'race')
-      const metadataOnly = !Object.hasOwn(args, 'known_revisions')
-      const reply = response.ok && (feed || revisionCheck) ? await sourceReply(response) : undefined
-      const payload = reply?.payload
-      const announced = payload?.groups?.flatMap(({ changes }) => changes ?? []) ?? payload?.changes ?? []
-      const bodies = revisionCheck ? payload?.records?.flatMap(({ record }) => record ? [record.id] : []) ?? [] : []
-      const digestCheck = name === 'check_memory_revisions' && metadataOnly && args.include_body_digests === true
-      const replyBytes = revisionCheck && !metadataOnly ? reply?.bytes ?? 0 : 0
-      requests.push({ phase: stage, tool: name, status: response.status, ids: args.record_ids?.length ?? 0,
-        metadataOnly, digestCheck, bodies, feed, announced, replyBytes, latest: payload?.latest_per_record === true })
-      if (digestTrial && revisionCheck && args.include_body_digests === true && response.ok) {
-        verifySourceDigests(payload, args, metadataOnly)
-      }
-      if (race && !race.edited && !race.editing && name === 'check_memory_revisions' && response.status === 200 &&
-        args.include_cursor === true && !metadataOnly && args.record_ids?.includes(race.note.id) && args.record_ids.length > 1) {
-        const captured = payload.records.find(({ record_id }) => record_id === race.note.id)?.record
-        if (!race.editing && !race.edited && captured?.revision === race.note.revision) {
-          assert.equal(captured.markdown, race.note.markdown)
-          race.editing = true
-          race.captureIds = [...args.record_ids]
-          race.edited = await edit(race.note, 'The fourth source revision arrived before the captured batch could commit.')
-        }
-      }
-      return response
-    } })
+  return new PortableReceiver({ ...source, file: issuerFile, token: fixture.clients.reader.token, paceSource: true, fetch: sourceFetch })
 }
 
 function requestSummary(name, allowRateLimit = false) {
@@ -156,9 +164,18 @@ function requestSummary(name, allowRateLimit = false) {
     announced: new Set(rows.flatMap(({ announced }) => announced)).size,
     revisionChecks: checks.length, singleIdChecks: checks.filter(({ ids }) => ids === 1).length,
     maxIdsPerCheck: Math.max(0, ...checks.map(({ ids }) => ids)), metadataOnlyChecks: checks.filter(({ metadataOnly }) => metadataOnly).length,
-    bodyChecks: checks.filter(({ metadataOnly }) => !metadataOnly).length, digestChecks: checks.filter(({ digestCheck }) => digestCheck).length,
+    bodyWidths: checks.filter(({ metadataOnly }) => !metadataOnly).map(({ ids }) => ids),
+    digestWidths: checks.filter(({ digestCheck }) => digestCheck).map(({ ids }) => ids),
+    exportWidths: checks.filter(({ metadataOnly, digestCheck }) => metadataOnly && !digestCheck).map(({ ids }) => ids),
     ...(measuredBodyReplies ? { bodyRecords: bodies.length, distinctBodyRecords: new Set(bodies).size,
       maxBodyReplyBytes: Math.max(0, ...checks.map(({ replyBytes }) => replyBytes)) } : {}) }
+}
+
+function verifyMetadataCoverage(summary, captured, exported) {
+  for (const [widths, expected] of [[summary.digestWidths, captured], [summary.exportWidths, exported]]) {
+    assert.ok(widths.every((width) => width > 0 && width <= metadataUnionLimit))
+    assert.equal(widths.reduce((total, width) => total + width, 0), expected)
+  }
 }
 
 function query(file, sql, ...bindings) {
@@ -174,7 +191,7 @@ function publicationWork() {
   return new Map(query(publicationFile, 'SELECT * FROM publication_work').map((row) => [row.source_id, row]))
 }
 
-async function witnessFloors(recordIds) {
+async function readWitnessFloors(recordIds) {
   const nonce = randomBytes(16).toString('hex')
   const response = await fetch(new URL('/check', service.endpoint), { method: 'POST', redirect: 'error',
     signal: AbortSignal.timeout(5000), headers: { Authorization: `Bearer ${readToken}`, 'Content-Type': 'application/json' },
@@ -187,6 +204,14 @@ async function witnessFloors(recordIds) {
   assert.equal(proof.nonce, nonce)
   assert.deepEqual(proof.records.map(({ record_id }) => record_id), recordIds)
   return proof.records
+}
+
+async function witnessFloors(recordIds) {
+  const floors = []
+  for (let start = 0; start < recordIds.length; start += 100) {
+    floors.push(...await readWitnessFloors(recordIds.slice(start, start + 100)))
+  }
+  return floors
 }
 
 async function verifyPublications(notes) {
@@ -222,7 +247,7 @@ async function runBatchPhase() {
   const first = await reconciler.run()
   assert.equal(first.published, noteCount)
   assert.equal(first.pendingPublications, 0)
-  if (!values.baseline) {
+  if (first.pendingDeliveries === 0) {
     assert.equal(first.acknowledged, noteCount, 'The grouped publication did not deliver all checkpoints in one run.')
     assert.equal(first.pendingDeliveries, 0)
     return { first }
@@ -264,11 +289,10 @@ async function runStaleCohort(notes, previousFloors) {
   assert.deepEqual(await witnessFloors([before.record_id]), [before])
   const racedRequests = requestSummary('race')
   assert.equal(changedDigestObserved, true)
-  assert.equal(racedRequests.bodyChecks, 4)
+  assert.deepEqual(racedRequests.bodyWidths, Array(4).fill(sliceSize))
   assert.equal(racedRequests.bodyRecords, raceNoteCount)
   assert.equal(racedRequests.distinctBodyRecords, raceNoteCount)
-  assert.equal(racedRequests.digestChecks, 4)
-  assert.equal(racedRequests.revisionChecks, 12)
+  verifyMetadataCoverage(racedRequests, raceNoteCount, peers.length)
   phase = 'verify-stale'
   assert.equal(await createReceiver().readPublishedBundle(issuer, before.record_id, 0), null)
 
@@ -308,19 +332,20 @@ try {
   for (const [index, note] of notes.entries()) {
     correctedNotes.push(await edit(note, `Corrected synthetic Markdown for note ${index}.` + markdownPadding))
   }
-  const quotaControl = values['cap-four'] || values['before-digests']
-  if (quotaControl) {
+  const quotaControl = values['cap-four'] || values['before-digests'] || values['before-coalescing']
+  if (quotaControl || nearLimit) {
     const remaining = 60_000 - Date.now() % 60_000
     if (remaining <= 12_000) await delay(remaining + 250)
   }
   phase = 'correction'
   const started = performance.now()
-  const correction = quotaControl ? { first: await reconciler.run() } : await runBatchPhase()
+  const correction = values.baseline ? await runBatchPhase() : { first: await reconciler.run() }
   const elapsedMs = Math.round(performance.now() - started)
-  const correctionRequests = requestSummary('correction', quotaControl)
+  const correctionRequests = requestSummary('correction', !values.baseline)
   const correctedWork = publicationWork()
   const corrected = correctedNotes.filter(({ id }) => correctedWork.get(id).revision === 2)
   const correctedIds = new Set(corrected.map(({ id }) => id))
+  const nearLimitPartial = coalescingTrial && nearLimit && corrected.length < noteCount
   const correctedFloors = await verifyPublications(corrected)
   assert.deepEqual(correctedFloors.map(({ record_id, revision }) => ({ record_id, revision })),
     initialFloors.filter((_, index) => correctedIds.has(notes[index].id)).map(({ record_id }) => ({ record_id, revision: 2 })))
@@ -338,9 +363,16 @@ try {
     assert.equal(correctionRequests.revisionChecks, predecessorRevisionChecks)
     assert.equal(correctionRequests.singleIdChecks, predecessorRevisionChecks)
     assert.equal(correctionRequests.maxIdsPerCheck, 1)
-  } else if (quotaControl) {
-    assert.equal(correctionRequests.maxIdsPerCheck, values['cap-four'] ? 4 : sliceSize)
-    assert.equal(correctionRequests.digestChecks, 0)
+  } else if (quotaControl || nearLimitPartial) {
+    if (quotaControl) {
+      assert.equal(correctionRequests.maxIdsPerCheck, values['cap-four'] ? 4 : sliceSize)
+      if (values['before-coalescing']) assert.ok(correctionRequests.digestWidths.length > 0)
+      else assert.deepEqual(correctionRequests.digestWidths, [])
+    } else {
+      assert.ok(correctionRequests.bodyWidths.every((width) => width === sliceSize))
+      assert.ok([...correctionRequests.digestWidths, ...correctionRequests.exportWidths].every((width) =>
+        width > 0 && width <= metadataUnionLimit))
+    }
     assert.ok(correctionRequests.rateLimited > 0)
     assert.equal(correctionRequests.requests - correctionRequests.rateLimited, sourceQuota)
     assert.ok(corrected.length > 0 && corrected.length < noteCount)
@@ -350,31 +382,37 @@ try {
     const waiting = initialFloors.filter((_, index) => !correctedIds.has(notes[index].id))
     assert.deepEqual(await witnessFloors(waiting.map(({ record_id }) => record_id)), waiting)
   } else {
+    const result = correction.first
+    assert.equal(result.published, noteCount, JSON.stringify({ result, correctionRequests }))
+    assert.equal(result.acknowledged, noteCount)
+    assert.equal(result.pendingPublications, 0)
+    assert.equal(result.pendingDeliveries, 0)
+    assert.equal(correctionRequests.rateLimited, 0)
     const slices = Math.ceil(noteCount / sliceSize)
-    assert.equal(correctionRequests.revisionChecks, slices * 3)
-    assert.equal(correctionRequests.bodyChecks, slices)
+    assert.deepEqual(correctionRequests.bodyWidths, Array(slices).fill(sliceSize))
     assert.equal(correctionRequests.bodyRecords, noteCount)
     assert.equal(correctionRequests.distinctBodyRecords, noteCount)
-    assert.equal(correctionRequests.digestChecks, slices)
-    assert.equal(correctionRequests.metadataOnlyChecks, slices * 2)
-    assert.equal(correctionRequests.maxIdsPerCheck, sliceSize)
+    verifyMetadataCoverage(correctionRequests, noteCount, noteCount)
+    assert.ok(correctionRequests.digestWidths.some((width) => width > sliceSize))
+    assert.ok(correctionRequests.exportWidths.some((width) => width > sliceSize))
     assert.equal(correctionRequests.singleIdChecks, 0)
     assert.ok(correctionRequests.requests <= sourceQuota)
     assert.equal(corrected.length, noteCount)
     staleCohort = await runStaleCohort(correctedNotes.slice(0, raceNoteCount), correctedFloors.slice(0, raceNoteCount))
     phase = 'quiet'
-    const result = await reconciler.run()
+    const quietResult = await reconciler.run()
     const wire = requestSummary('quiet')
-    assert.equal(result.sourceComplete, true)
-    assert.equal(result.published, 0)
-    assert.equal(result.acknowledged, 0)
-    assert.equal(result.pendingDeliveries, 0)
+    assert.equal(quietResult.sourceComplete, true)
+    assert.equal(quietResult.published, 0)
+    assert.equal(quietResult.acknowledged, 0)
+    assert.equal(quietResult.pendingDeliveries, 0)
     assert.equal(wire.revisionChecks, 0)
-    quiet = { result, wire }
+    quiet = { result: quietResult, wire }
   }
 
   const evidence = { passed: true, scope: 'Disposable native Worker and SQLite witness, synthetic Markdown',
     baseline: Boolean(values.baseline), capFour: Boolean(values['cap-four']), beforeDigests: Boolean(values['before-digests']),
+    beforeCoalescing: Boolean(values['before-coalescing']), nearLimit,
     notes: noteCount, sourceQuota, initial, correction, elapsedMs,
     maxCorrectionMarkdownBytes: Math.max(...correctedNotes.map(({ markdown }) => Buffer.byteLength(markdown))),
     initialRequests: requestSummary('initial'), correctionRequests,
