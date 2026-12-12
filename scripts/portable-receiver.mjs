@@ -267,7 +267,11 @@ export class PortableReceiver {
       if (issuer.changes !== undefined && (typeof issuer.changes !== 'function' || !fingerprint)) {
         throw new TypeError('An issuer change reader needs a pinned Ed25519 public key and an authenticated journal reader.')
       }
-      return [name, { publicKey: issuer.publicKey, fingerprint, check: issuer.check.bind(issuer), changes: issuer.changes?.bind(issuer) }]
+      if (issuer.watch !== undefined && (typeof issuer.watch !== 'function' || !issuer.changes)) {
+        throw new TypeError('Scoped issuer enrollment needs an authenticated enrollment and journal reader.')
+      }
+      return [name, { publicKey: issuer.publicKey, fingerprint, check: issuer.check.bind(issuer), changes: issuer.changes?.bind(issuer),
+        watch: issuer.watch?.bind(issuer) }]
     }))
     this.#derivations = new PortableDerivations({
       database: (action) => this.#database(action),
@@ -816,8 +820,12 @@ export class PortableReceiver {
     return this.#derivations.checkExports(recordIdsForRequest(recordIds))
   }
 
-  readDerivedExportChanges(options) {
-    return this.#derivations.readExportChanges(options)
+  readDerivedExportChanges(options, authorization) {
+    return this.#derivations.readExportChanges(options, authorization)
+  }
+
+  watchDerivedExportChanges(options, authorization) {
+    return this.#derivations.watchExportChanges(options, authorization)
   }
 
   importDerived(attestation) {

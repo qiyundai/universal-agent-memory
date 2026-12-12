@@ -559,3 +559,152 @@ test('fences a delayed initial issuer page across reset and keeps same-name key 
   assert.equal(current.notSuperseded(db, originInputs), false)
   assert.equal(checkpoint.get(issuer, secondKey).cursor, 'different-key')
 })
+
+test('enrollment fences a stale import and recovers a restored membership at the same journal head', async (t) => {
+  const { directory, origin, originOptions, originPolicy, first, signing, issuers, render, openDestination } = await transferFixture(t)
+  const renderChild = async ({ readDerivedNote }) => `Scopeenrollmentmarker ${(await readDerivedNote(first.id)).markdown}`
+  const child = await origin.derive(artifact('scoped-child'), renderChild)
+  const unrelated = await origin.derive(artifact('unrelated-origin'), render())
+  const late = await origin.derive(artifact('late-origin'), render())
+  const racing = await origin.derive(artifact('racing-origin'), render())
+  const oldChild = await origin.exportDerived(child.id, signing)
+  const signedRacing = await origin.exportDerived(racing.id, signing)
+  const cached = new Map([first, child, late, racing].map((record) => [record.id, statusFor(record)]))
+  const principal = { principal: 'destination-fixture' }
+  let activeJournal = origin
+  let reviseDuringEnrollment = true
+  let holdRacingEnrollment = true
+  let revokeDuringEnrollment = false
+  let parent
+  const racingReady = Promise.withResolvers()
+  const releaseRacing = Promise.withResolvers()
+  const enrollments = []
+  const pages = []
+  const trusted = { trial: { publicKey: issuers.trial.publicKey, check: async (ids) => ids.map((id) => cached.get(id)),
+    watch: async (request) => {
+      if (reviseDuringEnrollment) {
+        reviseDuringEnrollment = false
+        parent = await origin.derive(artifact('handoff', first.id), render('\nUpdated during enrollment.'))
+      }
+      const reply = activeJournal.watchDerivedExportChanges(request, principal)
+      enrollments.push({ request, reply })
+      if (holdRacingEnrollment && request.record_ids.includes(racing.id)) {
+        holdRacingEnrollment = false
+        racingReady.resolve()
+        await releaseRacing.promise
+      }
+      if (revokeDuringEnrollment) {
+        await policy.database.prepare('UPDATE connections SET revoked_at = ? WHERE id = ?')
+          .bind(policy.fixture.now, policy.fixture.clients.codex.id).run()
+      }
+      return reply
+    },
+    changes: (request) => {
+      const reply = activeJournal.readDerivedExportChanges(request, principal)
+      pages.push({ request, reply })
+      return reply
+    },
+  } }
+  const destination = openDestination(trusted)
+  await assert.rejects(() => destination.importDerived(oldChild), /unavailable/i)
+  assert.deepEqual(enrollments[0].request.record_ids, [child.id, first.id])
+  assert.ok(enrollments[0].reply.revisions.some(({ record_id, revision }) => record_id === first.id && revision === 2))
+  assert.deepEqual(await destination.searchCopiedNotes('scopeenrollmentmarker'), { records: [], complete: true })
+
+  const corrected = await origin.derive(artifact('scoped-child', child.id), renderChild)
+  cached.set(first.id, statusFor(parent))
+  cached.set(child.id, statusFor(corrected))
+  const accepted = await destination.importDerived(await origin.exportDerived(child.id, signing))
+  assert.deepEqual(await destination.searchCopiedNotes('scopeenrollmentmarker'), { records: [accepted], complete: true })
+  const rejected = assert.rejects(destination.importDerived(signedRacing), /unavailable/i)
+  try {
+    await racingReady.promise
+    await origin.derive(artifact('racing-origin', racing.id), render('\nChanged after the enrollment snapshot.'))
+    assert.deepEqual(await openDestination(trusted).searchCopiedNotes('scopeenrollmentmarker'), { records: [accepted], complete: true })
+    assert.deepEqual(pages.at(-1).reply.changes, [])
+    assert.notEqual(pages.at(-1).reply.cursor, pages.at(-1).request.after)
+  } finally {
+    releaseRacing.resolve()
+  }
+  await rejected
+  assert.deepEqual(enrollments.filter(({ request }) => request.record_ids.includes(racing.id))
+    .map(({ reply }) => reply.revisions[0].revision), [1, 2])
+  assert.deepEqual(await destination.searchCopiedNotes('scopeenrollmentmarker'), { records: [accepted], complete: true })
+  const originalRead = pages.at(-1)
+  const restoredFile = join(directory, 'issuer-before-late-enrollment.sqlite')
+  await copyFile(originOptions.file, restoredFile)
+  const restored = new PortableReceiver({ ...originOptions, file: restoredFile, publishers: { policy: originPolicy } })
+
+  await destination.importDerived(await origin.exportDerived(late.id, signing))
+  const lateEnrollment = enrollments.at(-1)
+  assert.notEqual(lateEnrollment.reply.membership, originalRead.request.membership)
+  assert.deepEqual(restored.readDerivedExportChanges({ ...originalRead.request, after: originalRead.reply.cursor }, principal).changes, [])
+  activeJournal = restored
+  assert.deepEqual(await destination.searchCopiedNotes('scopeenrollmentmarker'), { records: [accepted], complete: false })
+  assert.deepEqual(pages.at(-1).reply, { error: 'cursor_reset_required' })
+
+  const reopened = openDestination(trusted)
+  assert.deepEqual(await reopened.searchCopiedNotes('scopeenrollmentmarker'), { records: [accepted], complete: true })
+  assert.notEqual(enrollments.at(-1).request.subscription, lateEnrollment.request.subscription)
+  assert.deepEqual(new Set(enrollments.at(-1).request.record_ids), new Set([child.id, first.id, late.id]))
+  await restored.derive(artifact('unrelated-origin', unrelated.id), render('\nUnrelated revision.'))
+  assert.deepEqual(await reopened.searchCopiedNotes('scopeenrollmentmarker'), { records: [accepted], complete: true })
+  assert.deepEqual(pages.at(-1).reply.changes, [])
+  assert.notEqual(pages.at(-1).reply.cursor, pages.at(-1).request.after)
+
+  const temporarilyUnknown = await origin.derive(artifact('unknown-to-restored-scope'), render())
+  cached.set(temporarilyUnknown.id, statusFor(temporarilyUnknown))
+  const signedUnknown = await origin.exportDerived(temporarilyUnknown.id, signing)
+  await assert.rejects(() => reopened.importDerived(signedUnknown), /enrollment.*unavailable/i)
+
+  const duringRevocation = await restored.derive(artifact('revoked-during-scope-enrollment'), render())
+  cached.set(duringRevocation.id, statusFor(duringRevocation))
+  const signedRevoked = await restored.exportDerived(duringRevocation.id, signing)
+  revokeDuringEnrollment = true
+  try {
+    await assert.rejects(() => reopened.importDerived(signedRevoked), /source.*unavailable/i)
+  } finally {
+    await policy.database.prepare('UPDATE connections SET revoked_at = NULL WHERE id = ?').bind(policy.fixture.clients.codex.id).run()
+  }
+})
+
+test('follows a local imported ancestor through a second issuer without re-signing the forwarded import', async (t) => {
+  const { directory, origin, first, signed, signing, render, openDestination, destinationOptions, destinationPolicyOptions } =
+    await transferFixture(t)
+  const middle = openDestination()
+  const forwarded = await middle.importDerived(signed)
+  const nested = await middle.derive(artifact('nested-scope'), async ({ readDerivedNote }) =>
+    `Nestedscopehandoff ${(await readDerivedNote(forwarded.id)).markdown}`)
+  const key = generateKeyPairSync('ed25519')
+  const issuer = 'middle'
+  const principal = { principal: 'second-destination' }
+  const enrollments = []
+  const notices = []
+  const receiver = new PortableReceiver({ ...destinationOptions, file: join(directory, 'second-destination.sqlite'),
+    publishers: { policy: new PortableReceiver(destinationPolicyOptions) },
+    issuers: { [issuer]: { publicKey: key.publicKey, check: (ids) => middle.checkDerivedExports(ids),
+      watch: (request) => {
+        const response = middle.watchDerivedExportChanges(request, principal)
+        enrollments.push(...response.revisions)
+        return response
+      },
+      changes: (request) => {
+        const response = middle.readDerivedExportChanges(request, principal)
+        notices.push(...response.changes)
+        return response
+      },
+    } },
+  })
+
+  const copied = await receiver.importDerived(await middle.exportDerived(nested.id, { issuer, privateKey: key.privateKey }))
+  assert.ok(enrollments.some(({ record_id, revision }) => record_id === forwarded.id && revision === 1))
+  assert.deepEqual(await receiver.searchCopiedNotes('nestedscopehandoff'), { records: [copied], complete: true })
+  await assert.rejects(() => middle.exportDerived(forwarded.id, { issuer, privateKey: key.privateKey }), /unavailable/i)
+  const updated = await origin.derive(artifact('handoff', first.id), render('\nNew issuer-only revision.'))
+  assert.equal(updated.revision, 2)
+  const relayed = await middle.importDerived(await origin.exportDerived(first.id, signing))
+  assert.deepEqual([relayed.id, relayed.revision], [forwarded.id, 2])
+  assert.deepEqual(await receiver.searchCopiedNotes('nestedscopehandoff'), { records: [], complete: true })
+  assert.deepEqual(notices, [{ record_id: forwarded.id, revision: 2 }])
+  await expectUnavailable(receiver, copied)
+})

@@ -56,6 +56,16 @@ Omit `after` for an empty current checkpoint or pass `after: null` to start the 
 
 Search persists the highest observed revision for each origin ID with its checkpoint and processes a bounded number of pages per call. It reports incomplete coverage during catch-up or a feed failure. On reset, it replays from the retained start. A previously authenticated higher revision still supersedes the same origin or ancestor under the same pinned issuer key, including when a copy is imported after the event was read. Use increasing revisions for a deliberate revert. The issuer status and source grants are still checked for every import search or recall returns.
 
+### Limit the journal to signed dependencies
+
+An issuer can expose `watchDerivedExportChanges({ subscription, record_ids, membership }, { principal })` to follow selected origins and ancestors. Configure the destination with `watch(request, { signal })` alongside `changes` and `check`. The destination generates the subscription UUID. The host supplies the authenticated principal separately on every scoped watch and read, and authorizes the requested origin scope. Authorize context-free journal reads separately.
+
+Each watch can register up to 250 distinct IDs. The issuer registers those IDs and reads their revision baselines in the same transaction. It returns `{ subscription, membership, revisions }`. Each revision row has `record_id` and a positive `revision`, or `null` for an unknown ID. The first watch can omit `membership`. Follow-up watches and reads send a known receipt with the subscription. Retrying a watch with a retained receipt returns fresh baselines and keeps the original join position. A read returns only revisions after each selected ID joined and among IDs enrolled by that receipt. An empty scoped page can advance the cursor across unrelated changes.
+
+Before accepting a new copy, the destination enrolls its exact signed dependencies and verifies them again with live issuer and source checks. A receiver changing from full replay to scoped replay enrolls its existing signed copies in bounded groups. If the issuer lost a membership receipt or its journal cursor, search reports incomplete coverage, preserves previously observed revisions, and re-enrolls the receiver’s copies. Cursors and receipts are opaque values bound to their subscription.
+
+If a signed ancestor is itself a local import, an authorized watch enrolls its local ID and revision in the issuer journal. Full-journal grants can also see that metadata. The forwarded bundle retains its original issuer and signature.
+
 The envelope has `payload` and `signature` fields. Both are unpadded base64url strings. The payload is compact UTF-8 JSON signed as the ASCII bytes of `uam-derived-v1.` followed by the encoded payload. The signature uses [Ed25519](https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7). Use these JSON field orders and preserve the order of array elements.
 
 | Object | Fields in order |

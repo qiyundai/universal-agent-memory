@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { inspectDerived, markdownDigest, signDerived, verifyDerived } from './portable-attestations.mjs'
-import { appendIssuerRevision, readIssuerChanges } from './portable-issuer-journal.mjs'
+import { appendIssuerRevision, appendObservedIssuerRevision, readIssuerChanges, watchIssuerChanges } from './portable-issuer-journal.mjs'
 import { excludeObservedIssuerRevisions, PortableIssuerSync } from './portable-issuer-sync.mjs'
 
 const maxDependencies = 100
@@ -249,7 +249,7 @@ export class PortableDerivations {
     this.byAuthority = new Map([...publishers.values()].map((publisher) => [publisher.authority, publisher]))
     this.localRevisions = localRevisions
     this.issuers = issuers
-    this.issuerSync = new PortableIssuerSync({ database, write, issuers })
+    this.issuerSync = new PortableIssuerSync({ database, write, issuers, initializeImports: initializeScopedSchema })
   }
 
   #load(ids, onlyImported = false) {
@@ -540,8 +540,12 @@ export class PortableDerivations {
     })
   }
 
-  readExportChanges(options) {
-    return this.write((db) => readIssuerChanges(db, options))
+  readExportChanges(options, authorization) {
+    return this.write((db) => readIssuerChanges(db, options, authorization))
+  }
+
+  watchExportChanges(options, authorization) {
+    return this.write((db) => watchIssuerChanges(db, options, authorization))
   }
 
   async importDerived(input) {
@@ -556,6 +560,8 @@ export class PortableDerivations {
     const record = { ...original, id, space_id: this.spaceId, revision: 1 }
     const imported = { issuer: payload.issuer, id: original.id, revision: original.revision, bundle }
     const pending = { record, imported, receipts: [], ancestors: [], locallyCurrent: true }
+    const enrollment = await this.issuerSync.enrollImport(payload.issuer, original.id, payload.ancestors)
+    if (!enrollment.ready) throw new Error('The issuer dependency enrollment is unavailable.')
     const { records: [admitted] } = await this.#admit([pending], undefined, false, { pendingImport: true })
     if (!admitted) throw new Error('The derived artifact or one of its sources is unavailable.')
     const sources = Map.groupBy(admitted.receipts, ({ authority }) => authority)
@@ -571,6 +577,7 @@ export class PortableDerivations {
       if (!copiesNotNewer(this.localRevisions(db, primary.map(({ id }) => id)), primary)) {
         throw new Error('A source changed during import.')
       }
+      if (!this.issuerSync.importEnrolled(db, payload.issuer, enrollment)) throw new Error('The issuer subscription changed during import.')
       if (!this.issuerSync.notSuperseded(db, admitted.originInputs)) throw new Error('An origin changed during import.')
       const existing = db.prepare(`SELECT d.id, d.path, d.title, d.markdown, d.revision, i.origin_revision, i.payload, i.signature
         FROM receiver_derived_imports i JOIN receiver_derived d ON d.id = i.derived_id
@@ -584,6 +591,7 @@ export class PortableDerivations {
         return { ...record, id: existing.id, revision: existing.revision }
       }
       const result = { ...record, id: existing?.id ?? id, revision: (existing?.revision ?? 0) + 1 }
+      if (existing) appendObservedIssuerRevision(db, result.id, result.revision)
       db.prepare('DELETE FROM receiver_derived_imports WHERE derived_id = ?').run(result.id)
       const { rowid } = db.prepare(`INSERT INTO receiver_derived VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET path = excluded.path, title = excluded.title, markdown = excluded.markdown,
