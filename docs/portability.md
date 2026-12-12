@@ -16,6 +16,30 @@ Before using an available copy, match the source space, record ID, and revision.
 
 The local [portable correction trial](../scripts/portable-correction-trial.mjs) exercises an import, a source edit, and recall from two fresh MCP clients.
 
+### Test another receiving store
+
+Run `npm run test:portable-interop` after `npm ci`. The trial starts a disposable loopback publisher and a Python 3 standard-library receiver. It replays [Next.js 14 cookie access](https://nextjs.org/docs/14/app/api-reference/functions/cookies), [Next.js 15 temporary compatibility](https://nextjs.org/docs/15/app/guides/upgrading/version-15#cookies), and [the removal of synchronous access in Next.js 16](https://nextjs.org/docs/app/guides/upgrading/version-16#async-request-apis-breaking-change). It imports once and edits the same Markdown note twice. The independent adapter runs in a fresh process for each recall and receives the same store path each time. The trial verifies the real revision requests, the exact Markdown and provenance links, unchanged decoys, an unimported note, quiet recall without retransferred bodies, and recall after revocation of the adapter’s grant. It prints the path to its evidence JSON.
+
+To test your own store, run `npm run test:portable-interop -- --adapter-command node --adapter-arg /path/to/your-adapter.mjs`. Use one `--adapter-arg` per argument. The runner starts the adapter directly and sends one JSON input on stdin. The fixture supplies its own disposable read-only bearer; keep it separate from record data and output.
+
+```json
+{
+  "api_version": 1,
+  "operation": "import",
+  "file": "/path/to/isolated/receiver.sqlite",
+  "publisher": {
+    "endpoint": "http://127.0.0.1:12345/mcp",
+    "space_id": "fixture-space-id",
+    "bearer": "disposable-read-grant"
+  },
+  "record_ids": ["fixture-record-id"]
+}
+```
+
+On `import`, use `check_memory_revisions` with empty `known_revisions` and persist the verified bodies. On `recall`, use the supplied path as the durable store identity. Check only previously imported requested IDs and send their saved revisions. Return one stdout JSON object with `records` containing the seven portable record fields and `unavailable` containing requested IDs you cannot verify. A row `{ "record_id": "…", "reason": "…" }` also works for an unavailable ID. The selected IDs can be checked in one call or split across calls. The runner independently observes the publisher’s requests and responses and exits with a failure for stale, unverified, or unexpected copies.
+
+The default trial runs without model accounts. Pass `--codex-home /path/to/clean-authenticated-codex-profile` to test both Codex and Claude Code, or select one with `--live-agent codex` or `--live-agent claude`. Install and authenticate each selected agent. For Codex, supply the clean profile path. The agents use fresh sessions and separate receiving stores. Each response must give the right advice per version and the verification code unique to the revision it actually read.
+
 ### Refresh local search from changes
 
 Call `read_memory_changes` with `space_id` to capture a checkpoint before importing copies. Pass that checkpoint as `after` to read change notices. Pass an explicit `null` to start at the beginning of the retained journal. A page contains `changes`, `cursor`, `through`, and `has_more`. When `has_more` is true, continue with the returned `cursor` as `after` and the same `through`. Treat cursor values as opaque. Each notice gives the `record_id` and `revision` of an event in the authorized space. A record may appear more than once. The feed includes metadata for archives and deletions.

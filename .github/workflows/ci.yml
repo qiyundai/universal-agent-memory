@@ -26,6 +26,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint:css
       - run: npm test
+      - name: Verify two corrections through an independent receiver
+        run: node scripts/portable-interop-trial.mjs
       - name: Verify retrieval against the previous stable release
         shell: bash
         env:
