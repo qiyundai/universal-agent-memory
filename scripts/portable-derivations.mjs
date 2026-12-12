@@ -793,15 +793,42 @@ export class PortableDerivations {
     return head
   }
 
+  async copyPublishedMarkdown(source) {
+    const id = `derived:${markdownDigest(JSON.stringify(['uam-published-note-v1', this.primary, source.id]))}`
+    const existing = this.#load([id])[0]
+    const [receipt] = existing?.receipts ?? []
+    if (existing && (existing.imported || existing.ancestors.length || existing.receipts.length !== 1 ||
+      receipt.authority !== this.primary || receipt.id !== source.id || receipt.revision > source.revision)) {
+      throw new Error('The published record is not bound to this source revision.')
+    }
+    const sameMarkdown = (record) => record.path === source.path && record.title === source.title && record.markdown === source.markdown
+    if (receipt?.revision === source.revision) {
+      if (!sameMarkdown(existing.record)) throw new Error('The copied source changed at the same revision.')
+      return id
+    }
+    await this.#derive(id, source, async ({ readCopiedNotes }) => {
+      const [current] = await readCopiedNotes([source.id])
+      if (current.id !== source.id || current.revision !== source.revision || !sameMarkdown(current)) {
+        throw new Error('The source changed during publication.')
+      }
+      return current.markdown
+    }, { pinnedCopy: existing ?? null })
+    return id
+  }
+
   async derive({ id: existingId, path, title } = {}, render) {
-    const id = existingId ?? `derived:${randomUUID()}`
+    return this.#derive(existingId ?? `derived:${randomUUID()}`, { path, title }, render, { requireExisting: existingId !== undefined })
+  }
+
+  async #derive(id, { path, title }, render, { requireExisting, pinnedCopy }) {
     artifactText(id, 'a derived record ID', 128)
     artifactText(path, 'a path', 512)
     artifactText(title, 'a title', 256)
     if (typeof render !== 'function') throw new TypeError('Provide a managed Markdown renderer.')
-    const existing = this.#load([id])[0]
+    const existing = pinnedCopy === undefined ? this.#load([id])[0] : pinnedCopy
     const previous = existing?.record.revision
-    if (existingId !== undefined && (!existing || existing.imported || existing.receipts.some(({ authority }) => !this.byAuthority.has(authority)))) {
+    if ((!existing && requireExisting) || existing?.imported ||
+      existing?.receipts.some(({ authority }) => !this.byAuthority.has(authority))) {
       throw new Error('The derived record is unavailable.')
     }
     const captured = new Map()

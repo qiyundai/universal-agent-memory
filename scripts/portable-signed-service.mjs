@@ -1,0 +1,172 @@
+import { createHash, timingSafeEqual } from 'node:crypto'
+import { createServer } from 'node:http'
+import { z } from 'zod'
+
+const requestTimeout = 10_000
+const maxRequestBytes = 128 * 1024
+const maxCheckpointBytes = 256 * 1024
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+const text = (length) => z.string().min(1).max(length).refine((value) => value.isWellFormed() && !value.includes('\0'))
+const recordId = text(128)
+const cursor = text(256)
+const revision = z.int().positive()
+const digest = z.string().regex(/^[a-f0-9]{64}$/u)
+const subscription = z.string().regex(/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/iu)
+const usableText = (schema) => schema.refine((value) => value.trim().length > 0)
+const uniqueIds = (schema, limit) => z.array(schema).min(1).max(limit).refine((ids) => ids.length === new Set(ids).size)
+const base64url = (max) => z.string().min(1).max(max).regex(/^[A-Za-z0-9_-]+$/u)
+  .refine((value) => Buffer.from(value, 'base64url').toString('base64url') === value)
+const envelope = z.strictObject({ payload: base64url(maxRequestBytes), signature: base64url(86).length(86) })
+
+const checkRequest = z.strictObject({ record_ids: z.array(recordId).max(100) })
+const checkResult = z.array(z.discriminatedUnion('status', [
+  z.strictObject({ record_id: recordId, status: z.literal('unavailable') }),
+  z.strictObject({ record_id: recordId, status: z.literal('available'), revision, digest, commitment: digest.optional() }),
+])).max(100)
+const watchRequest = z.strictObject({ subscription, record_ids: uniqueIds(recordId, 250), membership: cursor.optional() })
+const changesRequest = z.strictObject({ after: cursor.nullable().optional(), through: cursor.optional(),
+  limit: revision.optional(), subscription, membership: cursor })
+const resetResult = z.strictObject({ error: z.enum(['cursor_reset_required', 'subscription_not_found']) })
+const watchResult = z.union([resetResult, z.strictObject({ subscription, membership: cursor,
+  revisions: z.array(z.strictObject({ record_id: recordId, revision: revision.nullable() })).max(250) })])
+const changesResult = z.union([resetResult, z.strictObject({
+  changes: z.array(z.strictObject({ record_id: recordId, revision })).max(250), cursor, through: cursor, has_more: z.boolean(),
+})])
+const witnessRequest = z.strictObject({ issuer: usableText(text(256)), issuer_key: base64url(43).length(43),
+  epoch: z.int().nonnegative().refine((value) => !Object.is(value, -0)).optional(), policy: digest.optional(),
+  nonce: z.string().regex(/^[a-f0-9]{32}$/u), record_ids: uniqueIds(usableText(recordId), 100),
+}).refine(({ epoch, policy }) => (epoch === undefined) === (policy === undefined))
+const acceptedResult = z.strictObject({ accepted: z.int().nonnegative() })
+const tokenSchema = z.string().max(4096).regex(/^[A-Za-z0-9._~+/-]+=*$/u)
+const readerSchema = z.array(z.strictObject({ token: tokenSchema, principal: usableText(text(256)) })).min(1)
+const portSchema = z.int().min(0).max(65535)
+
+class RequestError extends Error {
+  constructor(status, code) {
+    super(code)
+    this.status = status
+  }
+}
+
+function authorizationDigest(value) {
+  return createHash('sha256').update(value).digest()
+}
+
+function grant(token, context = Object.freeze({})) {
+  return { bearer: authorizationDigest(`Bearer ${token}`), context }
+}
+
+function authorize(request, grants) {
+  const headers = request.headersDistinct.authorization
+  if (headers?.length !== 1) throw new RequestError(401, 'unauthorized')
+  const presented = authorizationDigest(headers[0])
+  let context
+  for (const candidate of grants) {
+    if (timingSafeEqual(presented, candidate.bearer)) context = candidate.context
+  }
+  if (!context) throw new RequestError(401, 'unauthorized')
+  return context
+}
+
+async function readJson(request, schema, limit) {
+  const { 'content-type': contentType, 'content-encoding': encoding, 'content-length': length } = request.headers
+  if (!/^application\/json(?:\s*;\s*charset=(?:utf-8|"utf-8"))?$/iu.test(contentType ?? '') || (encoding && encoding !== 'identity')) {
+    throw new RequestError(415, 'unsupported_media_type')
+  }
+  if (Number(length) > limit) throw new RequestError(413, 'request_too_large')
+  const chunks = []
+  let size = 0
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    size += chunk.length
+    if (size > limit) throw new RequestError(413, 'request_too_large')
+    chunks.push(chunk)
+  }
+  try {
+    return schema.parse(JSON.parse(utf8.decode(Buffer.concat(chunks, size))))
+  } catch {
+    throw new RequestError(400, 'invalid_request')
+  }
+}
+
+function sendJson(response, status, body) {
+  if (response.destroyed || response.writableEnded) return
+  const data = JSON.stringify(body)
+  response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+    ...(status >= 400 ? { Connection: 'close' } : {}), ...(status === 405 ? { Allow: 'POST' } : {}),
+    ...(status === 401 ? { 'WWW-Authenticate': 'Bearer' } : {}) }).end(data)
+}
+
+async function serve(request, response, routes) {
+  try {
+    const route = routes.get(request.url)
+    if (!route) throw new RequestError(404, 'not_found')
+    const context = authorize(request, route.grants)
+    if (request.method !== 'POST') throw new RequestError(405, 'method_not_allowed')
+    const input = await readJson(request, route.input, route.limit ?? maxRequestBytes)
+    if (response.destroyed || response.writableEnded) return
+    const result = await route.run(input, context)
+    if (!response.destroyed && !response.writableEnded) sendJson(response, 200, route.output.parse(result))
+  } catch (error) {
+    if (error instanceof RequestError) sendJson(response, error.status, { error: error.message })
+    else sendJson(response, 503, { error: 'service_unavailable' })
+  }
+}
+
+async function openService(port, routes) {
+  const server = createServer({ headersTimeout: 5_000, requestTimeout, connectionsCheckingInterval: 1_000 }, (request, response) => {
+    const timer = setTimeout(() => sendJson(response, 408, { error: 'request_timeout' }), requestTimeout)
+    const clear = () => clearTimeout(timer)
+    response.once('close', clear).once('finish', clear)
+    void serve(request, response, routes)
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject).listen(portSchema.parse(port), '127.0.0.1', () => {
+      server.off('error', reject)
+      resolve()
+    })
+  })
+  let closing
+  return { endpoint: `http://127.0.0.1:${server.address().port}`, close() {
+    closing ??= new Promise((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve())
+      server.closeAllConnections()
+    })
+    return closing
+  } }
+}
+
+export async function openSignedIssuerService(receiver, { port = 0, readers } = {}) {
+  const configured = readerSchema.parse(readers)
+  if (new Set(configured.map(({ token }) => token)).size !== configured.length ||
+    new Set(configured.map(({ principal }) => principal)).size !== configured.length) {
+    throw new TypeError('Provide one distinct token per distinct issuer principal.')
+  }
+  const grants = configured.map(({ token, principal }) => grant(token, Object.freeze({ principal })))
+  return openService(port, new Map([
+    ['/check', { grants, input: checkRequest, output: checkResult, run: ({ record_ids }) => receiver.checkDerivedExports(record_ids) }],
+    ['/watch', { grants, input: watchRequest, output: watchResult,
+      run: (input, context) => receiver.watchDerivedExportChanges(input, context) }],
+    ['/changes', { grants, input: changesRequest, output: changesResult,
+      run: (input, context) => receiver.readDerivedExportChanges(input, context) }],
+  ]))
+}
+
+export async function openRevisionWitnessService(witness, { port = 0, readToken, checkpointToken } = {}) {
+  const readers = [grant(tokenSchema.parse(readToken))]
+  const writers = [grant(tokenSchema.parse(checkpointToken))]
+  if (timingSafeEqual(readers[0].bearer, writers[0].bearer)) {
+    throw new TypeError('Provide distinct witness read and checkpoint tokens.')
+  }
+  return openService(port, new Map([
+    ['/check', { grants: readers, input: witnessRequest, output: envelope, run: (input) => witness.check(input) }],
+    ['/checkpoint', { grants: writers, input: envelope, output: acceptedResult, limit: maxCheckpointBytes,
+      async run(input) {
+        try {
+          return { accepted: await witness.accept(input) }
+        } catch (error) {
+          if (error instanceof TypeError) throw new RequestError(400, 'invalid_checkpoint')
+          throw error
+        }
+      } }],
+  ]))
+}

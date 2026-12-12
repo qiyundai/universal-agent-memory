@@ -826,6 +826,12 @@ export class PortableReceiver {
     return this.#derivations.derive(output, render)
   }
 
+  async copyPublishedMarkdown(sourceId) {
+    const { records: [source], unavailable } = await this.importRecords([sourceId])
+    if (!source || source.id !== sourceId || unavailable.length) throw new Error('The source note is unavailable.')
+    return this.#derivations.copyPublishedMarkdown(source)
+  }
+
   exportDerived(id, options) {
     recordIdsForRequest([id])
     return this.#derivations.exportDerived(id, options)

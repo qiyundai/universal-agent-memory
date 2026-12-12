@@ -28,6 +28,8 @@ jobs:
       - run: npm test
       - name: Verify two corrections through an independent receiver
         run: node scripts/portable-interop-trial.mjs
+      - name: Verify correction delivery through separate signed services
+        run: node scripts/portable-signed-service-trial.mjs
       - name: Verify signed copies and agreement across independent revision witnesses
         run: node scripts/portable-signed-interop-trial.mjs --witness-agreement
       - name: Verify a signed handoff between witness rosters

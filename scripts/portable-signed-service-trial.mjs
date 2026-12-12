@@ -1,0 +1,363 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { generateKeyPairSync, randomBytes } from 'node:crypto'
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
+import { makeFixture } from './fixture.mjs'
+import { derivedCommitment, issuerFingerprint, verifyDerived } from './portable-attestations.mjs'
+import { portableAgentClients, runPortableAgent } from './portable-live-clients.mjs'
+import { verifyRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
+import { runTrialAdapter } from './portable-trial-adapter.mjs'
+import { callPortablePublisher, openPortablePublisher, openPortableRecipient } from './portable-trial-fixture.mjs'
+import { cookiesCorrectionPhases, cookiesPrompt } from './portable-trial-guidance.mjs'
+
+const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.generated/build' },
+  'adapter-command': { type: 'string' }, 'adapter-arg': { type: 'string', multiple: true },
+  'live-agent': { type: 'string' }, 'codex-home': { type: 'string' } } })
+const client = values['live-agent']
+assert.ok(values['adapter-command'] || !values['adapter-arg'], 'Use --adapter-command with --adapter-arg.')
+assert.ok(!client || portableAgentClients.includes(client), 'Select codex or claude with --live-agent.')
+assert.ok(client !== 'codex' || values['codex-home'], 'Codex requires a clean authenticated profile.')
+const adapter = values['adapter-command'] ?? process.execPath
+const adapterArgs = values['adapter-command'] ? values['adapter-arg'] ?? [] :
+  [fileURLToPath(new URL('./portable-signed-interop-receiver.mjs', import.meta.url))]
+const host = fileURLToPath(new URL('./portable-signed-host.mjs', import.meta.url))
+const inheritedEnvironment = Object.fromEntries(['PATH', 'HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA',
+  'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR'].filter((key) => process.env[key] !== undefined)
+  .map((key) => [key, process.env[key]]))
+const issuer = 'pilot-issuer'
+const phases = cookiesCorrectionPhases()
+const confidential = []
+const resources = []
+const evidence = { passed: false, scope: 'disposable publisher, separate local issuer and witness processes',
+  adapter: values['adapter-command'] ? 'external' : 'independent-node', revisions: [], corrections: [] }
+
+await mkdir('.generated', { recursive: true })
+const directory = await mkdtemp(resolve('.generated/portable-signed-service-'))
+
+function hiddenToken() {
+  const token = randomBytes(32).toString('base64url')
+  confidential.push(token)
+  return token
+}
+
+function assertPublic(output) {
+  assert.ok(!output.includes('-----BEGIN PRIVATE KEY-----') &&
+    confidential.every((value) => !output.includes(value)), 'A hosted process exposed fixture credentials.')
+}
+
+function responseObject(text) {
+  assertPublic(text)
+  try {
+    return JSON.parse(text)
+  } catch {
+    assert.fail('A hosted process did not emit valid JSON.')
+  }
+}
+
+async function within(promise, message, milliseconds = 15_000) {
+  let timer
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), milliseconds)
+    })])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function launch(args, environment) {
+  const child = spawn(process.execPath, [host, ...args], { env: { ...inheritedEnvironment, ...environment },
+    windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  const first = Promise.withResolvers()
+  const closed = Promise.withResolvers()
+  let stdout = ''
+  let stderr = ''
+  let bytes = 0
+  let stopping
+  function bounded(chunk) {
+    bytes += Buffer.byteLength(chunk)
+    if (bytes > 256 * 1024) {
+      child.kill()
+      return ''
+    }
+    return chunk
+  }
+  child.stdout.setEncoding('utf8').on('data', (chunk) => {
+    stdout += bounded(chunk)
+    const newline = stdout.indexOf('\n')
+    if (newline >= 0) first.resolve(stdout.slice(0, newline))
+  })
+  child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += bounded(chunk) })
+  child.once('error', () => closed.resolve(null))
+  child.once('close', closed.resolve)
+
+  return {
+    pid: child.pid, first: first.promise, exited: closed.promise,
+    output() {
+      assert.ok(bytes <= 256 * 1024, 'A hosted process exceeded its output limit.')
+      assertPublic(stdout)
+      assertPublic(stderr)
+      return stdout.trim()
+    },
+    close() {
+      stopping ??= (async () => {
+        if (child.exitCode === null && child.signalCode === null) child.kill()
+        try {
+          await within(closed.promise, 'A hosted process did not stop.', 5_000)
+        } catch {
+          child.kill('SIGKILL')
+          await within(closed.promise, 'A hosted process could not be reaped.', 5_000)
+        }
+      })()
+      return stopping
+    },
+  }
+}
+
+async function saveKeyPair(filename) {
+  const keys = generateKeyPairSync('ed25519')
+  const privateKey = keys.privateKey.export({ format: 'pem', type: 'pkcs8' })
+  confidential.push(keys.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'))
+  await writeFile(join(directory, filename), privateKey, { mode: 0o600 })
+  return keys
+}
+
+const publicPem = (key) => key.export({ format: 'pem', type: 'spki' })
+const publicWire = (key) => key.export({ format: 'der', type: 'spki' }).toString('base64url')
+
+async function startService(filename, config, environment) {
+  const path = join(directory, filename)
+  await writeFile(path, JSON.stringify(config))
+  const running = launch(['serve', path], environment)
+  try {
+    const ready = await within(Promise.race([running.first, running.exited.then(() => {
+      running.output()
+      assert.fail('A hosted process stopped before listening.')
+    })]), 'A hosted process did not start.')
+    const address = responseObject(ready)
+    assert.deepEqual(Object.keys(address).sort(), ['endpoint', 'role'])
+    assert.equal(address.role, config.role)
+    const endpoint = new URL(address.endpoint)
+    assert.equal(endpoint.origin, address.endpoint)
+    assert.equal(endpoint.protocol, 'http:')
+    assert.equal(endpoint.hostname, '127.0.0.1')
+    assert.ok(Number(endpoint.port) > 0)
+    const service = { endpoint: address.endpoint, pid: running.pid, async close() {
+      await running.close()
+      assert.equal(running.output() === ready.trim(), true, 'The service emitted data after its startup envelope.')
+    }, async restart() {
+      await service.close()
+      const next = await startService(filename, { ...config, port: Number(endpoint.port) }, environment)
+      assert.equal(next.endpoint, service.endpoint)
+      return next
+    } }
+    resources.push(service)
+    return service
+  } catch (error) {
+    await running.close()
+    running.output()
+    throw error
+  }
+}
+
+async function publish(config, id, environment) {
+  const running = launch(['publish', config, id], environment)
+  try {
+    assert.equal(await within(running.exited, 'The issuer publish command did not finish.'), 0, 'The issuer publish command failed.')
+    const result = responseObject(running.output())
+    assert.deepEqual(Object.keys(result).sort(), ['bundle', 'checkpoint', 'record_id', 'revision'])
+    return result
+  } finally {
+    await running.close()
+    running.output()
+  }
+}
+
+function post(origin, path, token, body) {
+  return fetch(new URL(path, origin), { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5_000),
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+}
+
+async function witnessProof(witness, id, fingerprint, expected) {
+  const nonce = randomBytes(16).toString('hex')
+  const body = { issuer, issuer_key: fingerprint, nonce, record_ids: [id] }
+  const response = await post(witness.service.endpoint, '/check', witness.reader, body)
+  assert.equal(response.status, 200)
+  const signed = responseObject(await response.text())
+  const proof = verifyRevisionWitness(signed, witness.keys.publicKey)
+  assert.equal(proof?.issuer, issuer)
+  assert.equal(proof.issuer_key, fingerprint)
+  assert.equal(proof.nonce, nonce)
+  assert.deepEqual(proof.records, [{ record_id: id, revision: expected?.record.revision ?? null,
+    commitment: expected ? derivedCommitment(expected) : null, conflict: false }])
+}
+
+async function rejected(response, status) {
+  assert.equal(response.status, status, 'The hosted service did not reject an invalid request as expected.')
+  assertPublic(await response.text())
+}
+
+function exactCopy(record) {
+  return { records: [record], unavailable: [], complete: true }
+}
+
+function assertWithheld(result, id) {
+  assert.deepEqual(result.records, [])
+  assert.deepEqual(result.unavailable, [id])
+}
+
+try {
+  const fixture = makeFixture()
+  fixture.clients.codex.access = 'read'
+  const publisher = await openPortablePublisher(values.bundle, fixture)
+  resources.push(publisher)
+  const sourceCall = (tool, args) => callPortablePublisher(publisher.worker, fixture.clients.owner, tool, args)
+  const source = await sourceCall('create_memory', { space_id: fixture.space, path: 'next/request-cookies.md',
+    title: 'Next.js request cookies', type: 'note', markdown: phases[0].markdown, sources: phases[0].sources })
+  const signer = await saveKeyPair('issuer.pem')
+  await writeFile(join(directory, 'issuer-public.pem'), publicPem(signer.publicKey))
+  const fingerprint = issuerFingerprint(signer.publicKey)
+  const readIssuer = hiddenToken()
+  const sourceToken = fixture.clients.codex.token
+  confidential.push(sourceToken, fixture.clients.claude.token, fixture.clients.owner.token)
+  const issuerEnvironment = { PORTABLE_PILOT_SOURCE_TOKEN: sourceToken, PORTABLE_PILOT_ISSUER_TOKEN: readIssuer }
+  const issuerConfig = { role: 'issuer', port: 0, database: 'issuer.sqlite',
+    source: { endpoint: publisher.endpoint, spaceId: fixture.space, tokenEnv: 'PORTABLE_PILOT_SOURCE_TOKEN' },
+    issuer, readers: [{ tokenEnv: 'PORTABLE_PILOT_ISSUER_TOKEN', principal: 'receiver-pilot' }] }
+  const publishConfig = join(directory, 'issuer-publish.json')
+  await writeFile(publishConfig, JSON.stringify({ ...issuerConfig, signingKeyFile: 'issuer.pem' }))
+  let serving = await startService('issuer.json', issuerConfig, issuerEnvironment)
+
+  const witnesses = []
+  for (let index = 1; index <= 4; index++) {
+    const keyFile = 'witness-' + index + '.pem'
+    const keys = await saveKeyPair(keyFile)
+    const reader = hiddenToken()
+    const writer = hiddenToken()
+    const service = await startService('witness-' + index + '.json', { role: 'witness', port: 0,
+      database: 'witness-' + index + '.sqlite', signingKeyFile: keyFile, issuers: { [issuer]: 'issuer-public.pem' },
+      readTokenEnv: 'PORTABLE_PILOT_WITNESS_READ', checkpointTokenEnv: 'PORTABLE_PILOT_WITNESS_WRITE' },
+    { PORTABLE_PILOT_WITNESS_READ: reader, PORTABLE_PILOT_WITNESS_WRITE: writer })
+    witnesses.push({ keys, reader, writer, service })
+  }
+  assert.equal(new Set([serving.pid, ...witnesses.map(({ service }) => service.pid), process.pid]).size, 6)
+
+  let recordId
+  let previous
+  let current
+  const invoke = (operation, bundle) => runTrialAdapter(adapter, adapterArgs,
+    { operation, file: join(directory, 'independent.sqlite'), issuer: { name: issuer, endpoint: serving.endpoint,
+      bearer: readIssuer, public_key: publicWire(signer.publicKey) }, publishers: [{ endpoint: publisher.endpoint,
+      space_id: fixture.space, bearer: fixture.clients.claude.token }], revision_witnesses: {
+      members: witnesses.map(({ service, reader, keys }) => ({ endpoint: service.endpoint + '/check',
+        bearer: reader, public_key: publicWire(keys.publicKey) })), max_faults: 1 },
+    record_ids: [recordId], ...(bundle ? { bundle } : {}) }).then((result) => {
+    assertPublic(JSON.stringify(result))
+    return result
+  })
+
+  for (const [index, phase] of phases.entries()) {
+    if (index) {
+      await sourceCall('update_memory', { record_id: source.id, expected_revision: index,
+        patch: { markdown: phase.markdown, sources: phase.sources } })
+      assertWithheld(await invoke('recall'), recordId)
+    }
+    const artifact = await publish(publishConfig, source.id, issuerEnvironment)
+    recordId ??= artifact.record_id
+    assert.equal(artifact.record_id, recordId)
+    const proof = verifyDerived(artifact.bundle, signer.publicKey)
+    assert.equal(proof?.issuer, issuer)
+    assert.equal(proof.record.id, recordId)
+    assert.equal(artifact.revision, index + 1)
+    assert.equal(proof.record.revision, artifact.revision)
+    assert.equal(proof.record.markdown, phase.markdown)
+    assert.equal(proof.receipts.length, 1)
+    assert.equal(proof.receipts[0].record_id, source.id)
+    assert.equal(proof.receipts[0].revision, index + 1)
+    const checkpoint = verifyRevisionCheckpoint(artifact.checkpoint, signer.publicKey)
+    assert.equal(checkpoint?.issuer, issuer)
+    assert.equal(checkpoint.issuer_key, fingerprint)
+    assert.deepEqual(checkpoint.records, [{ record_id: recordId, revision: artifact.revision, commitment: derivedCommitment(proof) }])
+
+    if (index === 0) {
+      const [witness] = witnesses
+      const invalidSignature = randomBytes(64).toString('base64url')
+      await rejected(await post(witness.service.endpoint, '/checkpoint', witness.writer,
+        { ...artifact.checkpoint, signature: invalidSignature }), 400)
+      await rejected(await post(witness.service.endpoint, '/checkpoint', witness.reader, artifact.checkpoint), 401)
+      await rejected(await post(witness.service.endpoint, '/check', witness.writer,
+        { issuer, issuer_key: fingerprint, nonce: randomBytes(16).toString('hex'), record_ids: [recordId] }), 401)
+      await rejected(await post(serving.endpoint, '/check', witness.reader, { record_ids: [recordId] }), 401)
+      await witnessProof(witness, recordId, fingerprint)
+      evidence.rejected = { invalidSignature: true, readGrantAsWriter: true, writeGrantAsReader: true, otherServiceGrant: true }
+    }
+
+    assertWithheld(await invoke('import', artifact.bundle), recordId)
+    for (const [slot, witness] of witnesses.entries()) {
+      const posted = await post(witness.service.endpoint, '/checkpoint', witness.writer, artifact.checkpoint)
+      assert.ok(posted.ok, 'The hosted witness rejected a signed checkpoint.')
+      assertPublic(await posted.text())
+      await witnessProof(witness, recordId, fingerprint, proof)
+      if (index === 0 && slot === 1) assertWithheld(await invoke('import', artifact.bundle), recordId)
+      if (index === 0 && slot === 2) assert.deepEqual(await invoke('import', artifact.bundle), exactCopy(proof.record))
+    }
+    if (previous) {
+      assertWithheld(await invoke('import', previous.bundle), recordId)
+      for (const witness of witnesses) {
+        const replay = await post(witness.service.endpoint, '/checkpoint', witness.writer, previous.checkpoint)
+        assertPublic(await replay.text())
+        await witnessProof(witness, recordId, fingerprint, proof)
+      }
+      evidence.corrections.push({ before: previous.revision, after: artifact.revision, staleRecallWithheld: true,
+        staleBundleWithheld: true, staleCheckpointCannotRewind: true })
+    }
+    assert.deepEqual(await invoke('import', artifact.bundle), exactCopy(proof.record))
+    assert.deepEqual(await invoke('recall'), exactCopy(proof.record))
+    evidence.revisions.push({ revision: artifact.revision, digest: derivedCommitment(proof) })
+    previous = artifact
+    current = proof
+
+    if (index === 1) {
+      serving = await serving.restart()
+      for (const witness of witnesses) witness.service = await witness.service.restart()
+      assert.deepEqual(await publish(publishConfig, source.id, issuerEnvironment), artifact)
+      assert.deepEqual(await invoke('recall'), exactCopy(proof.record))
+      for (const witness of witnesses) await witnessProof(witness, recordId, fingerprint, proof)
+      evidence.restarted = { issuer: true, witnesses: witnesses.length, sameStore: true, publicationReplayIdentical: true }
+    }
+  }
+  if (client) {
+    let observed = false
+    const recipient = await openPortableRecipient(new Map([[client, async () => {
+      const recall = await invoke('recall')
+      assert.deepEqual(recall, exactCopy(current.record))
+      observed = true
+      return recall
+    }]]))
+    resources.push(recipient)
+    confidential.push(recipient.token(client))
+    const model = await runPortableAgent(client, { endpoint: recipient.url(client), token: recipient.token(client),
+      directory, prompt: cookiesPrompt, codexHome: values['codex-home'] })
+    assert.ok(model.exitCode === 0 && model.session && observed, 'The fresh agent did not read the hosted correction.')
+    const answer = responseObject(model.answer.trim().replace(/^\x60{3}(?:json)?\s*\n([\s\S]*?)\n\x60{3}$/iu, '$1'))
+    assert.deepEqual(answer, phases.at(-1).answer)
+    evidence.agent = { client, receivedRevision: current.record.revision, answer }
+  }
+  Object.assign(evidence, { passed: true, witnessProcesses: witnesses.length, approvalsRequired: 3,
+    insufficientWitnessesWithheld: true, issuerServerDidNotRequireSigningKey: true, processOutputChecked: true })
+} finally {
+  const cleaned = await Promise.allSettled(resources.reverse().map((resource) => resource.close()))
+  if (cleaned.some(({ status }) => status !== 'fulfilled') && evidence.passed) {
+    evidence.passed = false
+    evidence.cleanupFailed = true
+  }
+  const file = join(directory, 'evidence.json')
+  const summary = JSON.stringify(evidence, null, 2)
+  assertPublic(summary)
+  await writeFile(file, summary + '\n')
+  console.log(JSON.stringify({ evidence: file, ...evidence }))
+  assert.ok(!evidence.cleanupFailed, 'A hosted trial resource did not shut down cleanly.')
+}
