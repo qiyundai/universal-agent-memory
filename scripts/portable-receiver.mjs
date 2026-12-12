@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { issuerFingerprint } from './portable-attestations.mjs'
 import { PortableDerivations } from './portable-derivations.mjs'
 import { normalizeRevisionWitnesses } from './portable-witness-agreement.mjs'
+import { epochWitnessPolicy } from './portable-witness-epochs.mjs'
 
 const maxRecords = 100
 const changePageSize = 40
@@ -284,7 +285,8 @@ export class PortableReceiver {
       return [name, { publicKey: issuer.publicKey, fingerprint, check: issuer.check.bind(issuer), changes: issuer.changes?.bind(issuer),
         watch: issuer.watch?.bind(issuer), revisionWitness: revisionWitness &&
           { publicKey: revisionWitness.publicKey, check: revisionWitness.check.bind(revisionWitness) },
-        revisionWitnesses: issuer.revisionWitnesses === undefined ? undefined : normalizeRevisionWitnesses(issuer.revisionWitnesses, fingerprint) }]
+        revisionWitnesses: issuer.revisionWitnesses === undefined ? undefined :
+          epochWitnessPolicy(normalizeRevisionWitnesses(issuer.revisionWitnesses, fingerprint), issuer.revisionWitnesses.epoch) }]
     }))
     this.#derivations = new PortableDerivations({
       database: (action) => this.#database(action),
@@ -847,6 +849,10 @@ export class PortableReceiver {
 
   importDerived(attestation) {
     return this.#serial(() => this.#derivations.importDerived(attestation))
+  }
+
+  adoptWitnessHandoff(issuer, predecessor, handoff) {
+    return this.#serial(() => this.#derivations.adoptWitnessHandoff(issuer, predecessor, handoff))
   }
 
   snapshot() {

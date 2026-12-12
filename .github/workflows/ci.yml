@@ -30,6 +30,8 @@ jobs:
         run: node scripts/portable-interop-trial.mjs
       - name: Verify signed copies and agreement across independent revision witnesses
         run: node scripts/portable-signed-interop-trial.mjs --witness-agreement
+      - name: Verify a signed handoff between witness rosters
+        run: node scripts/portable-witness-handoff-trial.mjs
       - name: Verify retrieval against the previous stable release
         shell: bash
         env:

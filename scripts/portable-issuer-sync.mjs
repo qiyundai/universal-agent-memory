@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { verifyDerived } from './portable-attestations.mjs'
 import { initializeWitnessedRevisions, mergeWitnessedRevisions, readWitnessedRevisions } from './portable-revision-witness.mjs'
+import { certifiedWitnessRows } from './portable-witness-agreement.mjs'
+import { configuredWitnessEpoch, verifiedHandoff } from './portable-witness-epochs.mjs'
 
 const pageSize = 250
 const pagesPerSearch = 8
@@ -141,6 +143,16 @@ function witnessRequired(db, issuer, fingerprint) {
     db.prepare('SELECT 1 FROM receiver_required_revision_witnesses WHERE issuer = ? AND fingerprint = ?').get(issuer, fingerprint))
 }
 
+function pinnedWitnessBinding(db, issuer, fingerprint) {
+  return db.prepare('SELECT binding FROM receiver_witness_agreements WHERE issuer = ? AND fingerprint = ?')
+    .get(issuer, fingerprint)?.binding
+}
+
+function storeWitnessRows(db, issuer, fingerprint, rows) {
+  db.prepare(storeObserved).run(issuer, fingerprint, JSON.stringify(rows.filter(({ revision }) => revision !== null)))
+  mergeWitnessedRevisions(db, issuer, fingerprint, rows)
+}
+
 function sameSubscription(current, expected) {
   return current?.subscription === expected.subscription && current.membership === expected.membership
 }
@@ -164,9 +176,10 @@ export class PortableIssuerSync {
 
   notSuperseded(db, inputs) {
     if (!inputs.length || !db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'receiver_issuer_observed_revisions'").get()) return true
-    if (inputs.some(({ issuer }) => {
+    if ([...new Set(inputs.map(({ issuer }) => issuer))].some((issuer) => {
       const { fingerprint, revisionWitness, revisionWitnesses } = this.issuers.get(issuer)
-      return !revisionWitness && !revisionWitnesses && witnessRequired(db, issuer, fingerprint)
+      if (revisionWitnesses) return pinnedWitnessBinding(db, issuer, fingerprint) !== revisionWitnesses.storageBinding
+      return !revisionWitness && witnessRequired(db, issuer, fingerprint)
     })) return false
     const refs = inputs.flatMap(({ issuer, originId, revision, commitment, ancestors }) =>
       [{ id: originId, revision, commitment }, ...ancestors].map((ref) => ({ ...ref, issuer, fingerprint: this.issuers.get(issuer).fingerprint })))
@@ -187,13 +200,12 @@ export class PortableIssuerSync {
     return this.database((db) => witnessRequired(db, issuer, fingerprint))
   }
 
-  requireWitness(issuer, fingerprint, binding) {
+  requireWitness(issuer, fingerprint, binding, allowInitial = true) {
     return this.write((db) => {
       db.exec(schema)
       initializeWitnessedRevisions(db)
-      const pinned = db.prepare('SELECT binding FROM receiver_witness_agreements WHERE issuer = ? AND fingerprint = ?')
-        .get(issuer, fingerprint)
-      if (pinned && pinned.binding !== binding) return false
+      const pinned = pinnedWitnessBinding(db, issuer, fingerprint)
+      if ((pinned && pinned !== binding) || (!pinned && !allowInitial)) return false
       if (!pinned && binding !== undefined) {
         const legacy = db.prepare('SELECT 1 FROM receiver_required_revision_witnesses WHERE issuer = ? AND fingerprint = ?')
           .get(issuer, fingerprint)
@@ -207,19 +219,47 @@ export class PortableIssuerSync {
 
   rememberWitness(issuer, fingerprint, rows) {
     return this.write((db) => {
-      db.prepare(storeObserved).run(issuer, fingerprint, JSON.stringify(rows.filter(({ revision }) => revision !== null)))
-      mergeWitnessedRevisions(db, issuer, fingerprint, rows)
+      storeWitnessRows(db, issuer, fingerprint, rows)
       return readWitnessedRevisions(db, issuer, fingerprint, rows.map(({ record_id }) => record_id))
     })
   }
 
-  rememberMemberWitnesses(issuer, fingerprint, ids, members) {
-    return this.write((db) => members.map(({ fingerprint: member, live }) => {
-      const scope = JSON.stringify([fingerprint, member])
-      if (live.size) mergeWitnessedRevisions(db, issuer, scope, [...live.values()])
-      const retained = new Map(readWitnessedRevisions(db, issuer, scope, ids).map((row) => [row.record_id, row]))
-      return { live, retained }
-    }))
+  rememberMemberWitnesses(issuer, fingerprint, policy, ids, members) {
+    return this.write((db) => {
+      if (pinnedWitnessBinding(db, issuer, fingerprint) !== policy.storageBinding) return undefined
+      const observations = members.map(({ fingerprint: member, live }) => {
+        const scope = policy.epoch === undefined ? JSON.stringify([fingerprint, member]) : JSON.stringify([fingerprint, policy.epoch, member])
+        if (live.size) mergeWitnessedRevisions(db, issuer, scope, [...live.values()])
+        const retained = new Map(readWitnessedRevisions(db, issuer, scope, ids).map((row) => [row.record_id, row]))
+        return { live, retained }
+      })
+      const certified = certifiedWitnessRows(observations, policy.required)
+      if (certified.length) storeWitnessRows(db, issuer, fingerprint, certified)
+      return observations
+    })
+  }
+
+  adoptWitnessHandoff(issuer, predecessor, handoff) {
+    const pinned = this.issuers.get(issuer)
+    const to = pinned?.revisionWitnesses
+    if (!to?.epoch) throw new TypeError('Configure the successor witness epoch before adopting a handoff.')
+    const from = configuredWitnessEpoch(predecessor, pinned.fingerprint)
+    const { records } = verifiedHandoff(issuer, pinned, from, to, handoff, true)
+    return this.write((db) => {
+      db.exec(schema)
+      initializeWitnessedRevisions(db)
+      const { fingerprint } = pinned
+      const binding = pinnedWitnessBinding(db, issuer, fingerprint)
+      if (binding === to.storageBinding) return false
+      if (binding !== from.storageBinding && (binding || witnessRequired(db, issuer, fingerprint))) {
+        throw new Error('The handoff predecessor does not match the pinned receiver policy.')
+      }
+      storeWitnessRows(db, issuer, fingerprint, records)
+      db.prepare(`INSERT INTO receiver_witness_agreements VALUES (?, ?, ?)
+        ON CONFLICT(issuer, fingerprint) DO UPDATE SET binding = excluded.binding`).run(issuer, fingerprint, to.storageBinding)
+      db.prepare('INSERT OR IGNORE INTO receiver_required_revision_witnesses VALUES (?, ?)').run(issuer, fingerprint)
+      return true
+    })
   }
 
   witnessedScopes() {

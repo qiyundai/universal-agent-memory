@@ -2,7 +2,7 @@ import { issuerFingerprint as fingerprintKey } from './portable-attestations.mjs
 
 const maxMembers = 16
 
-export function normalizeRevisionWitnesses(config, issuerFingerprint) {
+export function normalizeWitnessRoster(config, issuerFingerprint) {
   const { members, maxFaults } = config ?? {}
   if (!Array.isArray(members) || !members.length || members.length > maxMembers ||
     !Number.isInteger(maxFaults) || maxFaults < 0 || maxFaults >= members.length ||
@@ -13,20 +13,29 @@ export function normalizeRevisionWitnesses(config, issuerFingerprint) {
   const fingerprints = new Set([issuerFingerprint])
   const normalized = Array.from(members, (member) => {
     const key = member?.publicKey
-    const check = member?.check
     const publicKey = Buffer.isBuffer(key) ? key.toString('utf8') : key
     const fingerprint = fingerprintKey(publicKey)
-    if (!fingerprint || fingerprints.has(fingerprint) || typeof check !== 'function') {
-      throw new TypeError('Revision witnesses require distinct nonissuer Ed25519 keys and check functions.')
+    if (!fingerprint || fingerprints.has(fingerprint)) {
+      throw new TypeError('Revision witnesses require distinct nonissuer Ed25519 keys.')
     }
     fingerprints.add(fingerprint)
-    return { fingerprint, publicKey, check: check.bind(member) }
+    return { fingerprint, publicKey }
   })
   return {
     members: normalized,
     required: Math.floor((normalized.length + maxFaults) / 2) + 1,
     binding: JSON.stringify([normalized.map(({ fingerprint }) => fingerprint).sort(), maxFaults]),
   }
+}
+
+export function normalizeRevisionWitnesses(config, issuerFingerprint) {
+  const policy = normalizeWitnessRoster(config, issuerFingerprint)
+  const members = policy.members.map((member, index) => {
+    const entry = config.members[index]
+    if (typeof entry.check !== 'function') throw new TypeError('Each revision witness needs a check function.')
+    return { ...member, check: entry.check.bind(entry) }
+  })
+  return { ...policy, members }
 }
 
 function validRevision(value) {

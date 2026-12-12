@@ -3,19 +3,21 @@ import { derivedCommitment, inspectDerived, markdownDigest, signDerived, verifyD
 import { appendIssuerRevision, appendObservedIssuerRevision, issuerRevisionFloors, readIssuerChanges, watchIssuerChanges } from './portable-issuer-journal.mjs'
 import { excludeObservedIssuerRevisions, PortableIssuerSync, requestIssuer } from './portable-issuer-sync.mjs'
 import { signRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
-import { certifiedWitnessRows, witnessAgreement } from './portable-witness-agreement.mjs'
+import { witnessAgreement } from './portable-witness-agreement.mjs'
 
 const maxDependencies = 100
 const maxResults = 20
 const candidateLimit = 128
 const maxSearchPasses = 4
 
-async function requestWitnessRows(witness, issuer, issuerKey, recordIds) {
+async function requestWitnessRows(witness, issuer, issuerKey, recordIds, epochPolicy) {
   const nonce = randomBytes(16).toString('hex')
-  const response = await requestIssuer(witness.check, { issuer, issuer_key: issuerKey, nonce, record_ids: recordIds })
+  const scope = epochPolicy?.epoch === undefined ? {} : { epoch: epochPolicy.epoch, policy: epochPolicy.digest }
+  const response = await requestIssuer(witness.check, { issuer, issuer_key: issuerKey, ...scope, nonce, record_ids: recordIds })
   const proof = verifyRevisionWitness(response, witness.publicKey)
   const requested = new Set(recordIds)
   if (!proof || proof.issuer !== issuer || proof.issuer_key !== issuerKey || proof.nonce !== nonce ||
+    proof.epoch !== scope.epoch || proof.policy !== scope.policy ||
     proof.records.length !== requested.size || proof.records.some(({ record_id }) => !requested.has(record_id))) return undefined
   return proof.records
 }
@@ -333,21 +335,18 @@ export class PortableDerivations {
   }
 
   async #witnessVotes(issuer, configuration, ids) {
-    const { fingerprint, revisionWitnesses: { members, required, binding } } = configuration
-    if (!this.issuerSync.requireWitness(issuer, fingerprint, binding)) return undefined
-    const responses = await Promise.all(members.map(async (member) => {
+    const { fingerprint, revisionWitnesses } = configuration
+    if (!this.issuerSync.requireWitness(issuer, fingerprint, revisionWitnesses.storageBinding, !revisionWitnesses.epoch)) return undefined
+    const responses = await Promise.all(revisionWitnesses.members.map(async (member) => {
       const live = new Map()
       for (let offset = 0; offset < ids.length; offset += maxDependencies) {
-        const rows = await requestWitnessRows(member, issuer, fingerprint, ids.slice(offset, offset + maxDependencies))
+        const rows = await requestWitnessRows(member, issuer, fingerprint, ids.slice(offset, offset + maxDependencies), revisionWitnesses)
         if (!rows) break
         for (const row of rows) live.set(row.record_id, row)
       }
       return { fingerprint: member.fingerprint, live }
     }))
-    const observations = this.issuerSync.rememberMemberWitnesses(issuer, fingerprint, ids, responses)
-    const certified = certifiedWitnessRows(observations, required)
-    if (certified.length) this.issuerSync.rememberWitness(issuer, fingerprint, certified)
-    return observations
+    return this.issuerSync.rememberMemberWitnesses(issuer, fingerprint, revisionWitnesses, ids, responses)
   }
 
   async #verifyOrigins(entries) {
@@ -679,6 +678,10 @@ export class PortableDerivations {
         commitment: entryCommitment(entry) } :
         { record_id, status: 'unavailable' }
     })
+  }
+
+  adoptWitnessHandoff(issuer, predecessor, handoff) {
+    return this.issuerSync.adoptWitnessHandoff(issuer, predecessor, handoff)
   }
 
   readExportChanges(options, authorization) {

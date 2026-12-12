@@ -13,8 +13,13 @@ const receiptFields = ['endpoint', 'space_id', 'record_id', 'revision', 'witness
 const ancestorFields = ['id', 'revision']
 const committedAncestorFields = [...ancestorFields, 'commitment']
 const witnessFields = ['version', 'issuer', 'issuer_key', 'nonce', 'records']
+const epochWitnessFields = ['version', 'issuer', 'issuer_key', 'epoch', 'policy', 'nonce', 'records']
 const witnessRecordFields = ['record_id', 'revision']
 const committedWitnessRecordFields = [...witnessRecordFields, 'commitment', 'conflict']
+const checkpointFields = ['version', 'issuer', 'issuer_key', 'records']
+const committedCheckpointRecordFields = [...witnessRecordFields, 'commitment']
+const handoffFields = ['version', 'issuer', 'issuer_key', 'from_epoch', 'to_epoch', 'from_policy', 'to_policy', 'snapshot']
+const maxHandoffMembers = 16
 
 const schema = `
   CREATE TABLE IF NOT EXISTS authority (slot INTEGER PRIMARY KEY, binding TEXT NOT NULL) STRICT;
@@ -74,6 +79,10 @@ function revision(value) {
   return Number.isSafeInteger(value) && value > 0
 }
 
+function validEpoch(value) {
+  return Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0)
+}
+
 function isCommitment(value) {
   return typeof value === 'string' && value.length === 64 && /^[a-f0-9]{64}$/u.test(value)
 }
@@ -107,13 +116,16 @@ function authorityKey(url, space) {
   return JSON.stringify([url, space])
 }
 
-function signingAuthority(value) {
-  requireValue(object(value))
-  const url = endpoint(value.endpoint, true)
-  const bytes = canonicalBase64(value.public_key, 128)
+function signingKey(value) {
+  const bytes = canonicalBase64(value, 128)
   const key = createPublicKey({ key: bytes, format: 'der', type: 'spki' })
   requireValue(key.asymmetricKeyType === 'ed25519' && key.export({ format: 'der', type: 'spki' }).equals(bytes))
-  return { url, key, bearer: credential(value.bearer), fingerprint: createHash('sha256').update(bytes).digest('base64url') }
+  return { key, fingerprint: createHash('sha256').update(bytes).digest('base64url') }
+}
+
+function signingAuthority(value) {
+  requireValue(object(value))
+  return { ...signingKey(value.public_key), url: endpoint(value.endpoint, true), bearer: credential(value.bearer) }
 }
 
 function configuredIssuer(value) {
@@ -127,15 +139,29 @@ function configuredWitness(value) {
   return { ...authority, binding: JSON.stringify([authority.url.href, value.public_key]) }
 }
 
+function witnessRoster(members, max_faults, epoch, issuer) {
+  requireValue(Number.isSafeInteger(max_faults) && max_faults >= 0 && members.length > max_faults)
+  const keys = new Set(members.map(({ fingerprint }) => fingerprint))
+  requireValue(keys.size === members.length && !keys.has(issuer.fingerprint))
+  const fingerprints = [...keys].sort()
+  const binding = JSON.stringify({ members: fingerprints, max_faults, ...(epoch === undefined ? {} : { epoch }) })
+  const digest = createHash('sha256').update(JSON.stringify([fingerprints, max_faults]), 'utf8').digest('hex')
+  return { members, epoch, minimum: Math.floor((members.length + max_faults) / 2) + 1, binding, digest }
+}
+
 function configuredQuorum(value, issuer, secrets) {
-  const { members, max_faults } = fields(value, ['members', 'max_faults'])
-  requireValue(Array.isArray(members) && Number.isSafeInteger(max_faults) && max_faults >= 0 && members.length > max_faults)
+  const epochBound = object(value) && Object.hasOwn(value, 'epoch')
+  const { members, max_faults, epoch } = fields(value, epochBound ? ['members', 'max_faults', 'epoch'] : ['members', 'max_faults'])
+  requireValue(Array.isArray(members) && (!epochBound || (validEpoch(epoch) && members.length <= maxHandoffMembers)))
   const configured = members.map(signingAuthority)
-  const keys = new Set(configured.map(({ fingerprint }) => fingerprint))
-  requireValue(keys.size === configured.length && !keys.has(issuer.fingerprint) &&
-    configured.every(({ url }) => avoidsSecrets(url.href, secrets)))
-  return { members: configured, minimum: Math.floor((configured.length + max_faults) / 2) + 1,
-    binding: JSON.stringify({ members: [...keys].sort(), max_faults }) }
+  requireValue(configured.every(({ url }) => avoidsSecrets(url.href, secrets)))
+  return witnessRoster(configured, max_faults, epoch, issuer)
+}
+
+function configuredPredecessor(value, issuer) {
+  const { epoch, max_faults, members } = fields(value, ['epoch', 'max_faults', 'members'])
+  requireValue(validEpoch(epoch) && Array.isArray(members) && members.length <= maxHandoffMembers)
+  return witnessRoster(members.map((member) => signingKey(fields(member, ['public_key']).public_key)), max_faults, epoch, issuer)
 }
 
 function configuredPublishers(values) {
@@ -151,15 +177,84 @@ function configuredPublishers(values) {
   return publishers
 }
 
-function signedPayload(value, key, domain, limit) {
+function signedPayload(value, key, domain, limit, versions = [1, 2]) {
   const bundle = fields(value, ['payload', 'signature'])
   const bytes = canonicalBase64(bundle.payload, limit)
   const signature = canonicalBase64(bundle.signature, 86)
   const json = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
   const decoded = JSON.parse(json)
-  requireValue(object(decoded) && (decoded.version === 1 || decoded.version === 2) && signature.length === 64 &&
+  requireValue(object(decoded) && versions.includes(decoded.version) && signature.length === 64 &&
     verify(null, Buffer.from(`${domain}-v${decoded.version}.${bundle.payload}`, 'ascii'), key, signature))
   return { bundle, decoded, json }
+}
+
+function checkpointRows(envelope, issuer) {
+  const { decoded, json } = signedPayload(envelope, issuer.key, 'uam-revision-checkpoint', 128 * 1024)
+  const payload = fields(decoded, checkpointFields)
+  requireValue(payload.issuer === issuer.name && payload.issuer_key === issuer.fingerprint &&
+    Array.isArray(payload.records) && payload.records.length > 0 && payload.records.length <= 100)
+  const records = payload.records.map((value) => fields(value, payload.version === 1 ? witnessRecordFields : committedCheckpointRecordFields))
+  requireValue(records.every((row) => text(row.record_id, 128) && avoidsSecrets(row.record_id, issuer.secrets) && revision(row.revision) &&
+    (payload.version === 1 || row.commitment === null || isCommitment(row.commitment))) &&
+    new Set(records.map(({ record_id }) => record_id)).size === records.length && JSON.stringify({ ...payload, records }) === json)
+  return records
+}
+
+function checkpointSnapshot(envelopes, issuer) {
+  requireValue(Array.isArray(envelopes) && envelopes.length <= 1024)
+  const rows = new Map()
+  for (const envelope of envelopes) {
+    for (const { record_id, revision, commitment = null } of checkpointRows(envelope, issuer)) {
+      const previous = rows.get(record_id)
+      if (!previous || revision > previous.revision) {
+        rows.set(record_id, { record_id, revision, commitment, conflict: false })
+      } else if (previous.revision === revision && !previous.conflict && commitment !== null && commitment !== previous.commitment) {
+        previous.conflict = previous.commitment !== null
+        previous.commitment = previous.conflict ? null : commitment
+      }
+    }
+  }
+  const records = [...rows.values()].map((row) => ({ key: Buffer.from(row.record_id, 'utf8'), row }))
+    .sort((left, right) => Buffer.compare(left.key, right.key)).map(({ row }) => row)
+  const body = { issuer: issuer.name, issuer_key: issuer.fingerprint, records }
+  const digest = createHash('sha256').update('uam-witness-snapshot-v1.').update(JSON.stringify(body)).digest('hex')
+  return { records, digest }
+}
+
+function handoffQuorum(proofs, roster, payload, role) {
+  requireValue(Array.isArray(proofs) && proofs.length <= maxHandoffMembers)
+  const keys = new Map(roster.members.map(({ fingerprint, key }) => [fingerprint, key]))
+  const message = Buffer.from(`uam-witness-handoff-${role}-v1.${payload}`, 'ascii')
+  const verified = new Set()
+  for (const entry of proofs) {
+    try {
+      const { fingerprint, envelope } = fields(entry, ['fingerprint', 'envelope'])
+      const key = keys.get(fingerprint)
+      if (!key || verified.has(fingerprint)) continue
+      const { payload: claimed, signature: encoded } = fields(envelope, ['payload', 'signature'])
+      if (claimed !== payload) continue
+      const signature = canonicalBase64(encoded, 86)
+      if (signature.length === 64 && verify(null, message, key, signature)) verified.add(fingerprint)
+    } catch {}
+  }
+  return verified.size >= roster.minimum
+}
+
+function verifiedHandoff(value, successor, issuer) {
+  requireValue(successor?.epoch > 0)
+  const { predecessor, transition, checkpoints, retirement, installation } =
+    fields(value, ['predecessor', 'transition', 'checkpoints', 'retirement', 'installation'])
+  const from = configuredPredecessor(predecessor, issuer)
+  const handoff = fields(transition, handoffFields)
+  requireValue(handoff.version === 1 && handoff.issuer === issuer.name && handoff.issuer_key === issuer.fingerprint &&
+    validEpoch(handoff.from_epoch) && validEpoch(handoff.to_epoch) && handoff.from_epoch === from.epoch &&
+    handoff.to_epoch === successor.epoch && successor.epoch === from.epoch + 1 && handoff.from_policy === from.digest &&
+    handoff.to_policy === successor.digest && from.digest !== successor.digest)
+  const snapshot = checkpointSnapshot(checkpoints, issuer)
+  requireValue(handoff.snapshot === snapshot.digest)
+  const payload = Buffer.from(JSON.stringify(handoff), 'utf8').toString('base64url')
+  requireValue(handoffQuorum(retirement, from, payload, 'retired') && handoffQuorum(installation, successor, payload, 'installed'))
+  return { previousBinding: from.binding, records: snapshot.records }
 }
 
 function signedRecord(value, issuer, secrets) {
@@ -294,14 +389,18 @@ function knownWitnessCurrent(db, candidate) {
   })
 }
 
-async function witnessRevisions({ issuer, signal, secrets }, ids, witness) {
+async function witnessRevisions({ issuer, signal, secrets, quorum }, ids, witness) {
   const nonce = randomBytes(16).toString('hex')
-  const request = { issuer: issuer.name, issuer_key: issuer.fingerprint, nonce, record_ids: ids }
-  const { decoded, json } = signedPayload(await post(witness, witness.url, request, signal), witness.key, 'uam-revision-witness', maxReply)
-  const payload = fields(decoded, witnessFields)
+  const epoch = quorum?.epoch
+  const epochBound = epoch !== undefined
+  const scope = epochBound ? { epoch, policy: quorum.digest } : {}
+  const request = { issuer: issuer.name, issuer_key: issuer.fingerprint, ...scope, nonce, record_ids: ids }
+  const reply = await post(witness, witness.url, request, signal)
+  const { decoded, json } = signedPayload(reply, witness.key, 'uam-revision-witness', maxReply, epochBound ? [3] : [1, 2])
+  const payload = fields(decoded, epochBound ? epochWitnessFields : witnessFields)
   requireValue(payload.issuer === request.issuer && payload.issuer_key === request.issuer_key &&
-    payload.nonce === nonce)
-  const committed = payload.version === 2
+    payload.nonce === nonce && (!epochBound || (validEpoch(payload.epoch) && payload.epoch === epoch && payload.policy === quorum.digest)))
+  const committed = payload.version !== 1
   const records = [...byId(payload.records, ids).values()].map((row) => fields(row, committed ? committedWitnessRecordFields : witnessRecordFields))
   requireValue(records.every((row) => row.revision === null || revision(row.revision)) &&
     JSON.stringify({ ...payload, records }) === json)
@@ -338,10 +437,11 @@ async function witnessedCandidates(db, config, candidates) {
 }
 
 async function quorumCandidates(db, config, candidates) {
-  const { members, minimum } = config.quorum
+  const { members, minimum, epoch } = config.quorum
+  const memberKey = ({ fingerprint }) => epoch === undefined ? fingerprint : `${epoch}:${fingerprint}`
   const retained = db.prepare('SELECT revision, commitment, conflict FROM quorum_observed WHERE member_key = ? AND id = ?')
-  const current = (candidate) => knownCurrent(db, candidate) && !candidate.origins.some(({ id, revision }) =>
-    members.filter(({ fingerprint }) => retained.get(fingerprint, id)?.revision > revision).length >= minimum)
+  const current = (candidate) => knownCurrent(db, candidate) && knownWitnessCurrent(db, candidate) && !candidate.origins.some(({ id, revision }) =>
+    members.filter((member) => retained.get(memberKey(member), id)?.revision > revision).length >= minimum)
   let eligible = candidates.filter(current)
   if (!eligible.length) return { candidates: [], complete: true }
   const rememberMember = db.prepare(mergeWitnessRows('quorum_observed', ['member_key', 'id']))
@@ -351,17 +451,17 @@ async function quorumCandidates(db, config, candidates) {
     const replies = await Promise.allSettled(members.map((member) => witnessRevisions(config, group, member)))
     for (const [index, reply] of replies.entries()) {
       if (reply.status !== 'fulfilled') continue
-      const { fingerprint } = members[index]
+      const key = memberKey(members[index])
       for (const row of reply.value) {
         fresh[index].set(row.record_id, row)
-        if (row.revision !== null) rememberMember.run(fingerprint, row.record_id, row.revision, row.commitment, Number(row.conflict))
+        if (row.revision !== null) rememberMember.run(key, row.record_id, row.revision, row.commitment, Number(row.conflict))
       }
     }
     eligible = eligible.filter(current)
     if (!eligible.length) return { candidates: [], complete: true }
   }
-  const verified = eligible.filter((candidate) => members.filter(({ fingerprint }, index) => candidate.origins.every((reference) =>
-    exactWitness(reference, fresh[index].get(reference.id)) && exactWitness(reference, retained.get(fingerprint, reference.id))
+  const verified = eligible.filter((candidate) => members.filter((member, index) => candidate.origins.every((reference) =>
+    exactWitness(reference, fresh[index].get(reference.id)) && exactWitness(reference, retained.get(memberKey(member), reference.id))
   )).length >= minimum)
   return { candidates: verified, complete: verified.length === eligible.length }
 }
@@ -554,8 +654,26 @@ async function scratchFile(value) {
   return file
 }
 
+function pinWitnessPolicy(db, binding, epoch, handoff) {
+  const pinned = db.prepare('SELECT binding FROM witness_authority WHERE slot = 1').get()?.binding
+  if (handoff) {
+    requireValue(pinned === undefined || pinned === handoff.previousBinding || pinned === binding)
+    if (pinned !== binding) {
+      const write = db.prepare(mergeWitnessRows('witness_observed', ['id']))
+      for (const row of handoff.records) write.run(row.record_id, row.revision, row.commitment, Number(row.conflict))
+      remember(db, handoff.records)
+      db.prepare('INSERT INTO witness_authority VALUES (1, ?) ON CONFLICT(slot) DO UPDATE SET binding = excluded.binding').run(binding)
+    }
+  } else if (pinned === undefined && binding !== undefined) {
+    requireValue(epoch === undefined || epoch === 0)
+    db.prepare('INSERT INTO witness_authority VALUES (1, ?)').run(binding)
+  } else {
+    requireValue(pinned === binding)
+  }
+}
+
 async function execute(input, ids, secrets) {
-  requireValue(input.api_version === 1 && ['import', 'recall'].includes(input.operation))
+  requireValue(input.api_version === 1 && ['import', 'recall', 'adopt_witness_handoff'].includes(input.operation))
   requireValue(process.env.NODE_USE_ENV_PROXY !== '1' && !process.execArgv.includes('--use-env-proxy') &&
     !/(?:^|[\s"])--use-env-proxy(?:[\s"=]|$)/u.test(process.env.NODE_OPTIONS ?? ''))
   const issuer = { ...configuredIssuer(input.issuer), secrets }
@@ -565,6 +683,9 @@ async function execute(input, ids, secrets) {
   const witnessBinding = quorum?.binding ?? witness?.binding
   requireValue(!witness || witness.fingerprint !== issuer.fingerprint)
   requireValue(avoidsSecrets(issuer.binding, secrets) && avoidsSecrets(witnessBinding, secrets))
+  const adopting = input.operation === 'adopt_witness_handoff'
+  requireValue(adopting ? input.record_ids.length === 0 : input.witness_handoff === undefined)
+  const handoff = adopting ? verifiedHandoff(input.witness_handoff, quorum, issuer) : undefined
   const publishers = configuredPublishers(input.publishers)
   const file = await scratchFile(input.file)
   const config = { input, issuer, witness, quorum, publishers, ids, secrets, publisherHeads: new Map(),
@@ -576,14 +697,13 @@ async function execute(input, ids, secrets) {
       db.exec(schema)
       db.prepare('INSERT OR IGNORE INTO authority VALUES (1, ?)').run(issuer.binding)
       requireValue(db.prepare('SELECT binding FROM authority WHERE slot = 1').get().binding === issuer.binding)
-      if (witnessBinding) db.prepare('INSERT OR IGNORE INTO witness_authority VALUES (1, ?)').run(witnessBinding)
-      requireValue(db.prepare('SELECT binding FROM witness_authority WHERE slot = 1').get()?.binding === witnessBinding)
+      pinWitnessPolicy(db, witnessBinding, quorum?.epoch, handoff)
       if (witness && !db.prepare("SELECT 1 FROM pragma_table_info('witness_observed') WHERE name = 'commitment'").get()) {
         db.exec(`ALTER TABLE witness_observed ADD COLUMN commitment TEXT;
           ALTER TABLE witness_observed ADD COLUMN conflict INTEGER NOT NULL DEFAULT 0 CHECK(conflict IN (0, 1))`)
       }
       db.prepare('INSERT OR IGNORE INTO scope VALUES (1, ?, NULL, NULL, NULL, 0)').run(randomUUID())
-      const result = await scopedOperation(db, config)
+      const result = handoff ? { records: [], complete: true } : await scopedOperation(db, config)
       db.exec('COMMIT')
       return result
     } catch (error) {

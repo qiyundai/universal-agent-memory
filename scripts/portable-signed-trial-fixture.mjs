@@ -31,7 +31,9 @@ const changesResult = z.union([resetResult, z.strictObject({
   cursor, through: cursor, has_more: z.boolean(),
 })])
 const revisionWitnessRequest = z.strictObject({ issuer: text(256), issuer_key: z.string().regex(/^[A-Za-z0-9_-]{43}$/u),
+  epoch: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(), policy: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
   nonce: z.string().regex(/^[0-9a-f]{32}$/u), record_ids: recordIds(100) })
+  .refine(({ epoch, policy }) => (epoch === undefined) === (policy === undefined))
 
 class InvalidRequest extends Error {
   constructor(status, code) {

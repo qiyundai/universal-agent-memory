@@ -3,6 +3,7 @@ import { issuerFingerprint } from './portable-attestations.mjs'
 
 const checkpoint = {
   domain: 'uam-revision-checkpoint-',
+  versions: [1, 2],
   input: ['issuer', 'records'],
   payload: ['version', 'issuer', 'issuer_key', 'records'],
   contentRow: ['record_id', 'revision', 'commitment'],
@@ -10,10 +11,17 @@ const checkpoint = {
 }
 const witness = {
   domain: 'uam-revision-witness-',
+  versions: [1, 2],
   input: ['issuer', 'issuer_key', 'nonce', 'records'],
   payload: ['version', 'issuer', 'issuer_key', 'nonce', 'records'],
   contentRow: ['record_id', 'revision', 'commitment', 'conflict'],
   hasNonce: true,
+}
+const epochWitness = {
+  ...witness,
+  versions: [3],
+  input: ['issuer', 'issuer_key', 'epoch', 'policy', 'nonce', 'records'],
+  payload: ['version', 'issuer', 'issuer_key', 'epoch', 'policy', 'nonce', 'records'],
 }
 const envelopeFields = ['payload', 'signature']
 const revisionRow = ['record_id', 'revision']
@@ -54,8 +62,12 @@ function validContent(row, kind) {
 
 function canonicalPayload(value, kind) {
   const payload = exactFields(value, kind.payload)
-  if (!payload || (payload.version !== 1 && payload.version !== 2) || !validText(payload.issuer, 256) ||
+  if (!payload || !kind.versions.includes(payload.version) || !validText(payload.issuer, 256) ||
     decodeBase64url(payload.issuer_key, 43)?.length !== 32) {
+    return undefined
+  }
+  if (kind === epochWitness && (!Number.isSafeInteger(payload.epoch) || payload.epoch < 0 ||
+    typeof payload.policy !== 'string' || payload.policy.length !== 64 || /[^0-9a-f]/u.test(payload.policy))) {
     return undefined
   }
   if (kind.hasNonce && (typeof payload.nonce !== 'string' || payload.nonce.length !== 32 || /[^0-9a-f]/u.test(payload.nonce))) {
@@ -67,14 +79,15 @@ function canonicalPayload(value, kind) {
   }
   const result = []
   const ids = new Set()
-  const rowFields = payload.version === 2 ? kind.contentRow : revisionRow
+  const hasContent = payload.version !== 1
+  const rowFields = hasContent ? kind.contentRow : revisionRow
   for (let index = 0; index < records.length; index++) {
     const item = Object.getOwnPropertyDescriptor(records, String(index))
     if (!item?.enumerable || !Object.hasOwn(item, 'value')) return undefined
     const row = exactFields(item.value, rowFields)
     if (!row || !validText(row.record_id, 128) || ids.has(row.record_id)) return undefined
     if (!(kind.hasNonce && row.revision === null) && (!Number.isSafeInteger(row.revision) || row.revision < 1)) return undefined
-    if (payload.version === 2 && !validContent(row, kind)) return undefined
+    if (hasContent && !validContent(row, kind)) return undefined
     ids.add(row.record_id)
     result.push(row)
   }
@@ -108,7 +121,8 @@ function signProof(value, privateKey, kind) {
   if (!input) throw new TypeError('Provide a revision proof payload.')
   const key = privateEd25519(privateKey)
   const issuerKey = kind.hasNonce ? input.issuer_key : issuerFingerprint(createPublicKey(key))
-  const payload = canonicalPayload({ version: signingVersion(input.records), ...input, issuer_key: issuerKey }, kind)
+  const version = kind === epochWitness ? 3 : signingVersion(input.records)
+  const payload = canonicalPayload({ version, ...input, issuer_key: issuerKey }, kind)
   if (!payload) throw new TypeError('Provide a valid revision proof payload.')
   const wire = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
   if (wire.length > maxEncodedPayload) throw new RangeError('The revision proof is too large.')
@@ -123,7 +137,8 @@ function readEnvelope(envelope, kind) {
     const signature = decodeBase64url(value.signature, 86)
     if (!payloadBytes || signature?.length !== 64) return undefined
     const json = utf8.decode(payloadBytes)
-    const payload = canonicalPayload(JSON.parse(json), kind)
+    const decoded = JSON.parse(json)
+    const payload = canonicalPayload(decoded, kind === witness && decoded?.version === 3 ? epochWitness : kind)
     if (!payload || JSON.stringify(payload) !== json) return undefined
     return { payload, wire: value.payload, signature }
   } catch {
@@ -157,7 +172,8 @@ export function verifyRevisionCheckpoint(envelope, publicKey) {
 }
 
 export function signRevisionWitness(payload, privateKey) {
-  return signProof(payload, privateKey, witness)
+  const bound = payload && (Object.hasOwn(payload, 'epoch') || Object.hasOwn(payload, 'policy'))
+  return signProof(payload, privateKey, bound ? epochWitness : witness)
 }
 
 export function verifyRevisionWitness(envelope, publicKey) {
