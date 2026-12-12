@@ -38,7 +38,7 @@ jobs:
         run: node scripts/portable-signed-service-trial.mjs --https --pull --follow
       - name: Verify quiet witness restoration with selective checkpoint replay
         run: node scripts/portable-signed-service-trial.mjs --https --pull --follow --repair
-      - name: Verify batched checkpoint delivery across restart and rate limits
+      - name: Verify batched checkpoint delivery across restart, rate limits, and source stalls
         run: node scripts/portable-signed-batch-delivery-trial.mjs
       - name: Upload the standalone signed receiver
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

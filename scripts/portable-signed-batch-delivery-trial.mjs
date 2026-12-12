@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { issuerFingerprint } from './portable-attestations.mjs'
+import { derivedCommitment, issuerFingerprint, signDerived } from './portable-attestations.mjs'
 import { signRevisionCheckpoint, verifyRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
 import { PortableRevisionWitness } from './portable-revision-witness.mjs'
 import { openPublicationReconciler } from './portable-signed-reconcile.mjs'
@@ -14,6 +14,7 @@ import { openRevisionWitnessService } from './portable-signed-service.mjs'
 const issuer = 'batch-delivery-fixture'
 const signing = { issuer, ...generateKeyPairSync('ed25519') }
 const issuerKey = issuerFingerprint(signing.publicKey)
+const source = { endpoint: 'http://127.0.0.1:1/mcp', spaceId: 'synthetic-batch-source' }
 const digest = (value) => createHash('sha256').update(value).digest('hex')
 const keyOf = ({ payload, signature }) => digest(payload + '.' + signature)
 const token = () => randomBytes(32).toString('base64url')
@@ -22,8 +23,8 @@ const resources = []
 await mkdir('.generated', { recursive: true })
 const directory = await mkdtemp(resolve('.generated/portable-signed-batch-delivery-'))
 
-function job(sourceId, recordId, revision) {
-  const row = { record_id: recordId, revision, commitment: digest(`${recordId}@${revision}`) }
+function job(sourceId, recordId, revision, commitment = digest(`${recordId}@${revision}`)) {
+  const row = { record_id: recordId, revision, commitment }
   const checkpoint = signRevisionCheckpoint({ issuer, records: [row] }, signing.privateKey)
   return { sourceId, row, checkpoint, key: keyOf(checkpoint) }
 }
@@ -170,11 +171,15 @@ function persistedBatch(file, target) {
   return row && JSON.stringify({ payload: row.payload, signature: row.signature })
 }
 
-async function seededState(name, jobs, targets, { legacyAcknowledgments = false } = {}) {
+function emptyFeed() {
+  return { changes: [], cursor: null, through: null, has_more: false }
+}
+
+async function seededState(name, jobs, targets, { legacyAcknowledgments = false, pending = [], receiver } = {}) {
   const file = join(directory, `${name}-publication.sqlite`)
-  const options = { file, source: { endpoint: 'http://127.0.0.1:1/mcp', spaceId: 'synthetic-batch-source' }, signing,
-    recordIds: jobs.map(({ sourceId }) => sourceId), witnessAuditIntervalMs: 60_000, receiver: {
-      async readSourceChanges() { return { changes: [], cursor: null, through: null, has_more: false } },
+  const options = { file, source, signing,
+    recordIds: [...jobs.map(({ sourceId }) => sourceId), ...pending], witnessAuditIntervalMs: 60_000, receiver: receiver ?? {
+      readSourceChanges: emptyFeed,
       async copyPublishedMarkdown() { assert.fail('A quiet source attempted to publish during the delivery trial.') },
     } }
   await openPublicationReconciler({ ...options, witnesses: targets.map(({ config: { endpoint, token } }) => ({ endpoint, token })) }).close()
@@ -425,13 +430,141 @@ async function runDeliveryPacing() {
     pendingWitnessAcceptedAfterExpiry: limited.deliveries.at(-1).witnessAccepted, identicalBatchAcrossRetries: true }
 }
 
+function sourceGate() {
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  return { entered: entered.promise, release: release.resolve, hold() {
+    entered.resolve()
+    return release.promise
+  } }
+}
+
+function beforeSourceRelease(event, run, message) {
+  return bounded(Promise.race([event, run.then(() => assert.fail(message))]), message)
+}
+
+async function runFeedStall() {
+  const jobs = fixtureJobs('stalled-feed', 1)
+  const gate = sourceGate()
+  const delivered = Promise.withResolvers()
+  const witness = await openWitness('stalled-feed-witness', { afterDelivery(_delivery, acknowledgment) {
+    delivered.resolve(acknowledgment)
+    return acknowledgment
+  } })
+  const receiver = { async readSourceChanges() {
+    await gate.hold()
+    return emptyFeed()
+  } }
+  const state = await seededState('stalled-feed', jobs, [witness], { receiver })
+  const reconciler = state.open()
+  const run = reconciler.run()
+  try {
+    await beforeSourceRelease(gate.entered, run, 'The source feed did not reach its gate.')
+    assert.deepEqual(await beforeSourceRelease(delivered.promise, run, 'Ready delivery waited for the source feed.'), { accepted: 1 })
+    const proof = await witness.check(jobs)
+    assert.deepEqual(proof, expectedWitnessRows(jobs))
+    gate.release()
+    const summary = await bounded(run, 'Feed reconciliation did not finish after release.')
+    assert.equal(summary.sourceComplete, true)
+    assert.equal(summary.pendingDeliveries, 0)
+    assert.equal(summary.acknowledged, 1)
+    assert.equal(witness.deliveries.length, 1)
+    assert.deepEqual(witness.errors, [])
+    return { signedFloorBeforeSourceRelease: proof[0].revision, checkpointPosts: witness.deliveries.length }
+  } finally {
+    gate.release()
+  }
+}
+
+function fastPublication() {
+  const sourceId = 'stall-a-fast-source'
+  const record = { id: 'derived:stall-fast', space_id: source.spaceId, path: '/fast.md', title: 'Fast synthetic publication',
+    markdown: 'The synthetic publisher completed this record before the other source returned.', revision: 1, status: 'active', derived: true }
+  const payload = { version: 1, issuer, record, receipts: [{ endpoint: source.endpoint, space_id: source.spaceId,
+    record_id: sourceId, revision: 1, witness: 'synthetic-source-cursor' }], ancestors: [] }
+  const bundle = signDerived(payload, signing.privateKey)
+  const publication = job(sourceId, record.id, record.revision, derivedCommitment(payload))
+  return { ...publication, bundle }
+}
+
+async function runPublicationStall() {
+  const [ready, audited] = fixtureJobs('stalled-publication', 2)
+  const fast = fastPublication()
+  const stalledId = 'stall-b-held-source'
+  const gate = sourceGate()
+  const readyDelivered = Promise.withResolvers()
+  const finishFast = Promise.withResolvers()
+  const fastDelivered = Promise.withResolvers()
+  const witness = await openWitness('stalled-publication-witness', { previous: [audited], afterDelivery(delivery, acknowledgment) {
+    const ids = delivery.rows.map(({ record_id }) => record_id)
+    if (ids.includes(ready.row.record_id)) readyDelivered.resolve(acknowledgment)
+    if (ids.includes(fast.row.record_id)) fastDelivered.resolve(acknowledgment)
+    return acknowledgment
+  } })
+  const sourceCalls = []
+  const receiver = {
+    readSourceChanges: emptyFeed,
+    async copyPublishedMarkdown(sourceId) {
+      sourceCalls.push(sourceId)
+      if (sourceId === fast.sourceId) {
+        await finishFast.promise
+        return fast.row.record_id
+      }
+      assert.equal(sourceId, stalledId)
+      await gate.hold()
+      throw new Error('The synthetic source stalled and then became unavailable.')
+    },
+    async exportDerived(id) {
+      assert.equal(id, fast.row.record_id)
+      return fast.bundle
+    },
+    exportDerivedRevisionCheckpoint(ids) {
+      assert.deepEqual(ids, [fast.row.record_id])
+      return fast.checkpoint
+    },
+    savePublishedBundle(bundle) { assert.deepEqual(bundle, fast.bundle) },
+  }
+  const state = await seededState('stalled-publication', [ready, audited], [witness], { receiver, pending: [fast.sourceId, stalledId] })
+  inspectState(state.file, (db) => db.prepare('INSERT INTO publication_acks (source_id, witness_key, checkpoint_key) VALUES (?, ?, ?)')
+    .run(audited.sourceId, digest(witness.config.endpoint), audited.key))
+  const reconciler = state.open()
+  const run = reconciler.run()
+  try {
+    assert.deepEqual(await beforeSourceRelease(readyDelivered.promise, run, 'Ready delivery waited for pending publication.'), { accepted: 1 })
+    assert.deepEqual(await witness.check([ready]), expectedWitnessRows([ready]))
+    finishFast.resolve()
+    await beforeSourceRelease(gate.entered, run, 'The second selected publication did not reach its gate.')
+    assert.deepEqual(await beforeSourceRelease(fastDelivered.promise, run, 'A newly committed publication did not wake delivery.'), { accepted: 1 })
+    const floors = await witness.check([ready, fast])
+    assert.deepEqual(floors, expectedWitnessRows([ready, fast]))
+    gate.release()
+    const summary = await bounded(run, 'Publication reconciliation did not finish after release.')
+    assert.deepEqual(sourceCalls, [fast.sourceId, stalledId])
+    assert.deepEqual(witness.deliveries.map(({ rows }) => rows), [batchRows([ready]), batchRows([fast])])
+    assert.deepEqual(witness.audits, [expectedWitnessRows([audited])])
+    assert.equal(summary.auditRequests, 1)
+    assert.equal(summary.published, 1)
+    assert.equal(summary.acknowledged, 2)
+    assert.equal(summary.pendingPublications, 1)
+    assert.equal(summary.pendingDeliveries, 0)
+    assert.deepEqual(witness.errors, [])
+    return { readySignedFloorBeforeSourceRelease: floors[0].revision, newSignedFloorBeforeSourceRelease: floors[1].revision,
+      checkpointPosts: witness.deliveries.length, auditRequests: summary.auditRequests, pendingPublications: summary.pendingPublications }
+  } finally {
+    finishFast.resolve()
+    gate.release()
+  }
+}
+
 try {
   const scaling = await runScaling()
   const lostAcknowledgment = await runLostAckRace()
   const invalidAcknowledgment = await runExcessiveAck()
   const deliveryPacing = await runDeliveryPacing()
+  const stalledFeed = await runFeedStall()
+  const stalledPublication = await runPublicationStall()
   const evidence = { passed: true, scope: 'Synthetic signed publication work and real loopback SQLite witnesses',
-    scaling, lostAcknowledgment, invalidAcknowledgment, deliveryPacing }
+    scaling, lostAcknowledgment, invalidAcknowledgment, deliveryPacing, stalledFeed, stalledPublication }
   const file = join(directory, 'evidence.json')
   await writeFile(file, JSON.stringify(evidence, null, 2) + '\n')
   console.log(JSON.stringify({ evidence: file, ...evidence }))

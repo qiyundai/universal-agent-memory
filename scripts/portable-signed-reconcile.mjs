@@ -18,6 +18,7 @@ const deliveryTimeout = 5_000
 const deliveryLeaseMs = 10_000
 const retryFallbackMs = 5_000
 const minimumRetryMs = 1_000
+const deliveryBlocked = Symbol()
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const loopback = new Set(['127.0.0.1', '[::1]'])
 const weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
@@ -353,7 +354,7 @@ export function openPublicationReconciler({ file, source, receiver, signing, rec
     })
   }
 
-  async function publishPending(signal) {
+  async function publishPending(signal, notify) {
     let published = 0
     for (const job of db.prepare(pendingPublications).all(selected)) {
       if (signal.aborted) break
@@ -368,7 +369,10 @@ export function openPublicationReconciler({ file, source, receiver, signing, rec
       const [row] = proof?.records ?? []
       if (proof?.issuer !== issuing.issuer || proof.records.length !== 1 || row.record_id !== result.record_id ||
         row.revision !== result.revision || !row.commitment) continue
-      if (savePublication(job, result)) published++
+      if (savePublication(job, result)) {
+        published++
+        notify()
+      }
     }
     return published
   }
@@ -470,7 +474,7 @@ export function openPublicationReconciler({ file, source, receiver, signing, rec
       scope()
       const now = Date.now()
       const pacing = db.prepare('SELECT retry_at, lease_until FROM publication_delivery_pacing WHERE witness_key = ?').get(target.key)
-      if (pacing && (pacing.retry_at > now || pacing.lease_until > now)) return undefined
+      if (pacing && (pacing.retry_at > now || pacing.lease_until > now)) return deliveryBlocked
       const batch = stagedDelivery(target)
       if (!batch) return undefined
       const claim = randomUUID()
@@ -506,34 +510,69 @@ export function openPublicationReconciler({ file, source, receiver, signing, rec
     })
   }
 
-  async function deliverPending(signal) {
-    const counts = await Promise.allSettled(targets.map(async (target) => {
-      const audited = await auditPending(target, signal)
-      let acknowledged = 0
-      for (let attempt = 0; attempt < maxDeliveryBatches && !signal.aborted; attempt++) {
-        const batch = reserveDelivery(target)
-        if (!batch) break
-        const result = await deliverCheckpoint(target, batch, signal)
-        acknowledged += completeDelivery(target, batch, result)
-        if (!result.acknowledged) break
+  async function deliverTarget(target, signal, publication) {
+    const audited = await auditPending(target, signal)
+    let acknowledged = 0
+    let attempts = 0
+    while (attempts < maxDeliveryBatches && !signal.aborted) {
+      const available = publication.available.promise
+      const batch = reserveDelivery(target)
+      if (batch === deliveryBlocked) break
+      if (!batch) {
+        if (publication.finished) break
+        await available
+        continue
       }
-      return { ...audited, acknowledged }
-    }))
-    const failed = counts.find(({ status }) => status === 'rejected')
-    if (failed) throw failed.reason
-    const progress = { ...auditCounts(), acknowledged: 0 }
-    for (const { value } of counts) for (const name of Object.keys(progress)) progress[name] += value[name]
-    return auditsEnabled ? progress : { acknowledged: progress.acknowledged }
+      attempts++
+      const result = await deliverCheckpoint(target, batch, signal)
+      acknowledged += completeDelivery(target, batch, result)
+      if (!result.acknowledged) break
+    }
+    return { ...audited, acknowledged }
   }
 
   async function reconcile(signal) {
-    const progress = await catchUp(signal)
-    const published = await publishPending(signal)
-    const deliveries = await deliverPending(signal)
+    const stop = new AbortController()
+    const laneSignal = AbortSignal.any([signal, stop.signal])
+    const publication = { finished: false, available: Promise.withResolvers() }
+    const notify = () => {
+      publication.available.resolve()
+      publication.available = Promise.withResolvers()
+    }
+    const sourceLane = async () => {
+      try {
+        const progress = await catchUp(laneSignal)
+        return { ...progress, published: await publishPending(laneSignal, notify) }
+      } finally {
+        publication.finished = true
+        notify()
+      }
+    }
+    const lanes = [sourceLane, ...targets.map((target) => () => deliverTarget(target, laneSignal, publication))]
+    laneSignal.addEventListener('abort', notify, { once: true })
+    let results
+    try {
+      results = await Promise.allSettled(lanes.map(async (lane) => {
+        try {
+          return await lane()
+        } catch (error) {
+          stop.abort()
+          throw error
+        }
+      }))
+    } finally {
+      laneSignal.removeEventListener('abort', notify)
+    }
+    const failed = results.find(({ status }) => status === 'rejected')
+    if (failed) throw failed.reason
+    const [{ value: progress }, ...targetsResults] = results
+    const delivered = { ...auditCounts(), acknowledged: 0 }
+    for (const { value } of targetsResults) for (const name of Object.keys(delivered)) delivered[name] += value[name]
+    const deliveries = auditsEnabled ? delivered : { acknowledged: delivered.acknowledged }
     scope()
     const remaining = db.prepare(`SELECT count(*) AS count FROM publication_work WHERE ${selectedRecords} AND requested > completed`)
     const remainingReceipts = db.prepare(`SELECT count(*) AS count FROM (${pendingDeliveries})`)
-    return { ...progress, published, ...deliveries, pendingPublications: remaining.get(selected).count,
+    return { ...progress, ...deliveries, pendingPublications: remaining.get(selected).count,
       pendingDeliveries: targets.reduce((sum, target) => sum + remainingReceipts.get(selected, target.key).count, 0) }
   }
 
