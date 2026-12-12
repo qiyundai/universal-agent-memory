@@ -8,7 +8,7 @@ import { makeFixture } from './fixture.mjs'
 import { derivedCommitment, inspectDerived, issuerFingerprint } from './portable-attestations.mjs'
 import { portableAgentClients, runPortableAgent } from './portable-live-clients.mjs'
 import { PortableReceiver } from './portable-receiver.mjs'
-import { verifyRevisionWitness } from './portable-revision-proof.mjs'
+import { signRevisionWitness, verifyRevisionWitness } from './portable-revision-proof.mjs'
 import { PortableRevisionWitness } from './portable-revision-witness.mjs'
 import { openRevisionWitnessEndpoint, openSignedIssuerEndpoint, openSignedReceiptRelay } from './portable-signed-trial-fixture.mjs'
 import { runTrialAdapter } from './portable-trial-adapter.mjs'
@@ -18,7 +18,7 @@ import { cookiesCorrectionPhases, cookiesPrompt } from './portable-trial-guidanc
 const { values } = parseArgs({ options: {
   bundle: { type: 'string', default: '.generated/build' }, 'adapter-command': { type: 'string' },
   'adapter-arg': { type: 'string', multiple: true }, 'live-agent': { type: 'string' }, 'codex-home': { type: 'string' },
-  'revision-witness': { type: 'boolean' },
+  'revision-witness': { type: 'boolean' }, 'witness-agreement': { type: 'boolean' },
 } })
 assert.ok(values['adapter-command'] || !values['adapter-arg'], 'Use --adapter-command with --adapter-arg.')
 assert.ok(!values['live-agent'] || portableAgentClients.includes(values['live-agent']), 'Select codex or claude with --live-agent.')
@@ -26,6 +26,8 @@ assert.ok(values['live-agent'] !== 'codex' || values['codex-home'], 'Codex requi
 const adapter = values['adapter-command'] ?? process.execPath
 const adapterArgs = values['adapter-command'] ? values['adapter-arg'] ?? [] :
   [fileURLToPath(new URL('./portable-signed-interop-receiver.mjs', import.meta.url))]
+const witnessAgreementMode = values['witness-agreement'] === true
+const revisionWitnessMode = values['revision-witness'] || witnessAgreementMode
 const phases = cookiesCorrectionPhases()
 const policyMarkdown = 'For app migrations, cite the versioned document in the handoff. Archive design mockups separately. ☕'
 
@@ -63,6 +65,138 @@ function postProof(endpoint, token) {
     if (!response.ok) throw new Error('The fixture proof authority was unavailable.')
     return response.json()
   }
+}
+
+async function openAgreementMember({ directory, issuer, target, acquire, fixtureSecrets }, label) {
+  const key = signer(label)
+  const holder = new PortableRevisionWitness({ file: join(directory, `${label}.sqlite`),
+    issuers: { [issuer.issuer]: issuer.publicKey }, privateKey: key.privateKey })
+  const state = { label, holder, mode: 'honest', wire: [], minority: [] }
+  const service = await acquire(openRevisionWitnessEndpoint((request) => {
+    if (state.mode === 'offline') throw new Error('The fixture witness is offline.')
+    const envelope = holder.check(request)
+    if (state.mode !== 'minority') return envelope
+    const { issuer, issuer_key, nonce, records } = verifyRevisionWitness(envelope, key.publicKey)
+    const higher = records.map((row) => row.record_id === target
+      ? { ...row, revision: 99, commitment: '99'.repeat(32), conflict: false } : row)
+    const forged = signRevisionWitness({ issuer, issuer_key, nonce, records: higher }, key.privateKey)
+    const signed = verifyRevisionWitness(forged, key.publicKey)
+    assert.equal(signed.records.find(({ record_id }) => record_id === target)?.revision, 99)
+    state.minority.push({ record_id: target, revision: 99, signed: true })
+    return forged
+  }, { observe: (trace) => state.wire.push({ mode: state.mode, ...trace }) }))
+  fixtureSecrets.push(service.token)
+  return {
+    label, holder, wire: state.wire, minority: state.minority,
+    setMode: (mode) => { state.mode = mode },
+    descriptor: { endpoint: service.endpoint, bearer: service.token,
+      public_key: key.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url') },
+    reference: { publicKey: key.publicKey, check: postProof(service.endpoint, service.token) },
+  }
+}
+
+async function runWitnessAgreement({ directory, acquire, issuer, signB, target, checkpointIds, granted, invoke,
+  fixtureSecrets, branches, recovered, chooseIssuer, advance, journalTraffic, publisherTraffic, observeCurrent }) {
+  const maxFaults = 1
+  const required = 3
+  const members = await Promise.all(Array.from({ length: 4 }, (_, index) => openAgreementMember({
+    directory, issuer: signB, target, acquire, fixtureSecrets,
+  }, `agreement-witness-${index + 1}`)))
+  const policy = (roster, faults) => ({ members: roster.map(({ descriptor }) => descriptor), max_faults: faults })
+  const referencePolicy = (roster, faults) => ({ members: roster.map(({ reference }) => reference), maxFaults: faults })
+  const relayStatus = postProof(`${issuer.endpoint}/check`, issuer.bearer)
+  const issuerAuthority = { publicKey: signB.publicKey, check: (ids, options) => relayStatus({ record_ids: ids }, options) }
+  const sourceOptions = (index, file) => ({ file: join(directory, file), endpoint: granted[index].endpoint,
+    spaceId: granted[index].space_id, token: granted[index].bearer })
+  const reference = (file, roster = members, faults = maxFaults) => new PortableReceiver({ ...sourceOptions(0, file),
+    publishers: { policy: new PortableReceiver(sourceOptions(1, 'reference-agreement-policy.sqlite')) },
+    issuers: { [signB.issuer]: { ...issuerAuthority, ...(roster ? { revisionWitnesses: referencePolicy(roster, faults) } : {}) } } })
+  const independent = (operation, bundle, file, roster = members, faults = maxFaults) =>
+    invoke(operation, bundle, file, undefined, roster ? policy(roster, faults) : undefined)
+
+  const commitments = branches.map(({ bundle }) => derivedCommitment(inspectDerived(bundle)))
+  assert.notEqual(commitments[0], commitments[1], 'The r4 branches need distinct signed commitments.')
+  const splitVotes = members.map(({ holder, reference: { publicKey } }, slot) => {
+    const branch = Math.floor(slot / 2)
+    assert.equal(holder.accept(branches[branch].checkpoint), checkpointIds.length)
+    const request = { issuer: signB.issuer, issuer_key: issuerFingerprint(signB.publicKey),
+      nonce: randomBytes(16).toString('hex'), record_ids: checkpointIds }
+    const proof = verifyRevisionWitness(holder.check(request), publicKey)
+    exact(proof?.records.find(({ record_id }) => record_id === target),
+      { record_id: target, revision: 4, commitment: commitments[branch], conflict: false }, 'A split witness did not honestly pin its branch.')
+    return { member: members[slot].label, revision: 4, commitment: commitments[branch] }
+  })
+  for (const [index, { publisher, bundle, statuses }] of branches.entries()) {
+    const record = inspectDerived(bundle).record
+    chooseIssuer(publisher, statuses)
+    const available = statuses.find(({ record_id }) => record_id === target)
+    assert.equal(available.status, 'available', 'The selected branch was already unavailable without quorum checks.')
+    assert.equal(available.commitment, commitments[index], 'The selected issuer did not present the intended split branch.')
+    expectCopy(await independent('import', bundle, `agreement-split-control-${index}.sqlite`, null), record,
+      'Independent comparison without a quorum at r4')
+    const control = await reference(`reference-agreement-split-control-${index}.sqlite`, null).importDerived(bundle)
+    assert.equal(control.markdown, record.markdown, 'The reference comparison did not admit the selected r4 branch.')
+    const issuerRequests = journalTraffic.length
+    const publisherRequests = publisherTraffic.length
+    expectWithheld(await independent('import', bundle, `agreement-split-${index}.sqlite`), record.id,
+      'Fresh independent receiver at a 2–2 split', false)
+    await assert.rejects(reference(`reference-agreement-split-${index}.sqlite`).importDerived(bundle), /unavailable/iu)
+    exact(journalTraffic.length, issuerRequests, 'The split quorum check reached the issuer.')
+    exact(publisherTraffic.length, publisherRequests, 'The split quorum check reached the leaf publishers.')
+  }
+
+  chooseIssuer(recovered.publisher)
+  const checkpointAtFive = recovered.publisher.exportDerivedRevisionCheckpoint(checkpointIds, signB)
+  for (const { holder } of members) assert.equal(holder.accept(checkpointAtFive), 1, 'The witness did not advance to r5.')
+  const recordAtFive = inspectDerived(recovered.bundle).record
+  assert.equal(recordAtFive.revision, 5)
+  const nativeFile = 'reference-agreement.sqlite'
+  const adapterFile = 'independent-agreement.sqlite'
+  const minority = members.at(-1)
+  minority.setMode('offline')
+  expectCopy(await independent('import', recovered.bundle, adapterFile), recordAtFive, 'Independent r5 with one witness offline')
+  const nativeAtFive = await reference(nativeFile).importDerived(recovered.bundle)
+  assert.equal(nativeAtFive.markdown, recordAtFive.markdown, 'Native r5 with one witness offline was not admitted.')
+  assert.ok(minority.wire.some(({ mode, status }) => mode === 'offline' && status === 503), 'One witness did not fail closed on the wire.')
+
+  minority.setMode('minority')
+  expectCopy(await independent('recall', undefined, adapterFile), recordAtFive, 'Independent recall with a signed r99 minority')
+  exact((await reference(nativeFile).recall([nativeAtFive.id])).records, [nativeAtFive], 'Signed r99 minority vetoed native recall.')
+  assert.ok(minority.minority.length >= 2, 'Both receivers must receive a signed r99 minority reply.')
+
+  minority.setMode('honest')
+  const later = await advance()
+  const laterRecord = inspectDerived(later.bundle).record
+  assert.equal(laterRecord.revision, 6)
+  const checkpointAtSix = later.publisher.exportDerivedRevisionCheckpoint(checkpointIds, signB)
+  for (const { holder } of members) assert.equal(holder.accept(checkpointAtSix), 1, 'The witness did not advance to r6.')
+  expectCopy(await independent('import', later.bundle, adapterFile), laterRecord, 'Independent r6 after the minority report')
+  const nativeAtSix = await reference(nativeFile).importDerived(later.bundle)
+  exact([nativeAtSix.id, nativeAtSix.markdown], [nativeAtFive.id, laterRecord.markdown], 'Native r6 did not replace the existing copy.')
+
+  const reordered = members.toReversed()
+  expectCopy(await independent('recall', undefined, adapterFile, reordered), laterRecord, 'Independent recall with reordered witnesses')
+  exact((await reference(nativeFile, reordered).recall([nativeAtSix.id])).records, [nativeAtSix], 'Reordering witnesses changed native trust.')
+  const replacement = await openAgreementMember({ directory, issuer: signB, target, acquire, fixtureSecrets }, 'agreement-replacement')
+  assert.equal(replacement.holder.accept(checkpointAtSix), checkpointIds.length)
+  const changed = [...members.slice(0, 3), replacement]
+  const downgraded = members.slice(0, 3)
+  for (const [label, roster, faults] of [
+    ['Changed roster', changed, maxFaults], ['Downgraded roster', downgraded, 0], ['Omitted witnesses', null, maxFaults],
+  ]) {
+    expectWithheld(await independent('recall', undefined, adapterFile, roster, faults), target, `Independent ${label.toLowerCase()}`, false)
+    exact((await reference(nativeFile, roster, faults).recall([nativeAtSix.id])).records, [], `Native ${label.toLowerCase()} exposed the copy.`)
+  }
+  const agent = observeCurrent && await observeCurrent(laterRecord, () => independent('recall', undefined, adapterFile))
+  return { policy: { members: members.length, maxFaults, required },
+    split: { revision: 4, commitments, votes: splitVotes, bothBranchesAdmittedWithoutWitnesses: true,
+      bothBranchesWithheldByBothReceivers: true, withheldBeforeIssuerAndPublisherRequests: true },
+    oneOffline: { member: minority.label, admittedRevision: recordAtFive.revision },
+    minority: { ...minority.minority[0], acceptedRevision: recordAtFive.revision,
+      didNotBecomeCertifiedFloor: true },
+    recovered: { revision: laterRecord.revision, sameStores: true },
+    roster: { reorderedAccepted: true, replacementWithheld: true, downgradeWithheld: true, omissionWithheld: true }, agent,
+    wire: members.map(({ label, wire }) => ({ label, checks: wire })) }
 }
 
 async function observeAgent(client, directory, expected, answer, recall, sessions) {
@@ -106,9 +240,10 @@ const acquire = async (promise) => {
 }
 
 try {
+  const publisherOptions = witnessAgreementMode ? { requestLimit: 480 } : undefined
   const frameworkFixture = makeFixture()
   frameworkFixture.clients.codex.access = 'read'
-  const framework = await acquire(openPortablePublisher(values.bundle, frameworkFixture))
+  const framework = await acquire(openPortablePublisher(values.bundle, frameworkFixture, publisherOptions))
   const spaceId = framework.fixture.space
   const sourceCall = (tool, args) => callPortablePublisher(framework.worker, framework.fixture.clients.owner, tool, args)
   const source = await sourceCall('create_memory', { space_id: spaceId, path: 'next/request-cookies.md',
@@ -119,7 +254,7 @@ try {
   policyFixture.stateId = source.id
   policyFixture.clients.codex.access = 'read'
   for (const client of Object.values(policyFixture.clients)) if (client.scope === priorSpace) client.scope = spaceId
-  const policy = await acquire(openPortablePublisher(values.bundle, policyFixture))
+  const policy = await acquire(openPortablePublisher(values.bundle, policyFixture, publisherOptions))
   const policyRecord = await callPortablePublisher(policy.worker, policy.fixture.clients.owner, 'update_memory', {
     record_id: source.id, expected_revision: 1, patch: { markdown: policyMarkdown },
   })
@@ -176,9 +311,10 @@ try {
   assert.equal(unscoped.status, 400, 'The scoped issuer grant exposed the legacy full journal.')
   evidence.scopeGuard = unscoped.status
   const granted = publishers.map(({ publisher, relay }) => ({ endpoint: relay.endpoint, space_id: spaceId, bearer: publisher.fixture.clients.claude.token }))
-  const invoke = (operation, bundle, file = 'independent.sqlite', revisionWitness) => runTrialAdapter(adapter, adapterArgs,
+  const invoke = (operation, bundle, file = 'independent.sqlite', revisionWitness, revisionWitnesses) => runTrialAdapter(adapter, adapterArgs,
     { operation, file: join(directory, file), issuer, publishers: granted, record_ids: [target], ...(bundle ? { bundle } : {}),
-      ...(revisionWitness ? { revision_witness: revisionWitness } : {}) })
+      ...(revisionWitness ? { revision_witness: revisionWitness } : {}),
+      ...(revisionWitnesses ? { revision_witnesses: revisionWitnesses } : {}) })
   const recall = () => invoke('recall')
   const sessions = new Set()
   let bundle
@@ -256,7 +392,7 @@ try {
   expectCopy(await recall(), currentSigned, 'Recall after restoring the destination grant')
   const checkpointIds = [target, importedAncestor]
   let witnessed
-  if (values['revision-witness']) {
+  if (revisionWitnessMode) {
     const key = signer('independent-revision-witness')
     const options = { file: join(directory, 'revision-witness.sqlite'), issuers: { [signB.issuer]: signB.publicKey }, privateKey: key.privateKey }
     const checkpoint = middle.exportDerivedRevisionCheckpoint(checkpointIds, signB)
@@ -344,6 +480,7 @@ try {
     const replacement = await renderMiddle(target, importedAncestor)
     const replacementBundle = await middle.exportDerived(replacement.id, signB)
     const replacementRecord = inspectDerived(replacementBundle).record
+    const mainAtFourStatus = witnessAgreementMode ? await middle.checkDerivedExports(checkpointIds) : undefined
     expectWithheld(await invoke('import', replacementBundle, 'witness-fresh.sqlite', witnessed.descriptor), target,
       'Replacement before its revision reached the witness', false)
     assert.equal(witnessed.holder.accept(middle.exportDerivedRevisionCheckpoint(checkpointIds, signB)), 1,
@@ -370,6 +507,7 @@ try {
       `${(await readDerivedNote(importedAncestor)).markdown}\n\nThis handoff was independently re-rendered after restoring the issuer.`)
     const competingBundle = await fork.exportDerived(competing.id, signB)
     const competingRecord = inspectDerived(competingBundle).record
+    const forkAtFourStatus = witnessAgreementMode ? await fork.checkDerivedExports(checkpointIds) : undefined
     exact([competingRecord.id, competingRecord.revision], [replacementRecord.id, replacementRecord.revision],
       'The fork did not reuse the exact origin ID and revision.')
     assert.notEqual(competingRecord.markdown, replacementRecord.markdown, 'The fork did not produce competing Markdown.')
@@ -423,6 +561,12 @@ try {
     exact((await witnessed.reference().recall([local.id])).records, [], 'Reference recall forgot its observed conflict after witness rollback.')
     witnessed.holder = new PortableRevisionWitness(witnessed.options)
 
+    let mainAtFour
+    if (witnessAgreementMode) {
+      const file = join(directory, 'relay-agreement-r4.sqlite')
+      await copyFile(middleOptions.file, file)
+      mainAtFour = new PortableReceiver({ ...middleOptions, file })
+    }
     const recovered = await renderMiddle(target, importedAncestor)
     assert.equal(recovered.revision, replacementRecord.revision + 1, 'The issuer did not advance beyond the conflict.')
     const recoveredBundle = await middle.exportDerived(recovered.id, signB)
@@ -441,6 +585,24 @@ try {
       separateWitnessAcceptedItsFirstCheckpoint: separateView.records.length === 1, bothWitnessesRecordedConflict: otherObserved.records[0].conflict,
       witnessedConflictRetained: true, conflictSurvivedWitnessRollback: true, recoveredRevision: recovered.revision,
       agent: witnessedAgent, wire: witnessed.traffic }
+    if (witnessAgreementMode) {
+      evidence.witnessAgreement = await runWitnessAgreement({ directory, acquire, issuer, signB, target,
+        checkpointIds, granted, invoke, fixtureSecrets, journalTraffic, publisherTraffic,
+        branches: [{ publisher: mainAtFour, bundle: replacementBundle, checkpoint: originalCheckpoint, statuses: mainAtFourStatus },
+          { publisher: fork, bundle: competingBundle, checkpoint: conflictingCheckpoint, statuses: forkAtFourStatus }],
+        recovered: { publisher: middle, bundle: recoveredBundle },
+        chooseIssuer(publisher, statuses) {
+          visibleIssuer = publisher
+          restoredStatus = statuses && new Map(statuses.map((row) => [row.record_id, row]))
+        },
+        async advance() {
+          const next = await renderMiddle(target, importedAncestor)
+          return { publisher: middle, bundle: await middle.exportDerived(next.id, signB) }
+        },
+        observeCurrent: values['live-agent'] && ((record, recallCurrent) => observeAgent(values['live-agent'], directory, record,
+          phases.at(-1).answer, recallCurrent, sessions)),
+      })
+    }
   }
   evidence.passed = true
 } catch (error) {
@@ -454,5 +616,5 @@ try {
   for (const secret of fixtureSecrets) output = output.replaceAll(secret, '[redacted]')
   await writeFile(path, `${output}\n`)
   console.log(JSON.stringify({ evidence: path, passed: evidence.passed, revisions: evidence.phases.map(({ handoffRevision }) => handoffRevision),
-    liveAgent: values['live-agent'] ?? null }))
+    witnessAgreement: witnessAgreementMode, liveAgent: values['live-agent'] ?? null }))
 }

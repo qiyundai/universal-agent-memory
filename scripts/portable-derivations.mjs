@@ -3,11 +3,23 @@ import { derivedCommitment, inspectDerived, markdownDigest, signDerived, verifyD
 import { appendIssuerRevision, appendObservedIssuerRevision, issuerRevisionFloors, readIssuerChanges, watchIssuerChanges } from './portable-issuer-journal.mjs'
 import { excludeObservedIssuerRevisions, PortableIssuerSync, requestIssuer } from './portable-issuer-sync.mjs'
 import { signRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
+import { certifiedWitnessRows, witnessAgreement } from './portable-witness-agreement.mjs'
 
 const maxDependencies = 100
 const maxResults = 20
 const candidateLimit = 128
 const maxSearchPasses = 4
+
+async function requestWitnessRows(witness, issuer, issuerKey, recordIds) {
+  const nonce = randomBytes(16).toString('hex')
+  const response = await requestIssuer(witness.check, { issuer, issuer_key: issuerKey, nonce, record_ids: recordIds })
+  const proof = verifyRevisionWitness(response, witness.publicKey)
+  const requested = new Set(recordIds)
+  if (!proof || proof.issuer !== issuer || proof.issuer_key !== issuerKey || proof.nonce !== nonce ||
+    proof.records.length !== requested.size || proof.records.some(({ record_id }) => !requested.has(record_id))) return undefined
+  return proof.records
+}
+
 const schema = `
   CREATE TABLE IF NOT EXISTS receiver_derived (
     id TEXT PRIMARY KEY,
@@ -309,20 +321,33 @@ export class PortableDerivations {
 
   async #witnessFloors(issuer, configuration, ids) {
     const { fingerprint, revisionWitness } = configuration
-    this.issuerSync.requireWitness(issuer, fingerprint)
+    if (!this.issuerSync.requireWitness(issuer, fingerprint)) return undefined
     const floors = new Map()
     for (let offset = 0; offset < ids.length; offset += maxDependencies) {
-      const record_ids = ids.slice(offset, offset + maxDependencies)
-      const nonce = randomBytes(16).toString('hex')
-      const response = await requestIssuer(revisionWitness.check, { issuer, issuer_key: fingerprint, nonce, record_ids })
-      const proof = verifyRevisionWitness(response, revisionWitness.publicKey)
-      const requested = new Set(record_ids)
-      if (!proof || proof.issuer !== issuer || proof.issuer_key !== fingerprint || proof.nonce !== nonce ||
-        proof.records.length !== requested.size || proof.records.some(({ record_id }) => !requested.has(record_id))) return undefined
-      const retained = new Map(this.issuerSync.rememberWitness(issuer, fingerprint, proof.records).map((row) => [row.record_id, row]))
-      for (const row of proof.records) floors.set(row.record_id, { retained: retained.get(row.record_id), live: row })
+      const rows = await requestWitnessRows(revisionWitness, issuer, fingerprint, ids.slice(offset, offset + maxDependencies))
+      if (!rows) return undefined
+      const retained = new Map(this.issuerSync.rememberWitness(issuer, fingerprint, rows).map((row) => [row.record_id, row]))
+      for (const row of rows) floors.set(row.record_id, { retained: retained.get(row.record_id), live: row })
     }
     return floors
+  }
+
+  async #witnessVotes(issuer, configuration, ids) {
+    const { fingerprint, revisionWitnesses: { members, required, binding } } = configuration
+    if (!this.issuerSync.requireWitness(issuer, fingerprint, binding)) return undefined
+    const responses = await Promise.all(members.map(async (member) => {
+      const live = new Map()
+      for (let offset = 0; offset < ids.length; offset += maxDependencies) {
+        const rows = await requestWitnessRows(member, issuer, fingerprint, ids.slice(offset, offset + maxDependencies))
+        if (!rows) break
+        for (const row of rows) live.set(row.record_id, row)
+      }
+      return { fingerprint: member.fingerprint, live }
+    }))
+    const observations = this.issuerSync.rememberMemberWitnesses(issuer, fingerprint, ids, responses)
+    const certified = certifiedWitnessRows(observations, required)
+    if (certified.length) this.issuerSync.rememberWitness(issuer, fingerprint, certified)
+    return observations
   }
 
   async #verifyOrigins(entries) {
@@ -347,7 +372,29 @@ export class PortableDerivations {
     await Promise.all([...groups].map(async ([name, group]) => {
       const issuer = this.issuers.get(name)
       let eligible = group
-      if (issuer.revisionWitness) {
+      if (issuer.revisionWitnesses) {
+        const observations = await this.#witnessVotes(name, issuer, originIds(group))
+        if (!observations) {
+          complete = false
+          return
+        }
+        const { required } = issuer.revisionWitnesses
+        eligible = group.filter(({ id, originId, revision, commitment, ancestors }) => {
+          const refs = [{ id: originId, revision, commitment }, ...ancestors]
+          const { matches, superseded } = witnessAgreement(refs, observations, required)
+          if (superseded) {
+            outdated.add(id)
+            checked.add(id)
+            witnessedSupersession = true
+            for (const ancestor of ancestors) {
+              if (witnessAgreement([ancestor], observations, required).superseded) supersededAncestors.push({ ...ancestor, issuer: name })
+            }
+            return false
+          }
+          complete &&= matches
+          return matches
+        })
+      } else if (issuer.revisionWitness) {
         const floors = await this.#witnessFloors(name, issuer, originIds(group))
         if (!floors) {
           complete = false
@@ -399,7 +446,7 @@ export class PortableDerivations {
             supersededAncestors.push({ ...ancestor, issuer: name })
           }
         }
-        const exactContent = issuer.revisionWitness || contentBound
+        const exactContent = issuer.revisionWitness || issuer.revisionWitnesses || contentBound
         if (status?.status === 'available' && status.revision === revision && status.digest === digest &&
           (!exactContent || status.commitment === commitment) && ancestors.every((ancestor) => {
           const currentAncestor = current.get(ancestor.id)

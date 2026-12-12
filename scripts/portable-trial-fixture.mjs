@@ -8,13 +8,13 @@ import { z } from 'zod'
 import { memoryBundle } from './bundle.mjs'
 import { fixtureSql, makeFixture } from './fixture.mjs'
 
-export async function openPortablePublisher(bundle, fixture = makeFixture()) {
+export async function openPortablePublisher(bundle, fixture = makeFixture(), { requestLimit = 120 } = {}) {
   fixture.clients.claude.access = 'read'
   const emulator = new Miniflare(convertV4MiniflareOptions({
     host: '127.0.0.1', cf: false, telemetry: { enabled: false }, workers: [{
       name: 'memory', ...memoryBundle(bundle), compatibilityDate: '2026-12-01',
       compatibilityFlags: ['nodejs_compat'], d1Databases: ['DB'], bindings: { TRIAL_MODE: 'enabled' },
-      ratelimits: { REQUEST_LIMIT: { namespace_id: '1001', simple: { limit: 120, period: 60 } } },
+      ratelimits: { REQUEST_LIMIT: { namespace_id: '1001', simple: { limit: requestLimit, period: 60 } } },
     }],
   }))
   try {

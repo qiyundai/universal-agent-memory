@@ -24,24 +24,33 @@ const schema = `
   CREATE TABLE IF NOT EXISTS witness_observed (
     id TEXT PRIMARY KEY, revision INTEGER NOT NULL, commitment TEXT, conflict INTEGER NOT NULL DEFAULT 0 CHECK(conflict IN (0, 1))
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS quorum_observed (
+    member_key TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, commitment TEXT,
+    conflict INTEGER NOT NULL CHECK(conflict IN (0, 1)), PRIMARY KEY (member_key, id)
+  ) STRICT, WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS targets (id TEXT PRIMARY KEY, subscription TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS scope (
     slot INTEGER PRIMARY KEY, subscription TEXT NOT NULL, membership TEXT, cursor TEXT, through TEXT, pending INTEGER NOT NULL
   ) STRICT;
 `
 
-const conflictingCommitments = `witness_observed.conflict OR excluded.conflict OR
-  (witness_observed.commitment IS NOT NULL AND excluded.commitment IS NOT NULL AND witness_observed.commitment <> excluded.commitment)`
-const mergeWitnessRevisions = `INSERT INTO witness_observed (id, revision, commitment, conflict) VALUES (?, ?, ?, ?)
-  ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
+const conflictingCommitments = `previous.conflict OR excluded.conflict OR
+  (previous.commitment IS NOT NULL AND excluded.commitment IS NOT NULL AND previous.commitment <> excluded.commitment)`
+
+function mergeWitnessRows(table, identity) {
+  const keys = identity.join(', ')
+  const parameters = identity.map(() => '?').join(', ')
+  return `INSERT INTO ${table} AS previous (${keys}, revision, commitment, conflict) VALUES (${parameters}, ?, ?, ?)
+  ON CONFLICT(${keys}) DO UPDATE SET revision = excluded.revision,
     commitment = CASE
-      WHEN excluded.revision > witness_observed.revision THEN excluded.commitment
+      WHEN excluded.revision > previous.revision THEN excluded.commitment
       WHEN ${conflictingCommitments} THEN NULL
-      ELSE coalesce(witness_observed.commitment, excluded.commitment) END,
+      ELSE coalesce(previous.commitment, excluded.commitment) END,
     conflict = CASE
-      WHEN excluded.revision > witness_observed.revision THEN excluded.conflict
+      WHEN excluded.revision > previous.revision THEN excluded.conflict
       ELSE (${conflictingCommitments}) END
-  WHERE excluded.revision >= witness_observed.revision`
+  WHERE excluded.revision >= previous.revision`
+}
 
 class ResetScope extends Error {}
 
@@ -104,19 +113,29 @@ function signingAuthority(value) {
   const bytes = canonicalBase64(value.public_key, 128)
   const key = createPublicKey({ key: bytes, format: 'der', type: 'spki' })
   requireValue(key.asymmetricKeyType === 'ed25519' && key.export({ format: 'der', type: 'spki' }).equals(bytes))
-  return { url, key, bearer: credential(value.bearer) }
+  return { url, key, bearer: credential(value.bearer), fingerprint: createHash('sha256').update(bytes).digest('base64url') }
 }
 
 function configuredIssuer(value) {
   const authority = signingAuthority(value)
   requireValue(text(value.name, 256))
-  const fingerprint = createHash('sha256').update(authority.key.export({ format: 'der', type: 'spki' })).digest('base64url')
-  return { ...authority, name: value.name, fingerprint, binding: JSON.stringify([value.name, authority.url.href, value.public_key]) }
+  return { ...authority, name: value.name, binding: JSON.stringify([value.name, authority.url.href, value.public_key]) }
 }
 
 function configuredWitness(value) {
   const authority = signingAuthority(value)
   return { ...authority, binding: JSON.stringify([authority.url.href, value.public_key]) }
+}
+
+function configuredQuorum(value, issuer, secrets) {
+  const { members, max_faults } = fields(value, ['members', 'max_faults'])
+  requireValue(Array.isArray(members) && Number.isSafeInteger(max_faults) && max_faults >= 0 && members.length > max_faults)
+  const configured = members.map(signingAuthority)
+  const keys = new Set(configured.map(({ fingerprint }) => fingerprint))
+  requireValue(keys.size === configured.length && !keys.has(issuer.fingerprint) &&
+    configured.every(({ url }) => avoidsSecrets(url.href, secrets)))
+  return { members: configured, minimum: Math.floor((configured.length + max_faults) / 2) + 1,
+    binding: JSON.stringify({ members: [...keys].sort(), max_faults }) }
 }
 
 function configuredPublishers(values) {
@@ -275,7 +294,7 @@ function knownWitnessCurrent(db, candidate) {
   })
 }
 
-async function witnessRevisions({ witness, issuer, signal, secrets }, ids) {
+async function witnessRevisions({ issuer, signal, secrets }, ids, witness) {
   const nonce = randomBytes(16).toString('hex')
   const request = { issuer: issuer.name, issuer_key: issuer.fingerprint, nonce, record_ids: ids }
   const { decoded, json } = signedPayload(await post(witness, witness.url, request, signal), witness.key, 'uam-revision-witness', maxReply)
@@ -293,15 +312,20 @@ async function witnessRevisions({ witness, issuer, signal, secrets }, ids) {
   return records
 }
 
+function exactWitness(reference, proof) {
+  return isCommitment(reference.commitment) && proof?.revision === reference.revision &&
+    !proof.conflict && proof.commitment === reference.commitment
+}
+
 async function witnessedCandidates(db, config, candidates) {
   const current = (candidate) => knownCurrent(db, candidate) && knownWitnessCurrent(db, candidate)
   let eligible = candidates.filter(current)
   if (!eligible.length) return []
-  const rememberWitness = db.prepare(mergeWitnessRevisions)
+  const rememberWitness = db.prepare(mergeWitnessRows('witness_observed', ['id']))
   const ids = [...new Set(eligible.flatMap((candidate) => candidate.origins.map(({ id }) => id)))]
   const verified = new Map()
   for (const group of batches(ids, 100)) {
-    const records = await witnessRevisions(config, group)
+    const records = await witnessRevisions(config, group, config.witness)
     for (const row of records) {
       verified.set(row.record_id, row)
       if (row.revision !== null) rememberWitness.run(row.record_id, row.revision, row.commitment, Number(row.conflict))
@@ -309,11 +333,37 @@ async function witnessedCandidates(db, config, candidates) {
     eligible = eligible.filter(current)
     if (!eligible.length) return []
   }
-  requireValue(eligible.every((candidate) => candidate.origins.every(({ id, revision, commitment }) => {
-    const proof = verified.get(id)
-    return isCommitment(commitment) && proof?.revision === revision && !proof.conflict && proof.commitment === commitment
-  })))
+  requireValue(eligible.every((candidate) => candidate.origins.every((reference) => exactWitness(reference, verified.get(reference.id)))))
   return eligible
+}
+
+async function quorumCandidates(db, config, candidates) {
+  const { members, minimum } = config.quorum
+  const retained = db.prepare('SELECT revision, commitment, conflict FROM quorum_observed WHERE member_key = ? AND id = ?')
+  const current = (candidate) => knownCurrent(db, candidate) && !candidate.origins.some(({ id, revision }) =>
+    members.filter(({ fingerprint }) => retained.get(fingerprint, id)?.revision > revision).length >= minimum)
+  let eligible = candidates.filter(current)
+  if (!eligible.length) return { candidates: [], complete: true }
+  const rememberMember = db.prepare(mergeWitnessRows('quorum_observed', ['member_key', 'id']))
+  const ids = [...new Set(eligible.flatMap((candidate) => candidate.origins.map(({ id }) => id)))]
+  const fresh = members.map(() => new Map())
+  for (const group of batches(ids, 100)) {
+    const replies = await Promise.allSettled(members.map((member) => witnessRevisions(config, group, member)))
+    for (const [index, reply] of replies.entries()) {
+      if (reply.status !== 'fulfilled') continue
+      const { fingerprint } = members[index]
+      for (const row of reply.value) {
+        fresh[index].set(row.record_id, row)
+        if (row.revision !== null) rememberMember.run(fingerprint, row.record_id, row.revision, row.commitment, Number(row.conflict))
+      }
+    }
+    eligible = eligible.filter(current)
+    if (!eligible.length) return { candidates: [], complete: true }
+  }
+  const verified = eligible.filter((candidate) => members.filter(({ fingerprint }, index) => candidate.origins.every((reference) =>
+    exactWitness(reference, fresh[index].get(reference.id)) && exactWitness(reference, retained.get(fingerprint, reference.id))
+  )).length >= minimum)
+  return { candidates: verified, complete: verified.length === eligible.length }
 }
 
 function currentScope(db) {
@@ -373,8 +423,8 @@ async function drain(db, issuer, signal) {
   return false
 }
 
-async function liveOrigin(db, { issuer, signal, witness }, candidate) {
-  const requiresCommitment = candidate.version === 2 || Boolean(witness)
+async function liveOrigin(db, { issuer, signal, witness, quorum }, candidate) {
+  const requiresCommitment = candidate.version === 2 || Boolean(witness || quorum)
   const statuses = new Map()
   for (const group of batches(candidate.origins.map(({ id }) => id), 100)) {
     const rows = byId(await issuerCall(issuer, 'check', { record_ids: group }, signal), group)
@@ -437,7 +487,7 @@ function* savedCopies(db, { ids, issuer, secrets }) {
 }
 
 async function scopedOperation(db, config) {
-  const { issuer, signal, ids, importing, input, secrets, witness } = config
+  const { issuer, signal, ids, importing, input, secrets, witness, quorum } = config
   const empty = { records: [], complete: false }
   let candidate
   if (importing) {
@@ -450,9 +500,17 @@ async function scopedOperation(db, config) {
   }
   try {
     let witnessed
-    if (witness) {
-      witnessed = await witnessedCandidates(db, config, importing ? [candidate] : [...savedCopies(db, config)])
-      if (!witnessed.length) return { records: [], complete: true }
+    let complete = true
+    if (witness || quorum) {
+      const candidates = importing ? [candidate] : [...savedCopies(db, config)]
+      if (quorum) {
+        const agreement = await quorumCandidates(db, config, candidates)
+        witnessed = agreement.candidates
+        complete = agreement.complete
+      } else {
+        witnessed = await witnessedCandidates(db, config, candidates)
+      }
+      if (!witnessed.length) return { records: [], complete }
     }
     if (!await enrollPending(db, issuer, signal)) return empty
     if (importing) {
@@ -473,7 +531,7 @@ async function scopedOperation(db, config) {
     for (const copy of witnessed ?? savedCopies(db, config)) {
       if (await verifyLive(db, config, copy)) records.push(copy.record)
     }
-    return { records, complete: true }
+    return { records, complete }
   } catch (error) {
     if (error instanceof ResetScope) await repairScope(db, issuer, signal)
     return empty
@@ -501,12 +559,15 @@ async function execute(input, ids, secrets) {
   requireValue(process.env.NODE_USE_ENV_PROXY !== '1' && !process.execArgv.includes('--use-env-proxy') &&
     !/(?:^|[\s"])--use-env-proxy(?:[\s"=]|$)/u.test(process.env.NODE_OPTIONS ?? ''))
   const issuer = { ...configuredIssuer(input.issuer), secrets }
+  requireValue(input.revision_witness === undefined || input.revision_witnesses === undefined)
   const witness = input.revision_witness === undefined ? undefined : configuredWitness(input.revision_witness)
-  requireValue(!witness || !witness.key.export({ format: 'der', type: 'spki' }).equals(issuer.key.export({ format: 'der', type: 'spki' })))
-  requireValue(avoidsSecrets(issuer.binding, secrets) && avoidsSecrets(witness?.binding, secrets))
+  const quorum = input.revision_witnesses === undefined ? undefined : configuredQuorum(input.revision_witnesses, issuer, secrets)
+  const witnessBinding = quorum?.binding ?? witness?.binding
+  requireValue(!witness || witness.fingerprint !== issuer.fingerprint)
+  requireValue(avoidsSecrets(issuer.binding, secrets) && avoidsSecrets(witnessBinding, secrets))
   const publishers = configuredPublishers(input.publishers)
   const file = await scratchFile(input.file)
-  const config = { input, issuer, witness, publishers, ids, secrets, publisherHeads: new Map(),
+  const config = { input, issuer, witness, quorum, publishers, ids, secrets, publisherHeads: new Map(),
     importing: input.operation === 'import', signal: AbortSignal.timeout(20_000) }
   const db = new DatabaseSync(file)
   try {
@@ -515,8 +576,8 @@ async function execute(input, ids, secrets) {
       db.exec(schema)
       db.prepare('INSERT OR IGNORE INTO authority VALUES (1, ?)').run(issuer.binding)
       requireValue(db.prepare('SELECT binding FROM authority WHERE slot = 1').get().binding === issuer.binding)
-      if (witness) db.prepare('INSERT OR IGNORE INTO witness_authority VALUES (1, ?)').run(witness.binding)
-      requireValue(db.prepare('SELECT binding FROM witness_authority WHERE slot = 1').get()?.binding === witness?.binding)
+      if (witnessBinding) db.prepare('INSERT OR IGNORE INTO witness_authority VALUES (1, ?)').run(witnessBinding)
+      requireValue(db.prepare('SELECT binding FROM witness_authority WHERE slot = 1').get()?.binding === witnessBinding)
       if (witness && !db.prepare("SELECT 1 FROM pragma_table_info('witness_observed') WHERE name = 'commitment'").get()) {
         db.exec(`ALTER TABLE witness_observed ADD COLUMN commitment TEXT;
           ALTER TABLE witness_observed ADD COLUMN conflict INTEGER NOT NULL DEFAULT 0 CHECK(conflict IN (0, 1))`)
@@ -552,7 +613,8 @@ try {
   const input = await inputCommand()
   requireValue(object(input))
   const configs = Array.isArray(input.publishers) ? input.publishers : []
-  secrets = [input.issuer, input.revision_witness, ...configs].map((entry) => entry?.bearer)
+  const members = Array.isArray(input.revision_witnesses?.members) ? input.revision_witnesses.members : []
+  secrets = [input.issuer, input.revision_witness, ...members, ...configs].map((entry) => entry?.bearer)
     .filter((value) => typeof value === 'string' && value.length)
   requireValue(Array.isArray(input.record_ids) && input.record_ids.length <= 100 && input.record_ids.every((id) => text(id, 128)))
   ids = [...new Set(input.record_ids)].filter((id) => !secrets.some((secret) => id.includes(secret)))

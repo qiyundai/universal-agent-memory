@@ -26,6 +26,12 @@ const schema = `
     fingerprint TEXT NOT NULL,
     PRIMARY KEY (issuer, fingerprint)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS receiver_witness_agreements (
+    issuer TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    PRIMARY KEY (issuer, fingerprint)
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS receiver_issuer_follow_streams (
     issuer TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
@@ -130,6 +136,11 @@ function currentSubscription(db, issuer, fingerprint) {
     WHERE issuer = ? AND fingerprint = ?`).get(issuer, fingerprint)
 }
 
+function witnessRequired(db, issuer, fingerprint) {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'receiver_required_revision_witnesses'").get() &&
+    db.prepare('SELECT 1 FROM receiver_required_revision_witnesses WHERE issuer = ? AND fingerprint = ?').get(issuer, fingerprint))
+}
+
 function sameSubscription(current, expected) {
   return current?.subscription === expected.subscription && current.membership === expected.membership
 }
@@ -153,6 +164,10 @@ export class PortableIssuerSync {
 
   notSuperseded(db, inputs) {
     if (!inputs.length || !db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'receiver_issuer_observed_revisions'").get()) return true
+    if (inputs.some(({ issuer }) => {
+      const { fingerprint, revisionWitness, revisionWitnesses } = this.issuers.get(issuer)
+      return !revisionWitness && !revisionWitnesses && witnessRequired(db, issuer, fingerprint)
+    })) return false
     const refs = inputs.flatMap(({ issuer, originId, revision, commitment, ancestors }) =>
       [{ id: originId, revision, commitment }, ...ancestors].map((ref) => ({ ...ref, issuer, fingerprint: this.issuers.get(issuer).fingerprint })))
     const input = JSON.stringify(refs)
@@ -169,15 +184,24 @@ export class PortableIssuerSync {
   }
 
   witnessRequired(issuer, fingerprint) {
-    return this.database((db) => Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'receiver_required_revision_witnesses'").get() &&
-      db.prepare('SELECT 1 FROM receiver_required_revision_witnesses WHERE issuer = ? AND fingerprint = ?').get(issuer, fingerprint)))
+    return this.database((db) => witnessRequired(db, issuer, fingerprint))
   }
 
-  requireWitness(issuer, fingerprint) {
-    this.write((db) => {
+  requireWitness(issuer, fingerprint, binding) {
+    return this.write((db) => {
       db.exec(schema)
       initializeWitnessedRevisions(db)
+      const pinned = db.prepare('SELECT binding FROM receiver_witness_agreements WHERE issuer = ? AND fingerprint = ?')
+        .get(issuer, fingerprint)
+      if (pinned && pinned.binding !== binding) return false
+      if (!pinned && binding !== undefined) {
+        const legacy = db.prepare('SELECT 1 FROM receiver_required_revision_witnesses WHERE issuer = ? AND fingerprint = ?')
+          .get(issuer, fingerprint)
+        if (legacy) return false
+        db.prepare('INSERT INTO receiver_witness_agreements VALUES (?, ?, ?)').run(issuer, fingerprint, binding)
+      }
       db.prepare('INSERT OR IGNORE INTO receiver_required_revision_witnesses VALUES (?, ?)').run(issuer, fingerprint)
+      return true
     })
   }
 
@@ -187,6 +211,15 @@ export class PortableIssuerSync {
       mergeWitnessedRevisions(db, issuer, fingerprint, rows)
       return readWitnessedRevisions(db, issuer, fingerprint, rows.map(({ record_id }) => record_id))
     })
+  }
+
+  rememberMemberWitnesses(issuer, fingerprint, ids, members) {
+    return this.write((db) => members.map(({ fingerprint: member, live }) => {
+      const scope = JSON.stringify([fingerprint, member])
+      if (live.size) mergeWitnessedRevisions(db, issuer, scope, [...live.values()])
+      const retained = new Map(readWitnessedRevisions(db, issuer, scope, ids).map((row) => [row.record_id, row]))
+      return { live, retained }
+    }))
   }
 
   witnessedScopes() {

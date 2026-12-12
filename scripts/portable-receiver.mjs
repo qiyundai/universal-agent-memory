@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { issuerFingerprint } from './portable-attestations.mjs'
 import { PortableDerivations } from './portable-derivations.mjs'
+import { normalizeRevisionWitnesses } from './portable-witness-agreement.mjs'
 
 const maxRecords = 100
 const changePageSize = 40
@@ -271,6 +272,9 @@ export class PortableReceiver {
         throw new TypeError('Scoped issuer enrollment needs an authenticated enrollment and journal reader.')
       }
       const revisionWitness = issuer.revisionWitness
+      if (revisionWitness !== undefined && issuer.revisionWitnesses !== undefined) {
+        throw new TypeError('Choose one revision witness policy per issuer.')
+      }
       if (revisionWitness !== undefined) {
         const witnessKey = issuerFingerprint(revisionWitness?.publicKey)
         if (!fingerprint || !witnessKey || witnessKey === fingerprint || typeof revisionWitness.check !== 'function') {
@@ -279,7 +283,8 @@ export class PortableReceiver {
       }
       return [name, { publicKey: issuer.publicKey, fingerprint, check: issuer.check.bind(issuer), changes: issuer.changes?.bind(issuer),
         watch: issuer.watch?.bind(issuer), revisionWitness: revisionWitness &&
-          { publicKey: revisionWitness.publicKey, check: revisionWitness.check.bind(revisionWitness) } }]
+          { publicKey: revisionWitness.publicKey, check: revisionWitness.check.bind(revisionWitness) },
+        revisionWitnesses: issuer.revisionWitnesses === undefined ? undefined : normalizeRevisionWitnesses(issuer.revisionWitnesses, fingerprint) }]
     }))
     this.#derivations = new PortableDerivations({
       database: (action) => this.#database(action),
