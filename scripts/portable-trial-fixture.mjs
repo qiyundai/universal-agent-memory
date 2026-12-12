@@ -8,8 +8,7 @@ import { z } from 'zod'
 import { memoryBundle } from './bundle.mjs'
 import { fixtureSql, makeFixture } from './fixture.mjs'
 
-export async function openPortablePublisher(bundle) {
-  const fixture = makeFixture()
+export async function openPortablePublisher(bundle, fixture = makeFixture()) {
   fixture.clients.claude.access = 'read'
   const emulator = new Miniflare(convertV4MiniflareOptions({
     host: '127.0.0.1', cf: false, telemetry: { enabled: false }, workers: [{

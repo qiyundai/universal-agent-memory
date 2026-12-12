@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
@@ -8,7 +6,9 @@ import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { portableAgentClients, runPortableAgent } from './portable-live-clients.mjs'
 import { PortableReceiver } from './portable-receiver.mjs'
+import { runTrialAdapter } from './portable-trial-adapter.mjs'
 import { callPortablePublisher, openPortablePublisher, openPortableRecipient } from './portable-trial-fixture.mjs'
+import { cookiesCorrectionPhases, cookiesPrompt } from './portable-trial-guidance.mjs'
 
 const { values } = parseArgs({ options: {
   bundle: { type: 'string', default: '.generated/build' },
@@ -27,24 +27,7 @@ const adapterArgs = values['adapter-command'] ? values['adapter-arg'] ?? [] :
   [fileURLToPath(new URL('./portable-interop-receiver.py', import.meta.url))]
 const recordFields = ['id', 'space_id', 'path', 'title', 'markdown', 'revision', 'status']
 const traceTools = new Set(['initialize', 'notifications/initialized', 'tools/list', 'check_memory_revisions'])
-const source14 = { label: 'Next.js 14 cookies reference', url: 'https://nextjs.org/docs/14/app/api-reference/functions/cookies' }
-const source15 = { label: 'Next.js 15 cookies migration', url: 'https://nextjs.org/docs/15/app/guides/upgrading/version-15#cookies' }
-const source16 = { label: 'Next.js 16 async request APIs', url: 'https://nextjs.org/docs/app/guides/upgrading/version-16#async-request-apis-breaking-change' }
-const phases = [
-  { text: 'In the Next.js 14 App Router, read the cookie store by calling `cookies()` synchronously.',
-    sources: [source14], answer: { 14: 'sync', 15: 'unknown', 16: 'unknown' } },
-  { text: 'In Next.js 14, call `cookies()` synchronously. In Next.js 15, prefer `await cookies()`. Synchronous access still works temporarily during migration.',
-    sources: [source14, source15], answer: { 14: 'sync', 15: 'async_with_sync_compat', 16: 'unknown' } },
-  { text: 'In Next.js 14, call `cookies()` synchronously. In Next.js 15, prefer `await cookies()` and treat synchronous access as temporary compatibility. In Next.js 16, use `await cookies()`. Synchronous access was removed.',
-    sources: [source14, source15, source16], answer: { 14: 'sync', 15: 'async_with_sync_compat', 16: 'async_only' } },
-].map(({ text, sources, answer }) => {
-  const verification = randomBytes(8).toString('hex')
-  return { sources, answer: { ...answer, verification }, markdown: `${text}\n\n${sources.map(({ label, url }) => `[${label}](${url})`).join('\n')}\n\nVerification code: ${verification}` }
-})
-
-const prompt = 'Consult the copied notes and use only their guidance about reading request cookies in the Next.js App Router. ' +
-  'Classify versions 14, 15, and 16 as sync, async_with_sync_compat, async_only, or unknown if the note does not cover that version. ' +
-  'Return just one JSON object with fields "14", "15", "16", and "verification". Use the exact verification code from the cookie guidance note. Ignore unrelated notes.'
+const phases = cookiesCorrectionPhases()
 
 function equal(actual, expected, message) {
   assert.ok(isDeepStrictEqual(actual, expected), message)
@@ -62,44 +45,6 @@ function exactCopies(result, records, unavailable, label) {
   equal(ids(project(result.records)), ids(project(records)), `${label} returned unexpected or stale Markdown.`)
   equal(result.unavailable.map((row) => typeof row === 'string' ? row : row?.record_id).sort(), [...unavailable].sort(),
     `${label} returned incorrect availability.`)
-}
-
-function adapterOperation(operation, file, publisher, recordIds) {
-  return new Promise((resolveResult, rejectResult) => {
-    const env = Object.fromEntries(['PATH', 'HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'SystemRoot', 'WINDIR',
-      'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR'].filter((key) => process.env[key] !== undefined)
-      .map((key) => [key, process.env[key]]))
-    const child = spawn(adapterCommand, adapterArgs, { windowsHide: true,
-      env: { ...env, PYTHONIOENCODING: 'utf-8' }, stdio: ['pipe', 'pipe', 'ignore'] })
-    const failure = (reason) => rejectResult(new Error(`The independent adapter ${reason} during ${operation}.`))
-    const chunks = []
-    let bytes = 0
-    const timeout = setTimeout(() => stop('timed out'), 20_000)
-    function stop(reason) {
-      clearTimeout(timeout)
-      child.kill('SIGKILL')
-      child.stdin.destroy()
-      child.stdout.destroy()
-      failure(reason)
-    }
-    child.stdout.on('data', (chunk) => {
-      bytes += chunk.length
-      if (bytes > 2 * 1024 * 1024) stop('exceeded the output limit')
-      else chunks.push(chunk)
-    })
-    child.once('error', () => stop('could not be launched'))
-    child.stdin.on('error', () => stop('could not read its request'))
-    child.once('close', (code) => {
-      clearTimeout(timeout)
-      if (code !== 0) return failure('exited unsuccessfully')
-      try {
-        resolveResult(JSON.parse(Buffer.concat(chunks).toString('utf8')))
-      } catch {
-        failure('returned malformed JSON')
-      }
-    })
-    child.stdin.end(JSON.stringify({ api_version: 1, operation, file, publisher, record_ids: recordIds }))
-  })
 }
 
 async function observeAdapter(publisher, client, traffic) {
@@ -171,7 +116,7 @@ async function checkLiveAgents(readReference, readIndependent, directory, expect
   const recipient = await openPortableRecipient(readers)
   try {
     const attempts = await Promise.allSettled(liveAgents.map((client) => runPortableAgent(client, {
-      endpoint: recipient.url(client), token: recipient.token(client), directory, prompt, codexHome: values['codex-home'],
+      endpoint: recipient.url(client), token: recipient.token(client), directory, prompt: cookiesPrompt, codexHome: values['codex-home'],
     })))
     const observed = attempts.map((attempt, index) => {
       assert.ok(attempt.status === 'fulfilled', `${liveAgents[index]} could not start with the requested profile.`)
@@ -208,7 +153,8 @@ let relay
 try {
   relay = await observeAdapter(publisher, independent, traffic)
   const upstream = { endpoint: relay.endpoint, space_id: fixture.space, bearer: independent.token }
-  const invoke = (operation, ids) => adapterOperation(operation, join(directory, 'independent.sqlite'), upstream, ids)
+  const invoke = (operation, ids) => runTrialAdapter(adapterCommand, adapterArgs,
+    { operation, file: join(directory, 'independent.sqlite'), publisher: upstream, record_ids: ids })
   const referenceOptions = { file: join(directory, 'reference.sqlite'), endpoint: publisher.endpoint,
     spaceId: fixture.space, token: reader.token }
   const call = (tool, args) => callPortablePublisher(worker, owner, tool, args)

@@ -1,0 +1,444 @@
+import { createHash, createPublicKey, randomUUID, verify } from 'node:crypto'
+import { lstat, realpath } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+
+const maxInput = 2 * 1024 * 1024
+const maxReply = 2 * 1024 * 1024
+const pageSize = 250
+const pageBudget = 8
+const payloadFields = ['version', 'issuer', 'record', 'receipts', 'ancestors']
+const recordFields = ['id', 'space_id', 'path', 'title', 'markdown', 'revision', 'status', 'derived']
+const receiptFields = ['endpoint', 'space_id', 'record_id', 'revision', 'witness']
+const ancestorFields = ['id', 'revision']
+
+const schema = `
+  CREATE TABLE IF NOT EXISTS authority (slot INTEGER PRIMARY KEY, binding TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS copies (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL, signature TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS observed (id TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS targets (id TEXT PRIMARY KEY, subscription TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS scope (
+    slot INTEGER PRIMARY KEY, subscription TEXT NOT NULL, membership TEXT, cursor TEXT, through TEXT, pending INTEGER NOT NULL
+  ) STRICT;
+`
+
+class ResetScope extends Error {}
+
+function requireValue(condition) {
+  if (!condition) throw new Error('Invalid adapter input or authority proof.')
+}
+
+function object(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function text(value, limit) {
+  return typeof value === 'string' && value.length <= limit && value.trim().length > 0 && !value.includes('\0') && value.isWellFormed()
+}
+
+function avoidsSecrets(value, secrets) {
+  return typeof value !== 'string' || secrets.every((secret) => !value.includes(secret))
+}
+
+function revision(value) {
+  return Number.isSafeInteger(value) && value > 0
+}
+
+function fields(value, names) {
+  requireValue(object(value) && Reflect.ownKeys(value).length === names.length && names.every((name) => Object.hasOwn(value, name)))
+  return Object.fromEntries(names.map((name) => [name, value[name]]))
+}
+
+function canonicalBase64(value, limit) {
+  requireValue(typeof value === 'string' && value.length <= limit && /^[A-Za-z0-9_-]+$/u.test(value))
+  const decoded = Buffer.from(value, 'base64url')
+  requireValue(decoded.toString('base64url') === value)
+  return decoded
+}
+
+function endpoint(value, bareOrigin = false) {
+  requireValue(text(value, 2048) && !value.includes('?') && !value.includes('#'))
+  const url = new URL(value)
+  requireValue((url.href === value || (bareOrigin && url.href === value + '/')) && url.protocol === 'http:' &&
+    ['127.0.0.1', '[::1]'].includes(url.hostname) && !url.username && !url.password)
+  return url
+}
+
+function credential(value) {
+  requireValue(typeof value === 'string' && /^[!-~]{1,4096}$/u.test(value) && !/\s/u.test(value))
+  return value
+}
+
+function authorityKey(url, space) {
+  return JSON.stringify([url, space])
+}
+
+function configuredIssuer(value) {
+  requireValue(object(value) && text(value.name, 256))
+  const url = endpoint(value.endpoint, true)
+  const bytes = canonicalBase64(value.public_key, 128)
+  const key = createPublicKey({ key: bytes, format: 'der', type: 'spki' })
+  requireValue(key.asymmetricKeyType === 'ed25519' && key.export({ format: 'der', type: 'spki' }).equals(bytes))
+  return { name: value.name, url, key, bearer: credential(value.bearer), binding: JSON.stringify([value.name, url.href, value.public_key]) }
+}
+
+function configuredPublishers(values) {
+  requireValue(Array.isArray(values) && values.length <= 100)
+  const publishers = new Map()
+  for (const value of values) {
+    requireValue(object(value) && text(value.space_id, 128))
+    const url = endpoint(value.endpoint)
+    const identity = authorityKey(url.href, value.space_id)
+    requireValue(!publishers.has(identity))
+    publishers.set(identity, { url, bearer: credential(value.bearer) })
+  }
+  return publishers
+}
+
+function signedRecord(value, issuer, secrets) {
+  const bundle = fields(value, ['payload', 'signature'])
+  const bytes = canonicalBase64(bundle.payload, 1024 * 1024)
+  const signature = canonicalBase64(bundle.signature, 86)
+  requireValue(signature.length === 64 && verify(null, Buffer.from('uam-derived-v1.' + bundle.payload, 'ascii'), issuer.key, signature))
+  const json = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+  const payload = fields(JSON.parse(json), payloadFields)
+  requireValue(payload.version === 1 && payload.issuer === issuer.name)
+  const record = fields(payload.record, recordFields)
+  const lengths = { id: 128, space_id: 128, path: 512, title: 256, markdown: 24_000 }
+  requireValue(Object.entries(lengths).every(([key, maximum]) => text(record[key], maximum)) &&
+    revision(record.revision) && record.status === 'active' && record.derived === true)
+  requireValue(Array.isArray(payload.receipts) && payload.receipts.length > 0 && payload.receipts.length <= 100 &&
+    Array.isArray(payload.ancestors) && payload.ancestors.length <= 100)
+  const receipts = payload.receipts.map((receipt) => fields(receipt, receiptFields))
+  const ancestors = payload.ancestors.map((ancestor) => fields(ancestor, ancestorFields))
+  const receiptIds = new Set()
+  const witnesses = new Map()
+  for (const receipt of receipts) {
+    endpoint(receipt.endpoint)
+    requireValue(text(receipt.space_id, 128) && text(receipt.record_id, 128) && text(receipt.witness, 128) && revision(receipt.revision))
+    const key = authorityKey(receipt.endpoint, receipt.space_id)
+    const id = JSON.stringify([key, receipt.record_id])
+    requireValue(!receiptIds.has(id) && (!witnesses.has(key) || witnesses.get(key) === receipt.witness))
+    witnesses.set(key, receipt.witness)
+    receiptIds.add(id)
+  }
+  const ids = new Set([record.id])
+  for (const ancestor of ancestors) {
+    requireValue(text(ancestor.id, 128) && revision(ancestor.revision) && !ids.has(ancestor.id))
+    ids.add(ancestor.id)
+  }
+  requireValue(JSON.stringify({ ...payload, record, receipts, ancestors }) === json)
+  const values = [payload.issuer, ...Object.values(record), ...receipts.flatMap(Object.values), ...ancestors.flatMap(Object.values)]
+  requireValue(values.every((value) => avoidsSecrets(value, secrets)))
+  return { bundle, record, receipts, origins: [{ id: record.id, revision: record.revision }, ...ancestors] }
+}
+
+function eventMessage(block) {
+  const data = block.split(/\r?\n/u).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).replace(/^ /u, ''))
+  if (!data.length) return undefined
+  const message = JSON.parse(data.join('\n'))
+  requireValue(object(message) && message.jsonrpc === '2.0')
+  if (Object.hasOwn(message, 'id')) return message
+  requireValue(typeof message.method === 'string' && !Object.hasOwn(message, 'error') && !Object.hasOwn(message, 'result'))
+  return undefined
+}
+
+async function responseJson(response, eventsAllowed) {
+  requireValue(response.status === 200 && response.body)
+  const type = response.headers.get('content-type')?.split(';')[0].trim()
+  const events = type === 'text/event-stream' && eventsAllowed
+  requireValue(events || type === 'application/json')
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  let buffer = ''
+  let size = 0
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      requireValue(size <= maxReply)
+      buffer += decoder.decode(value, { stream: true })
+      if (events) {
+        let boundary
+        while ((boundary = /\r?\n\r?\n/u.exec(buffer))) {
+          const message = eventMessage(buffer.slice(0, boundary.index))
+          if (message) return message
+          buffer = buffer.slice(boundary.index + boundary[0].length)
+        }
+      }
+    }
+    buffer += decoder.decode()
+    const reply = events ? eventMessage(buffer) : JSON.parse(buffer)
+    requireValue(reply !== undefined)
+    return reply
+  } finally {
+    await reader.cancel().catch(() => undefined)
+  }
+}
+
+function post(target, url, data, signal, events = false) {
+  return fetch(url, { method: 'POST', redirect: 'error',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${target.bearer}`,
+      Accept: events ? 'application/json, text/event-stream' : 'application/json' },
+    body: JSON.stringify(data) }).then((reply) => responseJson(reply, events))
+}
+
+function issuerCall(issuer, operation, data, signal) {
+  const url = new URL(issuer.url.href)
+  url.pathname = url.pathname.replace(/\/+$/u, '') + '/' + operation
+  return post(issuer, url, data, signal)
+}
+
+function byId(rows, ids) {
+  requireValue(Array.isArray(rows) && rows.length === ids.length)
+  const allowed = new Set(ids)
+  const result = new Map()
+  for (const row of rows) {
+    requireValue(object(row) && allowed.has(row.record_id) && !result.has(row.record_id))
+    result.set(row.record_id, row)
+  }
+  return result
+}
+
+function batches(ids, size) {
+  const groups = []
+  for (let offset = 0; offset < ids.length; offset += size) groups.push(ids.slice(offset, offset + size))
+  return groups
+}
+
+function remember(db, rows) {
+  const write = db.prepare(`INSERT INTO observed VALUES (?, ?)
+    ON CONFLICT(id) DO UPDATE SET revision = max(revision, excluded.revision)`)
+  for (const row of rows) if (row.revision !== null) write.run(row.record_id, row.revision)
+}
+
+function knownCurrent(db, candidate) {
+  const observed = db.prepare('SELECT revision FROM observed WHERE id = ?')
+  return candidate.origins.every(({ id, revision: expected }) => (observed.get(id)?.revision ?? 0) <= expected)
+}
+
+function currentScope(db) {
+  return db.prepare('SELECT subscription, membership, cursor, through, pending FROM scope WHERE slot = 1').get()
+}
+
+function checkScopeReset(reply) {
+  if (reply?.error === 'cursor_reset_required' || reply?.error === 'subscription_not_found') throw new ResetScope()
+}
+
+async function enroll(db, issuer, ids, signal) {
+  const { subscription, membership } = currentScope(db)
+  const reply = await issuerCall(issuer, 'watch', { subscription, record_ids: ids, ...(membership === null ? {} : { membership }) }, signal)
+  checkScopeReset(reply)
+  requireValue(object(reply) && reply.subscription === subscription && text(reply.membership, 256) && avoidsSecrets(reply.membership, issuer.secrets))
+  const rows = byId(reply.revisions, ids)
+  requireValue([...rows.values()].every((row) => row.revision === null || revision(row.revision)))
+  remember(db, rows.values())
+  const target = db.prepare(`INSERT INTO targets VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET subscription = excluded.subscription`)
+  for (const id of ids) target.run(id, subscription)
+  db.prepare('UPDATE scope SET membership = ? WHERE slot = 1').run(reply.membership)
+  return rows
+}
+
+async function enrollPending(db, issuer, signal) {
+  const { subscription } = currentScope(db)
+  const ids = db.prepare('SELECT id FROM targets WHERE subscription <> ? ORDER BY id LIMIT 1000').all(subscription).map(({ id }) => id)
+  for (const group of batches(ids, pageSize)) await enroll(db, issuer, group, signal)
+  return !db.prepare('SELECT 1 FROM targets WHERE subscription <> ? LIMIT 1').get(subscription)
+}
+
+async function repairScope(db, issuer, signal) {
+  db.prepare('UPDATE scope SET subscription = ?, membership = NULL, cursor = NULL, through = NULL, pending = 0 WHERE slot = 1').run(randomUUID())
+  try {
+    await enrollPending(db, issuer, signal)
+  } catch {}
+}
+
+async function drain(db, issuer, signal) {
+  for (let step = 0; step < pageBudget; step++) {
+    const { subscription, membership, cursor, through, pending } = currentScope(db)
+    if (membership === null) return true
+    const request = { subscription, membership, after: cursor, limit: pageSize, ...(pending ? { through } : {}) }
+    const reply = await issuerCall(issuer, 'changes', request, signal)
+    checkScopeReset(reply)
+    requireValue(object(reply) && Array.isArray(reply.changes) && reply.changes.length <= pageSize &&
+      text(reply.cursor, 256) && text(reply.through, 256) && typeof reply.has_more === 'boolean' &&
+      avoidsSecrets(reply.cursor, issuer.secrets) && avoidsSecrets(reply.through, issuer.secrets) &&
+      (!pending || reply.through === through) && reply.has_more === (reply.cursor !== reply.through) &&
+      (!reply.has_more || reply.changes.length > 0) && (!reply.changes.length || reply.cursor !== cursor))
+    const watched = db.prepare('SELECT 1 FROM targets WHERE id = ? AND subscription = ?')
+    requireValue(reply.changes.every((row) => object(row) && text(row.record_id, 128) && revision(row.revision) && watched.get(row.record_id, subscription)))
+    remember(db, reply.changes)
+    db.prepare('UPDATE scope SET cursor = ?, through = ?, pending = ? WHERE slot = 1').run(reply.cursor, reply.through, Number(reply.has_more))
+    if (!reply.has_more && !pending) return true
+  }
+  return false
+}
+
+async function liveOrigin(db, issuer, candidate, signal) {
+  const statuses = new Map()
+  for (const group of batches(candidate.origins.map(({ id }) => id), 100)) {
+    const rows = byId(await issuerCall(issuer, 'check', { record_ids: group }, signal), group)
+    for (const [id, row] of rows) {
+      requireValue(row.status === 'unavailable' || (row.status === 'available' && revision(row.revision) &&
+        typeof row.digest === 'string' && row.digest.length === 64 && /^[a-f0-9]{64}$/u.test(row.digest)))
+      statuses.set(id, row)
+    }
+  }
+  remember(db, [...statuses.values()].filter((row) => row.status === 'available'))
+  const expectedDigest = createHash('sha256').update(candidate.record.markdown, 'utf8').digest('hex')
+  return statuses.get(candidate.record.id).digest === expectedDigest && candidate.origins.every(({ id, revision }) => {
+    const row = statuses.get(id)
+    return row.status === 'available' && row.revision === revision
+  })
+}
+
+async function livePublishers({ publishers, publisherHeads, signal }, candidate) {
+  const groups = Map.groupBy(candidate.receipts, ({ endpoint, space_id }) => authorityKey(endpoint, space_id))
+  const outcomes = await Promise.all([...groups].map(async ([key, receipts]) => {
+    const host = publishers.get(key)
+    requireValue(host)
+    const ids = receipts.map(({ record_id }) => record_id)
+    const [{ space_id, witness }] = receipts
+    const id = randomUUID()
+    const reply = await post(host, host.url, { jsonrpc: '2.0', id, method: 'tools/call', params: {
+      name: 'check_memory_revisions', arguments: { space_id, record_ids: ids, include_cursor: true, witness },
+    } }, signal, true)
+    requireValue(object(reply) && reply.jsonrpc === '2.0' && reply.id === id && !Object.hasOwn(reply, 'error') &&
+      object(reply.result) && (reply.result.isError === undefined || reply.result.isError === false))
+    const proof = reply.result.structuredContent
+    requireValue(object(proof) && text(proof.cursor, 128))
+    requireValue(!publisherHeads.has(key) || publisherHeads.get(key) === proof.cursor)
+    publisherHeads.set(key, proof.cursor)
+    const rows = byId(proof.records, ids)
+    requireValue([...rows.values()].every((row) => !Object.hasOwn(row, 'record') &&
+      (row.status === 'unavailable' || (row.status === 'available' && revision(row.revision)))))
+    return receipts.every(({ record_id, revision }) => {
+      const row = rows.get(record_id)
+      return row.status === 'available' && row.revision === revision
+    })
+  }))
+  return outcomes.every(Boolean)
+}
+
+async function verifyLive(db, config, candidate) {
+  return knownCurrent(db, candidate) && await liveOrigin(db, config.issuer, candidate, config.signal) &&
+    await livePublishers(config, candidate)
+}
+
+async function scopedOperation(db, config) {
+  const { issuer, signal, ids, importing, input, secrets } = config
+  const empty = { records: [], complete: false }
+  let candidate
+  if (importing) {
+    try {
+      candidate = signedRecord(input.bundle, issuer, secrets)
+      requireValue(ids.includes(candidate.record.id))
+    } catch {
+      return { records: [], complete: true }
+    }
+  }
+  try {
+    if (!await enrollPending(db, issuer, signal)) return empty
+    if (importing) {
+      const { id, revision } = candidate.record
+      const saved = db.prepare('SELECT payload, signature, revision FROM copies WHERE id = ?').get(id)
+      if (saved && (saved.revision > revision || (saved.revision === revision &&
+        (saved.payload !== candidate.bundle.payload || saved.signature !== candidate.bundle.signature)))) return { records: [], complete: true }
+      const baselines = await enroll(db, issuer, candidate.origins.map(({ id }) => id), signal)
+      if (!await drain(db, issuer, signal)) return empty
+      if (!candidate.origins.every(({ id, revision }) => baselines.get(id).revision === revision) ||
+        !await verifyLive(db, config, candidate)) return { records: [], complete: true }
+      db.prepare(`INSERT INTO copies VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
+        payload = excluded.payload, signature = excluded.signature`).run(id, revision, candidate.bundle.payload, candidate.bundle.signature)
+      return { records: [candidate.record], complete: true }
+    }
+    if (!await drain(db, issuer, signal)) return empty
+    const records = []
+    const read = db.prepare('SELECT payload, signature FROM copies WHERE id = ?')
+    for (const id of ids) {
+      const saved = read.get(id)
+      if (!saved) continue
+      const copy = signedRecord(saved, issuer, secrets)
+      requireValue(copy.record.id === id)
+      if (await verifyLive(db, config, copy)) records.push(copy.record)
+    }
+    return { records, complete: true }
+  } catch (error) {
+    if (error instanceof ResetScope) await repairScope(db, issuer, signal)
+    return empty
+  }
+}
+
+async function scratchFile(value) {
+  requireValue(typeof value === 'string' && isAbsolute(value))
+  const scratch = await realpath(new URL('../.generated/', import.meta.url))
+  const directory = await realpath(dirname(value))
+  const segment = relative(scratch, directory)
+  requireValue(!isAbsolute(segment) && segment !== '..' && !segment.startsWith('..' + sep))
+  const file = join(directory, basename(value))
+  try {
+    const entry = await lstat(file)
+    requireValue(entry.isFile() && entry.nlink === 1)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  return file
+}
+
+async function execute(input, ids, secrets) {
+  requireValue(input.api_version === 1 && ['import', 'recall'].includes(input.operation))
+  requireValue(process.env.NODE_USE_ENV_PROXY !== '1' && !process.execArgv.includes('--use-env-proxy') &&
+    !/(?:^|[\s"])--use-env-proxy(?:[\s"=]|$)/u.test(process.env.NODE_OPTIONS ?? ''))
+  const issuer = { ...configuredIssuer(input.issuer), secrets }
+  requireValue(avoidsSecrets(issuer.binding, secrets))
+  const publishers = configuredPublishers(input.publishers)
+  const file = await scratchFile(input.file)
+  const config = { input, issuer, publishers, ids, secrets, publisherHeads: new Map(),
+    importing: input.operation === 'import', signal: AbortSignal.timeout(20_000) }
+  const db = new DatabaseSync(file)
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE')
+    try {
+      db.exec(schema)
+      db.prepare('INSERT OR IGNORE INTO authority VALUES (1, ?)').run(issuer.binding)
+      requireValue(db.prepare('SELECT binding FROM authority WHERE slot = 1').get().binding === issuer.binding)
+      db.prepare('INSERT OR IGNORE INTO scope VALUES (1, ?, NULL, NULL, NULL, 0)').run(randomUUID())
+      const result = await scopedOperation(db, config)
+      db.exec('COMMIT')
+      return result
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  } finally {
+    db.close()
+  }
+}
+
+async function inputCommand() {
+  const chunks = []
+  let size = 0
+  for await (const chunk of process.stdin) {
+    size += chunk.length
+    requireValue(size <= maxInput)
+    chunks.push(chunk)
+  }
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)))
+}
+
+let ids = []
+let secrets = []
+let outcome = { records: [], complete: false }
+try {
+  const input = await inputCommand()
+  requireValue(object(input))
+  const configs = Array.isArray(input.publishers) ? input.publishers : []
+  secrets = [input.issuer, ...configs].map((entry) => entry?.bearer).filter((value) => typeof value === 'string' && value.length)
+  requireValue(Array.isArray(input.record_ids) && input.record_ids.length <= 100 && input.record_ids.every((id) => text(id, 128)))
+  ids = [...new Set(input.record_ids)].filter((id) => !secrets.some((secret) => id.includes(secret)))
+  outcome = await execute(input, ids, secrets)
+} catch {}
+const returned = new Set(outcome.records.map(({ id }) => id))
+console.log(JSON.stringify({ records: outcome.records, unavailable: ids.filter((id) => !returned.has(id)), complete: outcome.complete }))
