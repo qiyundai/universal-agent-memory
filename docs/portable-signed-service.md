@@ -167,6 +167,8 @@ Use `npm run test:portable-signed-service-pull` to test two automatic correction
 
 Use `npm run test:portable-signed-service-follow` to test the source follower and the same receiver. The trial interrupts checkpoint delivery, restarts the publisher, and checks that the receiver picks up both corrections after the original import.
 
+Add `-- --operator-receipts` to that trial to capture all three stages with the standalone Python/OpenSSL kit. The test observes both predecessors withheld, recalls the corrected Markdown, verifies the three signed stages offline and rejects an altered receipt. Use `--operator-receipt-kit /path/to/extracted-kit` with this option to run the same checks against a downloaded kit.
+
 Run `npm run test:portable-signed-service-follow -- --adapter-command node --adapter-arg /path/to/your-adapter.mjs` to exercise source-driven corrections through your own adapter. The runner supplies disposable credentials and uses the [signed receiver protocol](./portability.md#test-a-signed-receiver-across-two-issuers).
 
 Use `npm run test:portable-signed-service-repair` to replace two acknowledged witness stores at the same endpoints and verify that the quiet follower restores quorum on the same receiving store.
@@ -193,4 +195,4 @@ Use `npm run test:portable-latest-feed` to verify that repeated edits to one sel
 
 For a production pilot, preserve the independent store's original signed import and receipts from two later corrections. Each receipt should show the superseded revision withheld and a fresh recall returning the new commitment with its applicable version guidance. The [conformance guide](./portable-handoff-conformance.md) describes the test vectors and pilot evidence.
 
-Use the [operator receipt kit source](../scripts/portable-operator-receipt-kit/) or download `portable-operator-receipt-kit` from a successful Core CI run to sign captured observations and verify the receipt chain offline. The kit includes a synthetic packet, public pins, and capture instructions for a store of your choice. [GitHub artifact downloads](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
+Use the [operator receipt kit source](../scripts/portable-operator-receipt-kit/) or download `portable-operator-receipt-kit` from a successful Core CI run. Its capture command collects the current issuer bundle and fresh witness proofs against a receiver's observed recall. Capture each stage before the next source edit. The separate verifier checks the assembled receipt chain offline. [GitHub artifact downloads](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)

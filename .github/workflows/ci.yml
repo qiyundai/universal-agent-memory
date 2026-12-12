@@ -34,8 +34,8 @@ jobs:
         run: node scripts/portable-signed-service-trial.mjs --https
       - name: Verify automatic correction recall after one import
         run: node scripts/portable-signed-service-trial.mjs --https --pull
-      - name: Verify source edits trigger publication and witness delivery
-        run: node scripts/portable-signed-service-trial.mjs --https --pull --follow
+      - name: Verify source edits and capture operator receipts from live services
+        run: node scripts/portable-signed-service-trial.mjs --https --pull --follow --operator-receipts
       - name: Verify quiet witness restoration with selective checkpoint replay
         run: node scripts/portable-signed-service-trial.mjs --https --pull --follow --repair
       - name: Verify bounded publication and checkpoint delivery across stalls and restarts
@@ -66,7 +66,7 @@ jobs:
           set -euo pipefail
           kit="$RUNNER_TEMP/portable-operator-receipt-kit"
           mkdir -p "$kit"
-          cp scripts/portable-operator-receipt-kit/{README.md,receipt.py,smoke.py,synthetic-pins.json,synthetic-packet.json} LICENSE "$kit/"
+          cp scripts/portable-operator-receipt-kit/{README.md,capture.py,receipt.py,smoke.py,synthetic-pins.json,synthetic-packet.json} LICENSE "$kit/"
           (cd "$kit" && python3 smoke.py "$(command -v openssl)")
       - name: Upload the offline operator receipt kit
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -74,6 +74,7 @@ jobs:
           name: portable-operator-receipt-kit
           path: |
             ${{ runner.temp }}/portable-operator-receipt-kit/README.md
+            ${{ runner.temp }}/portable-operator-receipt-kit/capture.py
             ${{ runner.temp }}/portable-operator-receipt-kit/receipt.py
             ${{ runner.temp }}/portable-operator-receipt-kit/smoke.py
             ${{ runner.temp }}/portable-operator-receipt-kit/synthetic-pins.json

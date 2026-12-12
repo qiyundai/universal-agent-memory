@@ -11,6 +11,7 @@ import { parseArgs } from 'node:util'
 import { makeFixture } from './fixture.mjs'
 import { derivedCommitment, issuerFingerprint, verifyDerived } from './portable-attestations.mjs'
 import { portableAgentClients, runPortableAgent } from './portable-live-clients.mjs'
+import { openOperatorReceiptTrial } from './portable-operator-receipt-trial.mjs'
 import { verifyRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
 import { createPortableTestTls } from './portable-test-tls.mjs'
 import { runTrialAdapter } from './portable-trial-adapter.mjs'
@@ -20,11 +21,15 @@ import { cookiesCorrectionPhases, cookiesPrompt } from './portable-trial-guidanc
 const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.generated/build' },
   'adapter-command': { type: 'string' }, 'adapter-arg': { type: 'string', multiple: true },
   'live-agent': { type: 'string' }, 'codex-home': { type: 'string' }, https: { type: 'boolean' },
-  pull: { type: 'boolean' }, follow: { type: 'boolean' }, repair: { type: 'boolean' } } })
+  pull: { type: 'boolean' }, follow: { type: 'boolean' }, repair: { type: 'boolean' },
+  'operator-receipts': { type: 'boolean' }, 'operator-receipt-kit': { type: 'string' } } })
 const client = values['live-agent']
 assert.ok(values['adapter-command'] || !values['adapter-arg'], 'Use --adapter-command with --adapter-arg.')
 assert.ok(!values.follow || (values.https && values.pull), 'Use --follow with --https --pull.')
 assert.ok(!values.repair || (values.https && values.pull && values.follow), 'Use --repair with --https --pull --follow.')
+assert.ok(!values['operator-receipts'] || (values.follow && !values['adapter-command']),
+  'Use --operator-receipts with --https --pull --follow and the installed receiver.')
+assert.ok(!values['operator-receipt-kit'] || values['operator-receipts'], 'Use --operator-receipt-kit with --operator-receipts.')
 assert.ok(!client || portableAgentClients.includes(client), 'Select codex or claude with --live-agent.')
 assert.ok(client !== 'codex' || values['codex-home'], 'Codex requires a clean authenticated profile.')
 const adapter = values['adapter-command'] ?? process.execPath
@@ -422,6 +427,25 @@ try {
   }
   assert.equal(new Set([serving.pid, ...witnesses.map(({ service }) => service.pid), process.pid]).size, 6)
 
+  let receiptTrial
+  if (values['operator-receipts']) {
+    const bearerEnvironment = { UAM_RECEIPT_ISSUER: readIssuer }
+    const members = witnesses.map(({ endpoint, reader }, index) => {
+      const bearer_env = 'UAM_RECEIPT_WITNESS_' + index
+      bearerEnvironment[bearer_env] = reader
+      return { endpoint: endpoint + '/check', bearer_env }
+    })
+    const bootstrap = verifyDerived(initial.bundle, signer.publicKey)
+    const kit = values['operator-receipt-kit'] ? resolve(values['operator-receipt-kit']) : undefined
+    receiptTrial = await openOperatorReceiptTrial({ cwd: join(directory, 'operator-receipts'), tls, assertPublic,
+      kit, inheritedEnvironment, bearerEnvironment, pins: { issuer: publicWire(signer.publicKey), issuer_name: issuer,
+        witnesses: witnesses.map(({ keys }) => publicWire(keys.publicKey)), min_approval: 3, record_id: initial.record_id,
+        initial_commitment: derivedCommitment(bootstrap),
+        receiver_sha256: createHash('sha256').update(await readFile(installation.script)).digest('hex') },
+      services: { issuer: { endpoint: issuerEndpoint + '/bundle', bearer_env: 'UAM_RECEIPT_ISSUER' }, witnesses: members } })
+    resources.push(receiptTrial)
+  }
+
   const followConfig = join(directory, 'issuer-follow.json')
   const publicationState = 'publication.sqlite'
   const followerEnvironment = { ...tlsEnvironment, PORTABLE_PILOT_SOURCE_TOKEN: sourceToken }
@@ -479,10 +503,17 @@ try {
 
   for (const [index, phase] of phases.entries()) {
     const deliveryBeforeEdit = [...deliveryRequests]
+    let staleRecall = null
     if (values.follow && index === 1) pauseDelivery = true
+    if (receiptTrial && index === 2) await follower.close()
     if (index) {
       await sourceCall('update_memory', { record_id: source.id, expected_revision: index,
         patch: { markdown: phase.markdown, sources: phase.sources } })
+      if (receiptTrial && index === 2) {
+        staleRecall = await invoke('recall')
+        assertWithheld(staleRecall, recordId)
+        follower = await startFollower(followConfig, followerEnvironment)
+      }
       if (!values.follow) {
         assertWithheld(await invoke('recall'), recordId)
         if (values.pull) await assertServedBundle(post, issuerEndpoint, readIssuer, recordId, 0, null)
@@ -534,7 +565,8 @@ try {
         const status = await witnessStatuses()
         assert.deepEqual(status.map(({ revision }) => revision), [2, 2, 1, 1])
         assert.deepEqual(status.map(({ commitment }) => commitment), [proof, proof, current, current].map(derivedCommitment))
-        assertWithheld(await invoke('recall'), recordId)
+        staleRecall = await invoke('recall')
+        assertWithheld(staleRecall, recordId)
         await follower.close()
         assert.ok((await stat(join(directory, publicationState))).isFile())
         const beforeRestart = [...deliveryRequests]
@@ -598,8 +630,11 @@ try {
       assert.deepEqual(await invoke('import', artifact.bundle), exactCopy(proof.record))
     }
     const beforeQuiet = bundleRequests
-    assert.deepEqual(await invoke('recall'), exactCopy(proof.record))
+    const recall = await invoke('recall')
+    assert.deepEqual(recall, exactCopy(proof.record))
     if (values.pull && issuerProxy) assert.equal(bundleRequests, beforeQuiet, 'A quiet recall fetched another bundle.')
+    if (receiptTrial) await receiptTrial.capture({ recall, staleRecall, applicability: phase.answer, bundle: artifact.bundle,
+      sourceRevision: proof.receipts[0].revision, commitment: derivedCommitment(proof) })
     evidence.revisions.push({ revision: artifact.revision, digest: derivedCommitment(proof) })
     previous = artifact
     current = proof
@@ -615,6 +650,7 @@ try {
         ...(values.follow ? { servedBundleIdentical: true } : { publicationReplayIdentical: true }) }
     }
   }
+  if (receiptTrial) evidence.operatorReceipts = await receiptTrial.verify()
   if (values.pull) {
     const beforeUnimported = bundleRequests
     assertWithheld(await invoke('recall', undefined, { file: join(installation?.data ?? directory, 'unimported.sqlite') }), recordId)

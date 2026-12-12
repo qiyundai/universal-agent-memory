@@ -55,7 +55,7 @@ async function createCertificates(directory) {
       '-days', '2', '-extfile', 'leaf-extensions.ini', '-out', 'leaf.pem')
     await run('verify', '-CAfile', 'ca.pem', '-verify_ip', '127.0.0.1', 'leaf.pem')
     const [ca, cert, key] = await Promise.all([readFile(caFile), readFile(join(work, 'leaf.pem')), readFile(join(work, privateKeys[1]))])
-    return { caFile, ca, cert, key }
+    return { caFile, ca, cert, key, openssl }
   } finally {
     await Promise.all(privateKeys.map((name) => unlink(join(work, name)).catch((error) => {
       if (error.code !== 'ENOENT') throw error
@@ -191,7 +191,7 @@ async function postWithCa(ca, origin, path, token, value) {
 }
 
 export async function createPortableTestTls(directory) {
-  const { caFile, ca, cert, key } = await createCertificates(directory)
-  return { caFile, ca: Buffer.from(ca), openProxy: (upstream, options) => openTlsProxy({ cert, key }, upstream, options),
+  const { caFile, ca, cert, key, openssl } = await createCertificates(directory)
+  return { caFile, ca: Buffer.from(ca), openssl, openProxy: (upstream, options) => openTlsProxy({ cert, key }, upstream, options),
     post: (origin, path, token, body) => postWithCa(ca, origin, path, token, body) }
 }
