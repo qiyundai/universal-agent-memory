@@ -93,6 +93,7 @@ const schema = `
     conflict INTEGER NOT NULL CHECK(conflict IN (0, 1)), PRIMARY KEY (member_key, id)
   ) STRICT, WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS targets (id TEXT PRIMARY KEY, subscription TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS watch_intent (slot INTEGER PRIMARY KEY, subscription TEXT NOT NULL, membership TEXT, record_ids TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS scope (
     slot INTEGER PRIMARY KEY, subscription TEXT NOT NULL, membership TEXT, cursor TEXT, through TEXT, pending INTEGER NOT NULL
   ) STRICT;
@@ -110,16 +111,13 @@ const conflictingCommitments = `previous.conflict OR excluded.conflict OR
 function mergeWitnessRows(table, identity, source) {
   const keys = identity.join(', ')
   const parameters = identity.map(() => '?').join(', ')
+  const commitment = `CASE WHEN excluded.revision > previous.revision THEN excluded.commitment
+    WHEN ${conflictingCommitments} THEN NULL ELSE coalesce(previous.commitment, excluded.commitment) END`
+  const conflict = `CASE WHEN excluded.revision > previous.revision THEN excluded.conflict ELSE (${conflictingCommitments}) END`
   return `INSERT INTO ${table} AS previous (${keys}, revision, commitment, conflict) ${source ?? `VALUES (${parameters}, ?, ?, ?)`}
-  ON CONFLICT(${keys}) DO UPDATE SET revision = excluded.revision,
-    commitment = CASE
-      WHEN excluded.revision > previous.revision THEN excluded.commitment
-      WHEN ${conflictingCommitments} THEN NULL
-      ELSE coalesce(previous.commitment, excluded.commitment) END,
-    conflict = CASE
-      WHEN excluded.revision > previous.revision THEN excluded.conflict
-      ELSE (${conflictingCommitments}) END
-  WHERE excluded.revision >= previous.revision`
+  ON CONFLICT(${keys}) DO UPDATE SET revision = excluded.revision, commitment = ${commitment}, conflict = ${conflict}
+  WHERE excluded.revision > previous.revision OR (excluded.revision = previous.revision AND
+    ((${commitment}) IS NOT previous.commitment OR (${conflict}) IS NOT previous.conflict))`
 }
 
 const clearHandoff = `DELETE FROM witness_handoff_rows;
@@ -129,6 +127,7 @@ const clearHandoff = `DELETE FROM witness_handoff_rows;
 class ResetScope extends Error {}
 class SnapshotChanged extends Error {}
 class RecallDeferred extends Error {}
+class StoreChanged extends Error {}
 
 function requireValue(condition) {
   if (!condition) throw new Error('Invalid adapter input or authority proof.')
@@ -424,11 +423,52 @@ function retryScope(role, ...binding) {
   return role + ':' + createHash('sha256').update(JSON.stringify(binding)).digest('hex')
 }
 
+function writeTransaction(db, run) {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const result = run()
+    db.exec('COMMIT')
+    return result
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK')
+    throw error
+  }
+}
+
+function recallStore(db, issuerBinding, witnessBinding) {
+  const version = db.prepare('PRAGMA data_version')
+  const expected = version.get().data_version
+  const issuer = db.prepare('SELECT binding FROM authority WHERE slot = 1')
+  const witness = db.prepare('SELECT binding FROM witness_authority WHERE slot = 1')
+  const assertCurrent = () => {
+    if (version.get().data_version !== expected) throw new StoreChanged()
+  }
+  const observe = (run) => writeTransaction(db, () => {
+    if (issuer.get()?.binding !== issuerBinding || witness.get()?.binding !== witnessBinding) throw new StoreChanged()
+    return run()
+  })
+  return {
+    assertCurrent,
+    observe,
+    write(run, observeOnChange) {
+      try {
+        return writeTransaction(db, () => {
+          assertCurrent()
+          return run()
+        })
+      } catch (error) {
+        if (error instanceof StoreChanged && observeOnChange) observe(observeOnChange)
+        throw error
+      }
+    },
+  }
+}
+
 function recallPacing(db) {
   db.prepare('DELETE FROM recall_retry WHERE retry_at <= ?').run(Date.now())
   const read = db.prepare('SELECT retry_at FROM recall_retry WHERE scope = ?')
   const write = db.prepare(`INSERT INTO recall_retry (scope, retry_at) VALUES (?, ?)
-    ON CONFLICT(scope) DO UPDATE SET retry_at = max(recall_retry.retry_at, excluded.retry_at)`)
+    ON CONFLICT(scope) DO UPDATE SET retry_at = excluded.retry_at WHERE excluded.retry_at > recall_retry.retry_at`)
   return {
     paused(scope) {
       return (read.get(scope)?.retry_at ?? 0) > Date.now()
@@ -440,7 +480,8 @@ function recallPacing(db) {
 }
 
 async function post(target, url, data, signal, events = false) {
-  const { pacing, scope } = target
+  const { pacing, scope, store } = target
+  store.assertCurrent()
   if (pacing.paused(scope)) throw new RecallDeferred()
   const reply = await fetch(url, { method: 'POST', redirect: 'error',
     signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
@@ -480,7 +521,7 @@ function batches(ids, size) {
 
 function remember(db, rows) {
   const write = db.prepare(`INSERT INTO observed VALUES (?, ?)
-    ON CONFLICT(id) DO UPDATE SET revision = max(revision, excluded.revision)`)
+    ON CONFLICT(id) DO UPDATE SET revision = excluded.revision WHERE excluded.revision > observed.revision`)
   for (const row of rows) if (row.revision !== null) write.run(row.record_id, row.revision)
 }
 
@@ -543,10 +584,12 @@ async function witnessedCandidates(db, config, candidates) {
   const verified = new Map()
   for (const group of batches(ids, 100)) {
     const records = await witnessRevisions(config, group, config.witness)
-    for (const row of records) {
-      verified.set(row.record_id, row)
-      if (row.revision !== null) rememberWitness.run(row.record_id, row.revision, row.commitment, Number(row.conflict))
-    }
+    config.store.observe(() => {
+      for (const row of records) {
+        verified.set(row.record_id, row)
+        if (row.revision !== null) rememberWitness.run(row.record_id, row.revision, row.commitment, Number(row.conflict))
+      }
+    })
     eligible = eligible.filter(current)
     if (!eligible.length) return { candidates: [], missing: [] }
   }
@@ -570,14 +613,16 @@ async function quorumCandidates(db, config, candidates) {
   const fresh = members.map(() => new Map())
   for (const group of batches(ids, 100)) {
     const replies = await Promise.allSettled(members.map((member) => witnessRevisions(config, group, member)))
-    for (const [index, reply] of replies.entries()) {
-      if (reply.status !== 'fulfilled') continue
-      const key = memberKey(members[index])
-      for (const row of reply.value) {
-        fresh[index].set(row.record_id, row)
-        if (row.revision !== null) rememberMember.run(key, row.record_id, row.revision, row.commitment, Number(row.conflict))
+    config.store.observe(() => {
+      for (const [index, reply] of replies.entries()) {
+        if (reply.status !== 'fulfilled') continue
+        const key = memberKey(members[index])
+        for (const row of reply.value) {
+          fresh[index].set(row.record_id, row)
+          if (row.revision !== null) rememberMember.run(key, row.record_id, row.revision, row.commitment, Number(row.conflict))
+        }
       }
-    }
+    })
     eligible = eligible.filter(current)
     if (!eligible.length) return { candidates: [], missing: [] }
   }
@@ -600,36 +645,95 @@ function checkScopeReset(reply) {
   if (reply?.error === 'cursor_reset_required' || reply?.error === 'subscription_not_found') throw new ResetScope()
 }
 
-async function enroll(db, issuer, ids, signal) {
-  const { subscription, membership } = currentScope(db)
+function currentWatchIntent(db) {
+  return db.prepare('SELECT subscription, membership, record_ids FROM watch_intent WHERE slot = 1').get()
+}
+
+async function watchRecords(db, { issuer, signal, store }, { subscription, membership }, ids, intent) {
+  store.assertCurrent()
   const reply = await issuerCall(issuer, 'watch', { subscription, record_ids: ids, ...(membership === null ? {} : { membership }) }, signal)
   checkScopeReset(reply)
   requireValue(object(reply) && reply.subscription === subscription && text(reply.membership, 256) && avoidsSecrets(reply.membership, issuer.secrets))
   const rows = byId(reply.revisions, ids)
   requireValue([...rows.values()].every((row) => row.revision === null || revision(row.revision)))
-  remember(db, rows.values())
-  const target = db.prepare(`INSERT INTO targets VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET subscription = excluded.subscription`)
-  for (const id of ids) target.run(id, subscription)
-  db.prepare('UPDATE scope SET membership = ? WHERE slot = 1').run(reply.membership)
+  const floor = db.prepare('SELECT revision FROM observed WHERE id = ?')
+  const advancing = [...rows.values()].filter((row) => row.revision !== null && row.revision > (floor.get(row.record_id)?.revision ?? 0))
+  if (intent || advancing.length || reply.membership !== membership) {
+    store.write(() => {
+      const scope = currentScope(db)
+      requireValue(scope.subscription === subscription && scope.membership === membership)
+      if (intent) {
+        const pending = currentWatchIntent(db)
+        requireValue(pending?.subscription === subscription && pending.membership === membership && pending.record_ids === intent)
+        const target = db.prepare(`INSERT INTO targets VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET subscription = excluded.subscription
+          WHERE targets.subscription <> excluded.subscription`)
+        for (const id of ids) target.run(id, subscription)
+        db.exec('DELETE FROM watch_intent WHERE slot = 1')
+      }
+      remember(db, advancing)
+      if (reply.membership !== membership) db.prepare('UPDATE scope SET membership = ? WHERE slot = 1').run(reply.membership)
+    }, advancing.length ? () => remember(db, advancing) : undefined)
+  } else store.assertCurrent()
   return rows
 }
 
-async function enrollPending(db, issuer, signal) {
-  const { subscription } = currentScope(db)
-  const ids = db.prepare('SELECT id FROM targets WHERE subscription <> ? ORDER BY id LIMIT 1000').all(subscription).map(({ id }) => id)
-  for (const group of batches(ids, pageSize)) await enroll(db, issuer, group, signal)
-  return !db.prepare('SELECT 1 FROM targets WHERE subscription <> ? LIMIT 1').get(subscription)
+async function resumeWatch(db, config) {
+  const intent = currentWatchIntent(db)
+  if (!intent) return undefined
+  const { subscription, membership, record_ids } = intent
+  const scope = currentScope(db)
+  const ids = JSON.parse(record_ids)
+  requireValue(scope.subscription === subscription && scope.membership === membership && Array.isArray(ids) &&
+    ids.length > 0 && ids.length <= pageSize && new Set(ids).size === ids.length &&
+    ids.every((id) => text(id, 128) && avoidsSecrets(id, config.issuer.secrets)) && JSON.stringify(ids) === record_ids)
+  return watchRecords(db, config, scope, ids, record_ids)
 }
 
-async function repairScope(db, issuer, signal) {
-  db.prepare('UPDATE scope SET subscription = ?, membership = NULL, cursor = NULL, through = NULL, pending = 0 WHERE slot = 1').run(randomUUID())
+async function enroll(db, config, ids) {
+  const recovered = await resumeWatch(db, config)
+  if (recovered && ids.every((id) => recovered.has(id))) return new Map(ids.map((id) => [id, recovered.get(id)]))
+  const scope = currentScope(db)
+  const watched = db.prepare('SELECT 1 FROM targets WHERE id = ? AND subscription = ?')
+  let intent
+  if (scope.membership === null || ids.some((id) => !watched.get(id, scope.subscription))) {
+    intent = JSON.stringify(ids)
+    config.store.write(() => {
+      db.prepare('INSERT INTO watch_intent VALUES (1, ?, ?, ?)').run(scope.subscription, scope.membership, intent)
+    })
+  }
+  return watchRecords(db, config, scope, ids, intent)
+}
+
+async function enrollPending(db, config) {
+  await resumeWatch(db, config)
+  const { subscription } = currentScope(db)
+  const ids = db.prepare('SELECT id FROM targets WHERE subscription <> ? ORDER BY id LIMIT 1000').all(subscription).map(({ id }) => id)
+  for (const group of batches(ids, pageSize)) await enroll(db, config, group)
+  return !hasPendingTargets(db, subscription)
+}
+
+function hasPendingTargets(db, subscription) {
+  return Boolean(db.prepare('SELECT 1 FROM targets WHERE subscription <> ? LIMIT 1').get(subscription))
+}
+
+async function prepareRecallScope(db, config) {
+  const { subscription, membership } = currentScope(db)
+  return (membership !== null && !hasPendingTargets(db, subscription)) || enrollPending(db, config)
+}
+
+async function repairScope(db, config) {
+  config.store.write(() => {
+    db.prepare('UPDATE scope SET subscription = ?, membership = NULL, cursor = NULL, through = NULL, pending = 0 WHERE slot = 1').run(randomUUID())
+    db.exec('DELETE FROM watch_intent WHERE slot = 1')
+  })
   try {
-    await enrollPending(db, issuer, signal)
+    await enrollPending(db, config)
   } catch {}
 }
 
-async function drain(db, issuer, signal) {
+async function drain(db, { issuer, signal, store }) {
   for (let step = 0; step < pageBudget; step++) {
+    store.assertCurrent()
     const { subscription, membership, cursor, through, pending } = currentScope(db)
     if (membership === null) return true
     const request = { subscription, membership, after: cursor, limit: pageSize, ...(pending ? { through } : {}) }
@@ -640,10 +744,19 @@ async function drain(db, issuer, signal) {
       avoidsSecrets(reply.cursor, issuer.secrets) && avoidsSecrets(reply.through, issuer.secrets) &&
       (!pending || reply.through === through) && reply.has_more === (reply.cursor !== reply.through) &&
       (!reply.has_more || reply.changes.length > 0) && (!reply.changes.length || reply.cursor !== cursor))
-    const watched = db.prepare('SELECT 1 FROM targets WHERE id = ? AND subscription = ?')
-    requireValue(reply.changes.every((row) => object(row) && text(row.record_id, 128) && revision(row.revision) && watched.get(row.record_id, subscription)))
-    remember(db, reply.changes)
-    db.prepare('UPDATE scope SET cursor = ?, through = ?, pending = ? WHERE slot = 1').run(reply.cursor, reply.through, Number(reply.has_more))
+    requireValue(reply.changes.every((row) => object(row) && text(row.record_id, 128) && revision(row.revision)))
+    if (cursor !== reply.cursor || through !== reply.through || pending !== Number(reply.has_more)) {
+      const watched = db.prepare('SELECT 1 FROM targets WHERE id = ? AND subscription = ?')
+      const covered = () => reply.changes.every((row) => watched.get(row.record_id, subscription))
+      store.write(() => {
+        if (!covered()) throw new ResetScope()
+        remember(db, reply.changes)
+        db.prepare('UPDATE scope SET cursor = ?, through = ?, pending = ? WHERE slot = 1').run(reply.cursor, reply.through, Number(reply.has_more))
+      }, reply.changes.length ? () => {
+        const scope = currentScope(db)
+        if (scope.subscription === subscription && scope.membership === membership && covered()) remember(db, reply.changes)
+      } : undefined)
+    } else store.assertCurrent()
     if (!reply.has_more && !pending) return true
   }
   return false
@@ -701,7 +814,7 @@ async function liveOrigin(db, config, candidate) {
   for (const group of batches(candidate.origins.map(({ id }) => id), 100)) {
     for (const [id, row] of await originStatuses(config, group, () => requiresCommitment)) statuses.set(id, row)
   }
-  remember(db, [...statuses.values()].filter(({ status }) => status === 'available'))
+  config.store.observe(() => remember(db, [...statuses.values()].filter(({ status }) => status === 'available')))
   if ([...statuses.values()].some(deferredOrigin)) throw new RecallDeferred()
   return matchesOriginStatus(statuses, candidate, requiresCommitment)
 }
@@ -722,7 +835,7 @@ async function verifyQuietOrigins(db, config, candidates) {
       complete = false
       continue
     }
-    remember(db, [...rows.values()].filter(({ status }) => status === 'available'))
+    config.store.observe(() => remember(db, [...rows.values()].filter(({ status }) => status === 'available')))
     if ([...rows.values()].some(deferredOrigin)) complete = false
     for (const [id, row] of rows) statuses.set(id, row)
   }
@@ -879,18 +992,21 @@ function stillAdmitted(db, { witness, quorum }, candidate) {
 }
 
 async function admitCopy(db, config, candidate) {
-  const { issuer, signal } = config
   const { id, revision } = candidate.record
   const saved = db.prepare('SELECT payload, signature, revision FROM copies WHERE id = ?').get(id)
   if (saved && (saved.revision > revision || (saved.revision === revision &&
     (saved.payload !== candidate.bundle.payload || saved.signature !== candidate.bundle.signature)))) return { records: [], complete: true }
-  const baselines = await enroll(db, issuer, candidate.origins.map(({ id }) => id), signal)
-  if (!await drain(db, issuer, signal)) return { records: [], complete: false }
+  const baselines = await enroll(db, config, candidate.origins.map(({ id }) => id))
+  if (!await drain(db, config)) return { records: [], complete: false }
   if (!candidate.origins.every(({ id, revision }) => baselines.get(id).revision === revision) ||
     !await verifyLive(db, config, candidate)) return { records: [], complete: true }
-  db.prepare(`INSERT INTO copies VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
-    payload = excluded.payload, signature = excluded.signature`).run(id, revision, candidate.bundle.payload, candidate.bundle.signature)
-  return { records: [candidate.record], complete: true }
+  return config.store.write(() => {
+    if (!stillAdmitted(db, config, candidate)) return { records: [], complete: false }
+    db.prepare(`INSERT INTO copies VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
+      payload = excluded.payload, signature = excluded.signature WHERE excluded.revision > copies.revision`).run(
+      id, revision, candidate.bundle.payload, candidate.bundle.signature)
+    return { records: [candidate.record], complete: true }
+  })
 }
 
 async function pullCopy(db, config, { id, revision }) {
@@ -918,12 +1034,11 @@ async function recallAndPull(db, config) {
   if (!copies.length) return { records: [], complete: true }
   const ready = copies.filter((copy) => !candidateDeferred(config, copy))
   if (!ready.length) return { records: [], complete: false }
-  const { issuer, signal } = config
   const agreement = await availableCandidates(db, config, ready)
   if (agreement.missing.length && !agreement.candidates.length && !ready.some(({ record }) => hasNewerRoot(db, config, record))) {
     return { records: [], complete: false }
   }
-  if (!await enrollPending(db, issuer, signal) || !await drain(db, issuer, signal)) return { records: [], complete: false }
+  if (!await prepareRecallScope(db, config) || !await drain(db, config)) return { records: [], complete: false }
   const quiet = agreement.candidates.filter((copy) => !hasNewerRoot(db, config, copy.record) && knownCurrent(db, copy))
   const origins = await verifyQuietOrigins(db, config, quiet)
   const publishers = await verifyQuietPublishers(config, origins.verified)
@@ -952,7 +1067,7 @@ async function recallAndPull(db, config) {
 }
 
 async function scopedOperation(db, config) {
-  const { issuer, signal, ids, importing, input, secrets, witness, quorum, pacing } = config
+  const { issuer, ids, importing, input, secrets, witness, quorum, pacing } = config
   const empty = { records: [], complete: false }
   let candidate
   if (importing) {
@@ -978,22 +1093,23 @@ async function scopedOperation(db, config) {
       complete = complete && agreement.missing.length === 0
       if (!witnessed.length) return { records: [], complete }
     }
-    if (!await enrollPending(db, issuer, signal)) return empty
+    if (!await (importing ? enrollPending(db, config) : prepareRecallScope(db, config))) return empty
     if (importing) return await admitCopy(db, config, candidate)
-    if (!await drain(db, issuer, signal)) return empty
-    const records = []
+    if (!await drain(db, config)) return empty
+    const admitted = []
     for (const copy of witnessed) {
       try {
         if (candidateDeferred(config, copy)) throw new RecallDeferred()
-        if (await verifyLive(db, config, copy)) records.push(copy.record)
+        if (await verifyLive(db, config, copy)) admitted.push(copy)
       } catch (error) {
         if (!(error instanceof RecallDeferred)) throw error
         complete = false
       }
     }
-    return { records, complete }
+    const current = admitted.filter((copy) => stillAdmitted(db, config, copy))
+    return { records: current.map(({ record }) => record), complete: complete && current.length === admitted.length }
   } catch (error) {
-    if (error instanceof ResetScope) await repairScope(db, issuer, signal)
+    if (error instanceof ResetScope) await repairScope(db, config)
     return empty
   }
 }
@@ -1069,6 +1185,9 @@ function adoptHandoff(db, binding, pinned, handoff, issuer, pending) {
   }
   db.prepare('INSERT INTO witness_authority VALUES (1, ?) ON CONFLICT(slot) DO UPDATE SET binding = excluded.binding').run(binding)
   db.prepare('INSERT INTO witness_handoff_activation VALUES (1, ?) ON CONFLICT(slot) DO UPDATE SET payload = excluded.payload').run(handoff.payload)
+  if (db.prepare('DELETE FROM watch_intent').run().changes) {
+    db.prepare('UPDATE scope SET subscription = ?, membership = NULL, cursor = NULL, through = NULL, pending = 0 WHERE slot = 1').run(randomUUID())
+  }
   db.exec(clearHandoff)
 }
 
@@ -1115,36 +1234,46 @@ async function execute(input, ids, secrets, storeRoot) {
     importing: input.operation === 'import', signal: AbortSignal.timeout(20_000) }
   const db = new DatabaseSync(file)
   try {
-    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE')
-    try {
+    db.exec('PRAGMA busy_timeout = 5000')
+    const local = writeTransaction(db, () => {
       db.exec(schema)
       db.prepare('INSERT OR IGNORE INTO authority VALUES (1, ?)').run(issuer.binding)
       requireValue(db.prepare('SELECT binding FROM authority WHERE slot = 1').get().binding === issuer.binding)
-      if (handoff) {
-        const result = runHandoff(db, input.operation, witnessBinding, handoff, issuer)
-        db.exec('COMMIT')
-        return result
-      }
+      if (handoff) return runHandoff(db, input.operation, witnessBinding, handoff, issuer)
       pinWitnessPolicy(db, witnessBinding, quorum?.epoch)
       if (witness && !db.prepare("SELECT 1 FROM pragma_table_info('witness_observed') WHERE name = 'commitment'").get()) {
         db.exec(`ALTER TABLE witness_observed ADD COLUMN commitment TEXT;
           ALTER TABLE witness_observed ADD COLUMN conflict INTEGER NOT NULL DEFAULT 0 CHECK(conflict IN (0, 1))`)
       }
-      const pacing = recallPacing(db)
-      config.pacing = pacing
-      Object.assign(issuer, { pacing, scope: retryScope('issuer', issuer.binding) })
-      for (const [key, target] of publishers) Object.assign(target, { pacing, scope: retryScope('publisher', key) })
-      for (const target of quorum?.members ?? (witness ? [witness] : [])) {
-        Object.assign(target, { pacing, scope: retryScope('witness', target.url.href, target.fingerprint) })
-      }
       db.prepare('INSERT OR IGNORE INTO scope VALUES (1, ?, NULL, NULL, NULL, 0)').run(randomUUID())
-      const result = await scopedOperation(db, config)
-      db.exec('COMMIT')
-      return result
-    } catch (error) {
-      db.exec('ROLLBACK')
-      throw error
+      return recallPacing(db)
+    })
+    if (handoff) return local
+    const pacing = local
+    config.pacing = pacing
+    Object.assign(issuer, { pacing, scope: retryScope('issuer', issuer.binding) })
+    for (const [key, target] of publishers) Object.assign(target, { pacing, scope: retryScope('publisher', key) })
+    const witnesses = quorum?.members ?? (witness ? [witness] : [])
+    for (const target of witnesses) {
+      Object.assign(target, { pacing, scope: retryScope('witness', target.url.href, target.fingerprint) })
     }
+    for (let attempt = 0; attempt < 2 && !config.signal.aborted; attempt++) {
+      const store = writeTransaction(db, () => {
+        requireValue(db.prepare('SELECT binding FROM authority WHERE slot = 1').get()?.binding === issuer.binding)
+        requireValue(db.prepare('SELECT binding FROM witness_authority WHERE slot = 1').get()?.binding === witnessBinding)
+        return recallStore(db, issuer.binding, witnessBinding)
+      })
+      config.store = store
+      config.publisherHeads.clear()
+      for (const target of [issuer, ...publishers.values(), ...witnesses]) target.store = store
+      try {
+        const result = await scopedOperation(db, config)
+        return store.write(() => result)
+      } catch (error) {
+        if (!(error instanceof StoreChanged)) throw error
+      }
+    }
+    return { records: [], complete: false }
   } finally {
     db.close()
   }

@@ -159,6 +159,8 @@ With `pull` enabled, a recall shares issuer status checks across unchanged copie
 
 The receiver saves HTTP 429 and 503 retry deadlines in its SQLite file. It accepts `Retry-After` dates and delay seconds, with the same defaults as the hosted follower. A pause applies to the configured issuer, witness, or publisher scope that returned it and survives reopen and bearer rotation. The hosted issuer can also report `retry_after_ms` for an unavailable status or an unavailable authorized replacement when its source is paused. Each report carries up to one day of the remaining delay. The receiver saves this delay for that copy and withholds it until live verification can run again. Other eligible copies can still be returned. The recall reports `complete: false` when a pause prevents verification. Keep the same receiver database across scheduled runs.
 
+The standalone receiver checks upstream proofs outside SQLite write transactions. It commits authenticated observations in short writes and checks for concurrent store changes before returning a copy. A conflicting operation can retry once within its original time budget. Enrollment saves the exact requested IDs and membership before contacting the issuer. If the reply is interrupted, the next invocation can repair that enrollment on the same subscription before extending it.
+
 Use explicit issuer, witness and publisher HTTPS URLs. Publisher URLs must match the receipt authorities exactly. The receiver verifies TLS certificates and hostnames and refuses redirects. If your services use a private CA, supply its PEM file with `NODE_EXTRA_CA_CERTS` when starting the adapter process. [Node.js certificate configuration](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
 
 ## Verify repeated corrections
@@ -178,6 +180,8 @@ Add `-- --operator-receipts` to that trial to capture all three stages with the 
 Run `node scripts/portable-destination-refresh-trial.mjs` after `npm run build` to check 64 imported copies under a shared 30-request source quota. The trial verifies one issuer-side and one destination-side source request for the unchanged set, exercises an older publisher response, and withholds one edited source while returning its unchanged peers.
 
 Run `node scripts/portable-destination-pacing-trial.mjs` after building to verify persisted cooldowns, independent healthy scopes and recovery after `Retry-After` expires.
+
+Run `node scripts/portable-destination-concurrency-trial.mjs` after building to verify recall from the same SQLite file during a held background proof. The trial checks that an older reply cannot reverse a verified correction and tests recovery after an enrollment reply is interrupted.
 
 Run `npm run test:portable-signed-service-follow -- --adapter-command node --adapter-arg /path/to/your-adapter.mjs` to exercise source-driven corrections through your own adapter. The runner supplies disposable credentials and uses the [signed receiver protocol](./portability.md#test-a-signed-receiver-across-two-issuers).
 
