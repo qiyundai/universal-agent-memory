@@ -1,11 +1,13 @@
 import { createPrivateKey } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { issuerFingerprint } from './portable-attestations.mjs'
 import { PortableReceiver } from './portable-receiver.mjs'
 import { PortableRevisionWitness } from './portable-revision-witness.mjs'
 import { publishPortableNote } from './portable-signed-publisher.mjs'
+import { openPublicationReconciler } from './portable-signed-reconcile.mjs'
 import { openRevisionWitnessService, openSignedIssuerService } from './portable-signed-service.mjs'
 
 const text = z.string().refine((value) => value.trim().length > 0 && value.isWellFormed() && !value.includes('\0'))
@@ -13,12 +15,19 @@ const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/u).refine((value) => 
 const issuerName = z.string().max(256).pipe(text)
 const recordId = z.string().max(128).pipe(text)
 const listener = { port: z.int().min(0).max(65535), database: text }
+const publication = z.strictObject({
+  stateFile: text,
+  sourceRecordIds: z.array(recordId).min(1),
+  pollIntervalMs: z.int().min(1).max(2_147_483_647).default(2000),
+  witnesses: z.array(z.strictObject({ endpoint: text, tokenEnv: envName })).min(1),
+})
 const configuration = z.discriminatedUnion('role', [
   z.strictObject({
     role: z.literal('issuer'), ...listener,
     source: z.strictObject({ endpoint: text, spaceId: recordId, tokenEnv: envName }),
     issuer: issuerName, signingKeyFile: text.optional(),
     readers: z.array(z.strictObject({ tokenEnv: envName, principal: text, bundleRecordIds: z.array(recordId).optional() })).min(1),
+    publication: publication.optional(),
   }),
   z.strictObject({
     role: z.literal('witness'), ...listener,
@@ -120,19 +129,62 @@ async function publish(config, directory, id) {
   console.log(JSON.stringify(result))
 }
 
+async function reconcile(config, directory, { follow }) {
+  if (config.role !== 'issuer' || !config.signingKeyFile || !config.publication) {
+    throw new HostError('Provide an issuer signing key and publication configuration for reconciliation.')
+  }
+  if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
+    throw new HostError('Enable TLS certificate verification for publication.')
+  }
+  const { stateFile, sourceRecordIds, pollIntervalMs, witnesses } = config.publication
+  const signing = { issuer: config.issuer, privateKey: await signingKey(resolve(directory, config.signingKeyFile)) }
+  const reconciler = await openPublicationReconciler({
+    file: resolve(directory, stateFile), source: config.source, receiver: sourceReceiver(config, directory), signing,
+    recordIds: sourceRecordIds, witnesses: witnesses.map(({ endpoint, tokenEnv }) => ({ endpoint, token: credential(tokenEnv) })),
+  })
+  const controller = new AbortController()
+  const stop = () => controller.abort()
+  const { signal } = controller
+  process.on('SIGINT', stop)
+  process.on('SIGTERM', stop)
+  try {
+    if (!follow) {
+      console.log(JSON.stringify(await reconciler.run({ signal })))
+      return
+    }
+    console.log(JSON.stringify({ role: 'publisher' }))
+    while (!signal.aborted) {
+      await reconciler.run({ signal })
+      if (!signal.aborted) await delay(pollIntervalMs, undefined, { signal })
+    }
+  } catch (error) {
+    if (!signal.aborted || error?.name !== 'AbortError') throw error
+  } finally {
+    try {
+      await reconciler.close()
+    } finally {
+      process.off('SIGINT', stop)
+      process.off('SIGTERM', stop)
+    }
+  }
+}
+
 const [command, file, id, ...extra] = process.argv.slice(2)
 try {
   const serving = command === 'serve' && id === undefined
   const publishing = command === 'publish' && recordId.safeParse(id).success
-  if (!file || extra.length || (!serving && !publishing)) {
-    throw new HostError('Usage: portable-signed-host.mjs serve CONFIG.json or portable-signed-host.mjs publish CONFIG.json SOURCE_RECORD_ID')
+  const reconciling = (command === 'reconcile' || command === 'follow') && id === undefined
+  if (!file || extra.length || (!serving && !publishing && !reconciling)) {
+    throw new HostError('Usage: portable-signed-host.mjs serve|follow|reconcile CONFIG.json or portable-signed-host.mjs publish CONFIG.json SOURCE_RECORD_ID')
   }
   const location = resolve(file)
   const config = await readConfiguration(location)
   if (serving) await serve(config, dirname(location))
-  else await publish(config, dirname(location), id)
+  else if (publishing) await publish(config, dirname(location), id)
+  else await reconcile(config, dirname(location), { follow: command === 'follow' })
 } catch (error) {
-  const failure = command === 'publish' ? 'Could not publish the selected source note.' : 'Could not run the signed host service.'
+  const failure = command === 'publish' ? 'Could not publish the selected source note.' :
+    command === 'serve' ? 'Could not run the signed host service.' : 'Could not run the signed host command.'
   console.error(error instanceof HostError ? error.message : failure)
   process.exitCode = 1
 }

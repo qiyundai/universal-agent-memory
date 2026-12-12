@@ -53,6 +53,31 @@ node scripts/portable-signed-host.mjs serve witness.json
 
 POST the publish result's `checkpoint` object as JSON to `/checkpoint` with the writer token. The response's `accepted` is the number of newly retained records. A replay can return zero once the revisions are retained. The receiver sends a JSON challenge to `/check` with the reader token and verifies the reply against the pinned witness public key.
 
+## Follow source edits
+
+Add `publication` to the issuer signing configuration to follow the source change feed. Select the original source record IDs and configure the witness write URLs and token environment variables. Keep the issuer read service running separately and retain the signed copy IDs in its `bundleRecordIds` grants.
+
+```json
+{
+  "publication": {
+    "stateFile": "publication.sqlite",
+    "sourceRecordIds": ["selected-source-record-id"],
+    "pollIntervalMs": 2000,
+    "witnesses": [{"endpoint": "https://witness.example/checkpoint", "tokenEnv": "UAM_WITNESS_WRITER"}]
+  }
+}
+```
+
+```sh
+node scripts/portable-signed-host.mjs follow issuer.json
+```
+
+The follower queues configured records at startup and then consumes revision notices from `read_memory_changes`. It saves its position and pending work in `stateFile`, resolved relative to the configuration file. If the source reports that its cursor expired, the follower captures a new feed position and requeues the configured records. It publishes selected Markdown and sends its stored signed checkpoint to each configured witness. Restart with the same state file to resume delivery.
+
+The follower records delivery acknowledgments by witness URL and checkpoint. It reuses them after restart. If a witness loses previously acknowledged state at the same URL, the follower keeps its saved acknowledgment while the source is quiet. The receiver still withholds the copy whenever it cannot verify enough current witness proofs.
+
+Use `reconcile` in place of `follow` to run one cycle and print its progress as JSON. A cycle reads up to eight feed pages before processing its pending work. Use `follow` for continued processing as source edits arrive.
+
 ## Install the standalone receiver
 
 Download `portable-signed-receiver` from the Artifacts section of a successful Core CI run. The archive contains the receiver module and its license. The module runs with Node.js 26.14.0, the version used by Core CI. It has no npm dependencies. [GitHub artifact downloads](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
@@ -99,5 +124,7 @@ Use explicit issuer, witness and publisher HTTPS URLs. Publisher URLs must match
 Use `npm run test:portable-signed-service-https -- --live-agent claude` to verify the final fresh recall over the HTTPS path with an authenticated Claude Code profile.
 
 Use `npm run test:portable-signed-service-pull` to test two automatic corrections from a single import. Add `-- --live-agent claude` to check the version guidance from a fresh Claude Code session in the same run.
+
+Use `npm run test:portable-signed-service-follow` to test the source follower and the same receiver. The trial interrupts checkpoint delivery, restarts the publisher, and checks that the receiver picks up both corrections after the original import.
 
 For a production pilot, preserve the independent store's original signed import and receipts from two later corrections. Each receipt should show the superseded revision withheld and a fresh recall returning the new commitment with its applicable version guidance. The [conformance guide](./portable-handoff-conformance.md) describes the test vectors and pilot evidence.

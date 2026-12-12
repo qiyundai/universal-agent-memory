@@ -405,7 +405,9 @@ export class PortableReceiver {
       const envelope = responseEnvelope(body, response.headers.get('content-type') ?? '', id)
       if (envelope?.jsonrpc !== '2.0' || envelope.id !== id) return { reason: 'invalid_source_response' }
       if (envelope.error || envelope.result?.isError) {
-        return { reason: 'source_unavailable', rejectedArguments: envelope.error?.code === -32602 }
+        const cursorResetRequired = !envelope.error && envelope.result?.isError === true &&
+          envelope.result.structuredContent?.code === 'cursor_reset_required'
+        return { reason: 'source_unavailable', rejectedArguments: envelope.error?.code === -32602, cursorResetRequired }
       }
       if (!envelope.result?.structuredContent) return { reason: 'invalid_source_response' }
       return { payload: envelope.result.structuredContent }
@@ -788,6 +790,15 @@ export class PortableReceiver {
 
   beginFollowing() {
     return this.#serial(() => this.#beginFollowing())
+  }
+
+  async readSourceChanges({ after, through } = {}) {
+    const { payload, cursorResetRequired } = await this.#call('read_memory_changes', {
+      space_id: this.#spaceId, after, through, limit: changePageSize,
+    })
+    if (cursorResetRequired) return { error: 'cursor_reset_required' }
+    const page = checkedPage(payload, after, through)
+    return page && pageIdentity(page)
   }
 
   searchCopiedNotes(query) {
