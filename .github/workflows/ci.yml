@@ -34,6 +34,15 @@ jobs:
         run: node scripts/portable-witness-handoff-trial.mjs
       - name: Verify a batched handoff between witness rosters
         run: node scripts/portable-witness-handoff-trial.mjs --staged
+      - name: Check witness handoff vectors from an unpacked archive
+        run: node scripts/portable-handoff-conformance.mjs --out-dir .generated/handoff-conformance-ci
+      - name: Upload witness handoff conformance archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: .generated/handoff-conformance-ci/portable-handoff-conformance-v1.zip
+          archive: false
+          include-hidden-files: true
+          if-no-files-found: error
       - name: Verify retrieval against the previous stable release
         shell: bash
         env:

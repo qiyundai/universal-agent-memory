@@ -162,6 +162,8 @@ Use `{ transition, staged: true }` for retirement, installation, and adoption, w
 
 For a custom adapter, use `stage_witness_handoff` with `record_ids: []` and `witness_handoff: { predecessor, transition, checkpoints }` for each page. Use `discard_witness_handoff` with `witness_handoff: { predecessor, transition }` to discard that exact pending transfer. Use `adopt_witness_handoff` with `witness_handoff: { predecessor, transition, staged: true, retirement, installation }` to activate it. The standalone adapter still accepts up to 2 MiB per JSON request. Run `npm run test:portable-staged-witness-handoff` for the batched rotation and the following Markdown correction.
 
+Run `npm run test:portable-handoff-conformance` to build the [standalone conformance archive](./portable-handoff-conformance.md) and verify it after unpacking it outside the checkout. The CI run uploads `portable-handoff-conformance-v1.zip` for other implementers. The archive includes public test keys, the signed handoff cases, their expected decisions, and a runner for a separate verifier implementation.
+
 ## Pilot configuration and recovery
 
 Bind a private Cloudflare R2 bucket as `PORTABILITY_BUCKET` on each environment that enables archive import and export. Keep the bucket private. Archive uploads in hosted environments are restricted to vaults or organizations in `UAM_PILOT_VAULTS`. Users download through the authenticated vault route, and a space manager can remove attachments under **Import memories → Manage attachments**. Configure a periodic Worker cleanup invocation for expired previews and unpublished objects. The application also cleans up when imports are staged or discarded.
