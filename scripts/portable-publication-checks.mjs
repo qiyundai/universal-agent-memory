@@ -4,6 +4,7 @@ const collectionWindowMs = 40
 export function collectPublicationChecks(signal, read) {
   const waiting = new Map()
   const unsettled = new Set()
+  let eager = false
 
   function settleRequest(group, request, result) {
     if (!group.requests.delete(request)) return
@@ -43,7 +44,7 @@ export function collectPublicationChecks(signal, read) {
     for (const group of unsettled) settle(group)
   }, { once: true })
 
-  return (ids, witness, kind) => {
+  function check(ids, witness, kind) {
     if (signal.aborted) return undefined
     const key = JSON.stringify([kind, witness])
     let group = waiting.get(key)
@@ -53,9 +54,12 @@ export function collectPublicationChecks(signal, read) {
     }
     if (!group) {
       group = { ids: new Set(), requests: new Set(), witness, kind }
-      group.timer = setTimeout(flush, collectionWindowMs, key, group)
       waiting.set(key, group)
       unsettled.add(group)
+      if (eager) queueMicrotask(() => {
+        if (waiting.get(key) === group) flush(key, group)
+      })
+      else group.timer = setTimeout(flush, collectionWindowMs, key, group)
     }
     const { promise, resolve } = Promise.withResolvers()
     group.requests.add({ ids, resolve })
@@ -63,4 +67,11 @@ export function collectPublicationChecks(signal, read) {
     if (group.ids.size === maxPublicationCheckRecords) flush(key, group)
     return promise
   }
+
+  function expedite() {
+    eager = true
+    for (const [key, group] of waiting) flush(key, group)
+  }
+
+  return { check, expedite }
 }

@@ -15,7 +15,7 @@ import { openPublicationReconciler } from '../scripts/portable-signed-reconcile.
 import { openRevisionWitnessService } from '../scripts/portable-signed-service.mjs'
 import { callPortablePublisher, openPortablePublisher } from '../scripts/portable-trial-fixture.mjs'
 
-async function fixtureFor(t) {
+async function fixtureFor(t, unavailable = []) {
   const directory = await mkdtemp(join(tmpdir(), 'uam-publication-coalescing-'))
   const hosts = []
   let publisher
@@ -48,7 +48,7 @@ async function fixtureFor(t) {
     ...source, file: join(directory, 'issuer.sqlite'), token, fetch, paceSource: true,
   })
   function reconciler(primary, createPublicationReceiver) {
-    const host = openPublicationReconciler({ file: publicationFile, source, signing, recordIds,
+    const host = openPublicationReconciler({ file: publicationFile, source, signing, recordIds: [...recordIds, ...unavailable],
       receiver: primary, createPublicationReceiver, batchPublications: true, filterSourceChanges: true,
       witnesses: [{ endpoint: service.endpoint + '/checkpoint', token: checkpointToken }] })
     hosts.push(host)
@@ -58,7 +58,8 @@ async function fixtureFor(t) {
     const db = new DatabaseSync(publicationFile, { readOnly: true })
     let copyIds
     try {
-      copyIds = db.prepare('SELECT record_id FROM publication_work ORDER BY record_id').all().map(({ record_id }) => record_id)
+      copyIds = db.prepare('SELECT record_id FROM publication_work WHERE record_id IS NOT NULL ORDER BY record_id')
+        .all().map(({ record_id }) => record_id)
     } finally {
       db.close()
     }
@@ -228,7 +229,7 @@ test('late callers do not join a started request and cancellation releases pendi
   const started = Promise.withResolvers()
   const finishFirst = Promise.withResolvers()
   const calls = []
-  const check = collectPublicationChecks(controller.signal, async (ids) => {
+  const { check } = collectPublicationChecks(controller.signal, async (ids) => {
     calls.push(ids)
     const first = calls.length === 1
     if (first) {
@@ -254,4 +255,39 @@ test('late callers do not join a started request and cancellation releases pendi
     controller.abort()
     finishFirst.resolve()
   }
+})
+
+test('ready proofs keep quota ahead of another unavailable capture', async (t) => {
+  const missing = Array.from({ length: 72 }, (_, index) =>
+    'ffffffff-ffff-4fff-bfff-' + index.toString(16).padStart(12, '0'))
+  const trial = await fixtureFor(t, missing)
+  const notes = new Set(trial.recordIds)
+  assert.ok(trial.recordIds.every((id) => id < missing[0]))
+  const healthyFrame = Promise.withResolvers()
+  const checks = []
+  const quota = 6
+  async function sourceFetch(url, options) {
+    const { params: { name, arguments: args } } = JSON.parse(options.body)
+    if (name !== 'check_memory_revisions') return trial.worker.fetch(url, options)
+    const body = Object.hasOwn(args, 'known_revisions')
+    const healthyScope = args.record_ids.some((id) => notes.has(id))
+    const found = body ? (healthyScope ? 'available body' : 'unavailable body')
+      : args.include_body_digests ? 'digest' : 'export'
+    checks.push(found)
+    if (checks.length > quota) return new Response(null, { status: 429, headers: { 'Retry-After': '60' } })
+    const response = await trial.worker.fetch(url, options)
+    if (body && healthyScope) healthyFrame.resolve()
+    if (body && !healthyScope) {
+      await healthyFrame.promise
+      await delay(10)
+    }
+    return response
+  }
+  const host = trial.reconciler(trial.receiver(sourceFetch), () => trial.receiver(sourceFetch))
+  const result = await host.run()
+  assert.equal(result.published, notes.size, JSON.stringify(checks))
+  assert.equal(result.acknowledged, notes.size)
+  assert.equal(result.pendingPublications, missing.length)
+  assert.equal(checks[quota - 1], 'export')
+  await trial.verifyFloors()
 })

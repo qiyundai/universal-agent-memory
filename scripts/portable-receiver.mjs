@@ -345,13 +345,27 @@ export class PortableReceiver {
       Object.getPrototypeOf(receiver) === PortableReceiver.prototype &&
       receiver.sourceRetryAt === PortableReceiver.prototype.sourceRetryAt
     if (!native(anchor)) return undefined
-    const check = collectPublicationChecks(signal,
+    const { check, expedite } = collectPublicationChecks(signal,
       (ids, witness, kind, signal) => anchor.#readPublicationCheck(ids, witness, kind, signal))
-    return (receiver, publish) => {
+    const activeProofs = new Set()
+    return async (receiver, publish) => {
       if (!native(receiver) || receiver.#endpoint !== anchor.#endpoint ||
         receiver.#spaceId !== anchor.#spaceId || receiver.#token !== anchor.#token || receiver.#file !== anchor.#file ||
         receiver.#paceSource !== anchor.#paceSource || receiver.#fetch !== anchor.#fetch) return publish()
-      return publicationCheckScope.run({ receiver, check, digestVerifiedIds: new Set() }, publish)
+      const { promise, resolve } = Promise.withResolvers()
+      const markProof = () => activeProofs.add(promise)
+      let result
+      try {
+        result = await publicationCheckScope.run({ receiver, check, markProof, digestVerifiedIds: new Set() }, publish)
+      } finally {
+        activeProofs.delete(promise)
+        resolve()
+      }
+      if (!result.size) {
+        expedite()
+        await Promise.all(activeProofs)
+      }
+      return result
     }
   }
 
@@ -557,6 +571,7 @@ export class PortableReceiver {
   async #verifyPublicationBodies(records, witness, digests) {
     const ids = records.map(({ id }) => id)
     const scope = this.#publicationScope(ids, witness)
+    scope?.markProof()
     const { payload } = scope ? await scope.check(ids, witness, 'digest') ?? {}
       : await this.#call('check_memory_revisions', { space_id: this.#spaceId, record_ids: ids,
         include_cursor: true, witness, include_body_digests: true })
