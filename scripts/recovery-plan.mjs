@@ -210,6 +210,7 @@ export function prepareRecovery(backupEnvelope, currentEnvelope, key, targetData
     backup.db.exec('BEGIN; PRAGMA defer_foreign_keys = TRUE;')
     applyOmissions(backup.db, restoredAt)
     invalidateCredentials(backup.db, restoredAt)
+    backup.db.exec('UPDATE changes SET portable_cursor = lower(hex(randomblob(16)));')
     backup.db.exec('COMMIT;')
     if (backup.db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Recovered data did not pass the integrity check.')
     const statements = recoveryImportStatements(backup.db, backup.triggers, changeSequence)

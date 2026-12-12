@@ -1,0 +1,228 @@
+# Run signed correction services
+
+The signed host runs separately from the UAM Worker. The issuer serves revision metadata from its copy database. A local command reads a source Markdown note, preserves its text and assigns a stable signed copy ID. A separate witness persists issuer-signed checkpoints and answers nonce-bound revision challenges. Both services bind to loopback. Use an HTTPS reverse proxy for remote readers and checkpoint senders.
+
+## Issuer
+
+Install the repository dependencies with `npm ci`. Configuration paths resolve relative to the JSON file. `UAM_SOURCE_TOKEN` needs read access to the source space. Allocate a separate bearer and stable subscription principal to each issuer reader.
+
+```json
+{
+  "role": "issuer",
+  "port": 8040,
+  "database": "issuer.sqlite",
+  "source": {"endpoint": "https://uam.quietatlas.io/mcp", "spaceId": "your-source-space-id", "tokenEnv": "UAM_SOURCE_TOKEN"},
+  "issuer": "your-pilot-issuer",
+  "signingKeyFile": "issuer.pem",
+  "readers": [{"tokenEnv": "UAM_ISSUER_READER", "principal": "pilot-receiver"}]
+}
+```
+
+Use an Ed25519 private key for `issuer.pem` and give its public key to the receiver and witness operators through your existing trust channel. Use a separate config for `serve` with `signingKeyFile` omitted and the same source and database fields. Keep the signing key in the local publish process.
+
+```sh
+node scripts/portable-signed-host.mjs serve issuer-read.json
+node scripts/portable-signed-host.mjs publish issuer.json SOURCE_RECORD_ID
+```
+
+The server prints its role and loopback URL when listening. The publish command returns `record_id`, `revision`, `bundle`, and `checkpoint`. Publish again after editing the source. The same source keeps its signed copy ID, and a retry with unchanged content and source revision returns the current revision. Give the `bundle` to the intended receiver and send the `checkpoint` to its witnesses.
+
+The issuer accepts authenticated JSON POSTs to `/check`, `/watch`, and `/changes`. The routes serve revision status, scoped subscription membership, and change metadata using the [portable protocol fields](./portability.md). The issuer uses its source credential to revalidate the source receipts before marking a copy available.
+
+To let a reader fetch replacements automatically, set `bundleRecordIds` on that reader's issuer configuration to the exact signed copy IDs returned by the publish command. Existing reader entries without that setting retain metadata access. The issuer stores the signed replacement when the local publish command runs. The serving process reads that signed envelope from its database using the authorized copy ID.
+
+## Witness
+
+Use a separate Ed25519 private key and database for each witness. Pin the issuer name and public key. Give the read token to the receiver and the checkpoint token to the authorized checkpoint sender.
+
+```json
+{
+  "role": "witness",
+  "port": 8041,
+  "database": "witness.sqlite",
+  "signingKeyFile": "witness.pem",
+  "issuers": {"your-pilot-issuer": "issuer-public.pem"},
+  "readTokenEnv": "UAM_WITNESS_READER",
+  "checkpointTokenEnv": "UAM_WITNESS_WRITER"
+}
+```
+
+```sh
+node scripts/portable-signed-host.mjs serve witness.json
+```
+
+POST the publish result's `checkpoint` object as JSON to `/checkpoint` with the writer token. The response's `accepted` is the number of newly retained records. A replay can return zero once the revisions are retained. The receiver sends a JSON challenge to `/check` with the reader token and verifies the reply against the pinned witness public key.
+
+## Follow source edits
+
+Add `publication` to the issuer signing configuration to follow the source change feed. Select the original source record IDs and configure the witness write URLs and token environment variables. Keep the issuer read service running separately and retain the signed copy IDs in its `bundleRecordIds` grants.
+
+```json
+{
+  "publication": {
+    "stateFile": "publication.sqlite",
+    "sourceRecordIds": ["selected-source-record-id"],
+    "pollIntervalMs": 2000,
+    "witnesses": [{"endpoint": "https://witness.example/checkpoint", "tokenEnv": "UAM_WITNESS_WRITER"}]
+  }
+}
+```
+
+```sh
+node scripts/portable-signed-host.mjs follow issuer.json
+```
+
+The follower queues configured records at startup and then consumes revision notices from `read_memory_changes`. It saves its position and pending work in `stateFile`, resolved relative to the configuration file. If the source reports that its cursor expired, the follower captures a new feed position and requeues the configured records. It publishes selected Markdown and sends its stored signed checkpoint to each configured witness. Restart with the same state file to resume delivery.
+
+The follower requests selected change notices in groups of up to 256 record IDs and keeps each group's cursor in the publication database. It can read up to eight groups in one authenticated tool call, within the same per-cycle page budget. It advances a scoped cursor only after the source confirms the exact selection. Sources that lack grouped reads use individual filtered calls when available. Sources with the older unfiltered response format use the separate space-wide cursor. Each path keeps the existing per-note verification before signing.
+
+When every group has finished reading through the same checkpoint, one confirmed read at that checkpoint completes the quiet poll. If the source head moves or a group has an unfinished page range, the follower tracks progress separately for each group within its usual page budget.
+
+When following multiple records, the follower requests the latest notice per changed record in each frozen range. One heavily edited record then contributes one notice for that range. The follower accepts chronological history from older sources. If an older grouped source rejects the optional mode, the follower can retry the same selection and bounds without it. The follower verifies the current body before signing a replacement.
+
+The follower records delivery acknowledgments by witness URL and checkpoint and reuses them after restart. To check that a witness still has those checkpoints, add an `audit` entry to its publication destination with the full `/check` URL, reader token environment variable, and pinned Ed25519 public key file.
+
+```json
+{
+  "endpoint": "https://witness.example/checkpoint",
+  "tokenEnv": "UAM_WITNESS_WRITER",
+  "audit": {
+    "endpoint": "https://witness.example/check",
+    "tokenEnv": "UAM_WITNESS_READER",
+    "publicKeyFile": "witness-public.pem"
+  }
+}
+```
+
+`publication.witnessAuditIntervalMs` defaults to 60000. Each cycle checks up to 100 due copy IDs per audited witness. The follower verifies a fresh content-bound v2 response from the fixed-roster witness with its pinned key. If the response proves that a checkpoint is missing or behind, it queues the stored checkpoint for that witness. A witness that already has the current revision receives no replay. A same-revision conflict remains for the receiver's witness policy to handle. A destination without an audit entry keeps delivery acknowledgments until the source changes.
+
+The follower can deliver up to 100 pending checkpoint rows to a witness in a single signed request. It persists the exact envelope before sending it. On an interrupted request it retries the same envelope and records delivery only for members whose stored checkpoints still match. Removing a source record from the selection discards any staged batch that includes it. The witness's `accepted` count covers the request as a whole. Current retention is verified through its signed audit response.
+
+When a checkpoint request gets HTTP 429 or 503, the follower stores the retry deadline for that writer endpoint. It accepts `Retry-After` as a delay in seconds or an HTTP date and keeps the deadline across restart. An absent or invalid value uses a five-second delay. A due or past deadline waits at least one second. Other witnesses continue delivery during the pause. [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after)
+
+The hosted follower applies the same retry rules to source HTTP 429 and 503 responses. Its feed reader and publication workers share one deadline in the issuer database, bound to the configured source endpoint and space. New source requests pause until that deadline across restart. Requests already in flight can finish, and ready checkpoints can still reach witnesses.
+
+The follower records dispatch order in its publication database. Attempted notes move behind waiting notes, and an unavailable note stays pending. A new edit to a pending note preserves its place and invalidates any reservation for the earlier generation. Processes using the same publication state share those reservations. If one process disappears, another can reclaim its work after the two-minute lease. Only a result for the currently reserved generation can complete publication.
+
+When the incremental feed reports an edit to a previously published note, the follower alternates that work with ordinary pending work. Each queue keeps its own dispatch order, and the next turn survives restart. A source pause preserves the correction's priority. A matching publication or an attempt completed without a source pause clears it.
+
+Use `reconcile` in place of `follow` to run one cycle and print its progress as JSON. The source side reads up to eight feed pages before processing queued publications. Up to four workers verify batches of up to sixteen notes each. Each note retains its own source receipt, revision, and checkpoint. Witness delivery starts with any checkpoints already saved in SQLite while source reads are pending. While new checkpoints arrive, the writer can wait up to 40 ms to group them before sending. Use `follow` for continued processing as source edits arrive.
+
+If the source rejects a body batch with HTTP 413, the follower retries the same notes in smaller groups. Each smaller group gets its own verification. Authorization failures and source cooldowns retain their usual handling.
+
+When a source supports body digests, the follower fetches the Markdown once and checks the captured revision, content digest, and cursor in a separate metadata request. The existing pre-signing source check still runs. Older sources continue through the two-body verification path.
+
+The UAM source stores computed digests so that later metadata checks can avoid loading unchanged Markdown. Changes to any field covered by a digest invalidate it in the same database write. The source computes a fresh digest on demand. Logical backups omit this derived cache, so the first checks after a restore refill it.
+
+On retry, the follower can reuse a body retained in its source-bound SQLite store. The source must confirm its current availability, exact revision, and digest before the follower uses the cached bytes. A changed revision returns a new body and proceeds through the same verification. If an older source omits a body without a digest, the follower fetches the full body before completing historical verification.
+
+Concurrent publication workers can share a digest check or a final metadata check when they use the same source, grant, local state, transport, and witness cursor. The follower waits up to 40 ms for matching checks and sends up to 64 distinct IDs. When a batch yields no publishable notes, ready proofs finish before that worker pulls another batch. The follower verifies the exact requested set and each note receives only its own proof rows. A merged request rejected with HTTP 413 can retry its original smaller checks.
+
+## Install the standalone receiver
+
+Download `portable-signed-receiver` from the Artifacts section of a successful Core CI run. The archive contains the receiver module and its license. The module runs with Node.js 26.14.0, the version used by Core CI. It has no npm dependencies. [GitHub artifact downloads](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
+
+Extract the module to a directory of your choice. Create a data directory owned by the account running the receiver and pass its absolute path as `--store-root`. The absolute `file` in each request selects a database inside that directory. Use the same `file` on later invocations to retain copies and observed revisions.
+
+```sh
+node /opt/uam/scripts/portable-signed-interop-receiver.mjs --store-root /var/lib/uam < receiver-request.json
+```
+
+Build the request from your own endpoint, grant and public-key configuration. The receiver reads one request on stdin and writes one JSON result on stdout. Keep requests that contain bearer credentials in the receiver host. This example uses one witness. Replace the placeholders with values from your configuration and the issuer's publish result.
+
+```json
+{
+  "api_version": 1,
+  "operation": "import",
+  "file": "/var/lib/uam/receipts.sqlite",
+  "issuer": {"name": "example-issuer", "endpoint": "https://issuer.example", "bearer": "<issuer read grant>", "public_key": "<issuer key>"},
+  "publishers": [{"endpoint": "https://publisher.example/mcp", "space_id": "<space ID>", "bearer": "<publisher read grant>"}],
+  "revision_witness": {"endpoint": "https://witness.example/check", "bearer": "<witness read grant>", "public_key": "<witness key>"},
+  "record_ids": ["<published record_id>"],
+  "bundle": {"payload": "<published bundle.payload>", "signature": "<published bundle.signature>"}
+}
+```
+
+The public keys use unpadded base64url-encoded Ed25519 SPKI DER. To convert a PEM public key with Node.js, run the following command for each pin.
+
+```sh
+node -e 'const pem = require("node:fs").readFileSync(process.argv[1]); console.log(require("node:crypto").createPublicKey(pem).export({format:"der",type:"spki"}).toString("base64url"))' issuer-public.pem
+```
+
+On recall, set `operation` to `recall` and omit `bundle`. Keep the record ID and local database path. [Request, quorum and result fields](./portability.md#test-a-signed-receiver-across-two-issuers)
+
+Set `pull` to `true` inside `issuer` to enable automatic replacement on recall. Supply the first signed bundle using `import` to establish the copy in this store. After another publication and witness delivery, repeat `recall` with the same copy ID. The receiver can fetch the new signed bundle from the configured issuer and uses its issuer key, publisher grants and witness policy to verify it before replacing the stored copy.
+
+An operator can schedule the same `recall` request for already imported copy IDs to refresh them before an assistant reads them. Use a single writer for each downstream projection and atomically update the requested IDs, including removing unavailable copies. A direct reader of an external snapshot sees the last applied result until its next update. Historical copies can still exist in the destination.
+
+With `pull` enabled, a recall shares issuer status checks across unchanged copies and groups publisher checks by configured authority. Each request checks at most 100 IDs and each returned copy retains its own revision, commitment and source witnesses. Older publishers that lack grouped witness support are checked using their original single-witness requests. New replacements still pass their individual admission checks. Raw downstream reads use no upstream quota. Each scheduled refresh still contacts the authorized services, including when nothing has changed.
+
+The receiver saves HTTP 429 and 503 retry deadlines in its SQLite file. It accepts `Retry-After` dates and delay seconds, with the same defaults as the hosted follower. A pause applies to the configured issuer, witness, or publisher scope that returned it and survives reopen and bearer rotation. The hosted issuer can also report `retry_after_ms` for an unavailable status or an unavailable authorized replacement when its source is paused. Each report carries up to one day of the remaining delay. The receiver saves this delay for that copy and withholds it until live verification can run again. Other eligible copies can still be returned. The recall reports `complete: false` when a pause prevents verification. Keep the same receiver database across scheduled runs.
+
+The standalone receiver checks upstream proofs outside SQLite write transactions. It commits authenticated observations in short writes and checks for concurrent store changes before returning a copy. A conflicting operation can retry once within its original time budget. Enrollment saves the exact requested IDs and membership before contacting the issuer. If the reply is interrupted, the next invocation can repair that enrollment on the same subscription before extending it.
+
+An unchanged pull recall can finish during another copy's update when the receiver confirms its signed copy, associated issuer and witness observations, and publisher sources still agree. It saves the newest authenticated revision for each publisher endpoint, space, and source record. A correction learned through one copy can make another copy of the same source unavailable until the receiver verifies a current replacement. A publisher response that reports a source unavailable during verification can trigger a fresh check. Each returned copy still requires live verification. An older receiver's committed copy write triggers a conservative recheck when it shares the SQLite file with the newer receiver.
+
+The receiver checks these dependencies from the witness request through the final recall. It advances the issuer journal only from the cursor and membership used to request that page. If a concurrent recall already advanced the journal, the receiver continues from the saved cursor. An authenticated issuer response that reports a copy unavailable also triggers a fresh check for an overlapping recall of that copy.
+
+During quiet recall, the receiver can begin live issuer and publisher checks before spare witnesses reply. For each copy undergoing witness checks, the receiver waits for a fresh quorum for the saved copy, a known newer root, or enough replies to rule out a quorum for either. The same matching witnesses must cover a copy's root and all its signed ancestors across request batches. The receiver saves verified replies that arrive during the live checks. Once it has verified the copies it can return, it can cancel remaining requests and report the other copies unavailable with `complete: false` when they lack quorum.
+
+A known newer root lets the receiver request the signed replacement from the issuer. If the same set of witnesses already verified the exact replacement root and every signed ancestor during this recall, the receiver can reuse that quorum. The receiver asks the witnesses again when this quorum does not cover every dependency. The receiver verifies the current issuer and publisher state before saving the replacement and checks that its quorum still agrees before returning it.
+
+After the receiver enrolls the replacement's origins and catches up with the journal, an unrelated copy can be committed to the same store during live verification. The receiver checks that the saved copy, watched origins, scope, issuer and publisher observations, and applicable witness evidence still agree before it saves the replacement. It verifies the installed copy and its dependencies again before returning it. A recall that also returns or withholds other requested copies checks their saved state before it can finish across a concurrent write.
+
+A second receiver can also enroll unrelated watched IDs during live verification. The shared store records continuity when it commits an acknowledged watch addition to the same subscription. The new membership must finish draining the journal before another recall can use its saved proof across that addition. Subscription resets and membership changes without a recorded addition require fresh verification.
+
+An unrelated write in the receiving database can coexist with that partial result. Before returning the verified copies, the receiver checks their saved bodies, fresh witness cohorts, and issuer and publisher dependencies. It rechecks the recall if an omitted copy's saved body or root observations changed, or if a requested copy that was absent has since been imported.
+
+Use explicit issuer, witness and publisher HTTPS URLs. Publisher URLs must match the receipt authorities exactly. The receiver verifies TLS certificates and hostnames and refuses redirects. If your services use a private CA, supply its PEM file with `NODE_EXTRA_CA_CERTS` when starting the adapter process. [Node.js certificate configuration](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
+
+## Verify repeated corrections
+
+`npm run test:portable-signed-service` runs the commands with a disposable publisher. The trial publishes successive revisions of one version-scoped Markdown workaround, restarts the services, and verifies recalls in an independent receiver. The host command provisions fixed rosters through separate witness processes. Epoch handoff tests exercise the witness library's rotation APIs.
+
+`npm run test:portable-signed-service-https` runs the two-correction trial through local HTTPS proxies with a dedicated test CA. It installs the receiver in a clean directory and checks that it can reopen a separate operator-owned database through both corrections. It checks that the receiver withholds copies when the CA is untrusted or an endpoint redirects, and that the redirect destination receives no request. The test requires OpenSSL to generate its local certificates.
+
+Use `npm run test:portable-signed-service-https -- --live-agent claude` to verify the final fresh recall over the HTTPS path with an authenticated Claude Code profile.
+
+Use `npm run test:portable-signed-service-pull` to test two automatic corrections from a single import. Add `-- --live-agent claude` to check the version guidance from a fresh Claude Code session in the same run.
+
+Use `npm run test:portable-signed-service-follow` to test the source follower and the same receiver. The trial interrupts checkpoint delivery, restarts the publisher, and checks that the receiver picks up both corrections after the original import.
+
+Add `-- --operator-receipts` to that trial to capture all three stages with the standalone Python/OpenSSL kit. The test observes both predecessors withheld, recalls the corrected Markdown, verifies the three signed stages offline and rejects an altered receipt. Use `--operator-receipt-kit /path/to/extracted-kit` with this option to run the same checks against a downloaded kit.
+
+Run `node scripts/portable-destination-refresh-trial.mjs` after `npm run build` to check 64 imported copies under a shared 30-request source quota. The trial verifies one issuer-side and one destination-side source request for the unchanged set, exercises an older publisher response, and withholds one edited source while returning its unchanged peers.
+
+Run `node scripts/portable-destination-pacing-trial.mjs` after building to verify persisted cooldowns, independent healthy scopes and recovery after `Retry-After` expires.
+
+Run `node scripts/portable-destination-concurrency-trial.mjs` after building to verify recall from the same SQLite file during a held background proof. The trial checks that an older reply cannot reverse a verified correction and tests recovery after an enrollment reply is interrupted.
+
+Run `node scripts/portable-destination-receipt-concurrency-trial.mjs` after building to verify that unrelated corrections can land while a live proof is pending and that an observed source revision invalidates a stale derived copy even when the correction was installed through another copy.
+
+Run `npm run test:portable-signed-service-follow -- --adapter-command node --adapter-arg /path/to/your-adapter.mjs` to exercise source-driven corrections through your own adapter. The runner supplies disposable credentials and uses the [signed receiver protocol](./portability.md#test-a-signed-receiver-across-two-issuers).
+
+Use `npm run test:portable-signed-service-repair` to replace two acknowledged witness stores at the same endpoints and verify that the quiet follower restores quorum on the same receiving store.
+
+Use `npm run test:portable-signed-batch-delivery` to restore 205 checkpoint rows and test interrupted acknowledgments, durable retry deadlines, and ready delivery during upstream stalls.
+
+Use `npm run test:portable-source-pacing` to check that a Worker rate limit survives a publisher restart, allows a ready checkpoint to deliver during the pause, and leaves pending publications available to resume.
+
+Use `npm run test:portable-publication-capture-reuse` to verify that captured bodies survive a quota pause and reopen. The trial checks which bodies the source returns again and verifies the final signed witness revisions.
+
+Use `npm run test:portable-publication-batch` to verify 192 corrections under a source quota and an edit that arrives during publication. The trial counts body reads, shared metadata checks, and signed witness commitments. The affected note stays pending until it can be published at its current revision. Add `-- --near-limit 192` to exercise Markdown bodies near the record size limit.
+
+Use `npm run test:portable-publication-fairness` to verify delivery past an unavailable queue prefix and check reservation expiry and stale results across concurrent runs.
+
+Use `npm run test:portable-publication-priority` to check that ongoing source edits and pending retries both receive dispatches under a constrained source budget.
+
+Use `npm run test:portable-selected-feed` to verify scoped pagination and discovery of a selected edit after unrelated changes. The trial also checks compatibility with unfiltered sources.
+
+Use `npm run test:portable-quiet-feed` to verify that quiet polling leaves request capacity for the next edit and that a moved source head resumes per-group reads.
+
+Use `npm run test:portable-multi-group-feed` to verify discovery, signing, and delivery during unrelated source activity and check recovery with older publishers.
+
+Use `npm run test:portable-latest-feed` to verify that repeated edits to one selected note leave room to discover and publish a correction to another note in the same cycle.
+
+For a production pilot, preserve the independent store's original signed import and receipts from two later corrections. Each receipt should show the superseded revision withheld and a fresh recall returning the new commitment with its applicable version guidance. The [conformance guide](./portable-handoff-conformance.md) describes the test vectors and pilot evidence.
+
+Use the [operator receipt kit source](../scripts/portable-operator-receipt-kit/) or download `portable-operator-receipt-kit` from a successful Core CI run. Its capture command collects the current issuer bundle and fresh witness proofs against a receiver's observed recall. Capture each stage before the next source edit. The separate verifier checks the assembled receipt chain offline. [GitHub artifact downloads](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)

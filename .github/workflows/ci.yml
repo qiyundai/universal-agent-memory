@@ -26,6 +26,94 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint:css
       - run: npm test
+      - name: Verify two corrections through an independent receiver
+        run: node scripts/portable-interop-trial.mjs
+      - name: Verify two Markdown corrections from a Git publisher
+        run: python3 -B scripts/portable-git-publisher-trial.py
+      - name: Verify correction delivery through separate signed services
+        run: node scripts/portable-signed-service-trial.mjs
+      - name: Verify correction delivery through trusted HTTPS endpoints
+        run: node scripts/portable-signed-service-trial.mjs --https
+      - name: Verify automatic correction recall after one import
+        run: node scripts/portable-signed-service-trial.mjs --https --pull
+      - name: Verify source edits and capture operator receipts from live services
+        run: node scripts/portable-signed-service-trial.mjs --https --pull --follow --operator-receipts
+      - name: Verify quiet destination refresh under a shared source quota
+        run: node scripts/portable-destination-refresh-trial.mjs
+      - name: Verify scoped destination retry pacing across receiver restart
+        run: node scripts/portable-destination-pacing-trial.mjs
+      - name: Verify foreground recall during destination refresh and interrupted enrollment
+        run: node scripts/portable-destination-concurrency-trial.mjs
+      - name: Verify witness, issuer, and source checks during concurrent corrections
+        run: node scripts/portable-destination-receipt-concurrency-trial.mjs
+      - name: Verify quiet witness restoration with selective checkpoint replay
+        run: node scripts/portable-signed-service-trial.mjs --https --pull --follow --repair
+      - name: Verify bounded publication and checkpoint delivery across stalls and restarts
+        run: node scripts/portable-signed-batch-delivery-trial.mjs
+      - name: Verify source rate-limit pacing across publisher restart
+        run: node scripts/portable-source-pacing-trial.mjs
+      - name: Verify captured source bodies can be revalidated after a quota pause
+        run: node scripts/portable-publication-capture-reuse-trial.mjs
+      - name: Verify batched corrections and source edits during publication
+        run: node scripts/portable-publication-batch-trial.mjs
+      - name: Verify ready notes progress past unavailable notes after restart
+        run: node scripts/portable-publication-fairness-trial.mjs
+      - name: Verify concurrent publication reservations and stale result rejection
+        run: node scripts/portable-publication-claim-trial.mjs
+      - name: Verify new corrections and pending retries both make progress
+        run: node scripts/portable-publication-priority-trial.mjs
+      - name: Verify selected change discovery and legacy source fallback
+        run: node scripts/portable-selected-feed-trial.mjs
+      - name: Verify quiet selected polling preserves quota for a correction
+        run: node scripts/portable-quiet-feed-trial.mjs
+      - name: Verify grouped source reads preserve publication progress and scope
+        run: node scripts/portable-multi-group-feed-trial.mjs
+      - name: Verify corrections progress through repeated edits to a selected note
+        run: node scripts/portable-latest-feed-trial.mjs
+      - name: Verify the operator receipt kit outside the checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          kit="$RUNNER_TEMP/portable-operator-receipt-kit"
+          mkdir -p "$kit"
+          cp scripts/portable-operator-receipt-kit/{README.md,capture.py,receipt.py,smoke.py,synthetic-pins.json,synthetic-packet.json} LICENSE "$kit/"
+          (cd "$kit" && python3 smoke.py "$(command -v openssl)")
+      - name: Upload the offline operator receipt kit
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: portable-operator-receipt-kit
+          path: |
+            ${{ runner.temp }}/portable-operator-receipt-kit/README.md
+            ${{ runner.temp }}/portable-operator-receipt-kit/capture.py
+            ${{ runner.temp }}/portable-operator-receipt-kit/receipt.py
+            ${{ runner.temp }}/portable-operator-receipt-kit/smoke.py
+            ${{ runner.temp }}/portable-operator-receipt-kit/synthetic-pins.json
+            ${{ runner.temp }}/portable-operator-receipt-kit/synthetic-packet.json
+            ${{ runner.temp }}/portable-operator-receipt-kit/LICENSE
+          if-no-files-found: error
+      - name: Upload the standalone signed receiver
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: portable-signed-receiver
+          path: |
+            scripts/portable-signed-interop-receiver.mjs
+            LICENSE
+          if-no-files-found: error
+      - name: Verify signed copies and agreement across independent revision witnesses
+        run: node scripts/portable-signed-interop-trial.mjs --witness-agreement
+      - name: Verify a signed handoff between witness rosters
+        run: node scripts/portable-witness-handoff-trial.mjs
+      - name: Verify a batched handoff between witness rosters
+        run: node scripts/portable-witness-handoff-trial.mjs --staged
+      - name: Check witness handoff vectors from an unpacked archive
+        run: node scripts/portable-handoff-conformance.mjs --out-dir .generated/handoff-conformance-ci
+      - name: Upload witness handoff conformance archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: .generated/handoff-conformance-ci/portable-handoff-conformance-v1.zip
+          archive: false
+          include-hidden-files: true
+          if-no-files-found: error
       - name: Verify retrieval against the previous stable release
         shell: bash
         env:

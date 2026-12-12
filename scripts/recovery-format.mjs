@@ -12,7 +12,7 @@ const durableTables = [
   'knowledge_entities', 'entity_claims',
 ]
 const temporaryTables = ['signup_invites', 'email_login_challenges', 'email_login_sessions', 'team_invites',
-  'evidence_index_spaces', 'evidence_index_jobs', 'evidence_passages']
+  'evidence_index_spaces', 'evidence_index_jobs', 'evidence_passages', 'portable_body_digest_cache']
 const knownTables = new Set([...durableTables, ...temporaryTables])
 const migrationsPath = new URL('../migrations/', import.meta.url)
 const migrations = readdirSync(migrationsPath).filter((name) => name.endsWith('.sql')).sort().map((name) => ({
