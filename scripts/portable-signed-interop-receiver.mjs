@@ -571,49 +571,168 @@ async function drain(db, issuer, signal) {
   return false
 }
 
-async function liveOrigin(db, { issuer, signal, witness, quorum }, candidate) {
-  const requiresCommitment = candidate.version === 2 || Boolean(witness || quorum)
-  const statuses = new Map()
-  for (const group of batches(candidate.origins.map(({ id }) => id), 100)) {
-    const rows = byId(await issuerCall(issuer, 'check', { record_ids: group }, signal), group)
-    for (const [id, row] of rows) {
-      requireValue(row.status === 'unavailable' || (row.status === 'available' && revision(row.revision) &&
-        isCommitment(row.digest) && (!requiresCommitment || isCommitment(row.commitment))))
-      statuses.set(id, row)
-    }
+function requiresOriginCommitment({ witness, quorum }, candidate) {
+  return candidate.version === 2 || Boolean(witness || quorum)
+}
+
+async function originStatuses({ issuer, signal }, ids, requiresCommitment) {
+  const rows = byId(await issuerCall(issuer, 'check', { record_ids: ids }, signal), ids)
+  for (const [id, row] of rows) {
+    requireValue(row.status === 'unavailable' || (row.status === 'available' && revision(row.revision) &&
+      isCommitment(row.digest) && (!requiresCommitment(id) || isCommitment(row.commitment))))
   }
-  remember(db, [...statuses.values()].filter((row) => row.status === 'available'))
+  return rows
+}
+
+function matchesOriginStatus(statuses, candidate, requiresCommitment) {
   const expectedDigest = createHash('sha256').update(candidate.record.markdown, 'utf8').digest('hex')
-  return statuses.get(candidate.record.id).digest === expectedDigest && candidate.origins.every(({ id, revision, commitment }) => {
+  return statuses.get(candidate.record.id)?.digest === expectedDigest && candidate.origins.every(({ id, revision, commitment }) => {
     const row = statuses.get(id)
-    return row.status === 'available' && row.revision === revision && (!requiresCommitment || row.commitment === commitment)
+    return row?.status === 'available' && row.revision === revision && (!requiresCommitment || row.commitment === commitment)
   })
 }
 
-async function livePublishers({ issuer, publishers, publisherHeads, signal }, candidate) {
+async function liveOrigin(db, config, candidate) {
+  const requiresCommitment = requiresOriginCommitment(config, candidate)
+  const statuses = new Map()
+  for (const group of batches(candidate.origins.map(({ id }) => id), 100)) {
+    for (const [id, row] of await originStatuses(config, group, () => requiresCommitment)) statuses.set(id, row)
+  }
+  remember(db, [...statuses.values()].filter(({ status }) => status === 'available'))
+  return matchesOriginStatus(statuses, candidate, requiresCommitment)
+}
+
+async function verifyQuietOrigins(db, config, candidates) {
+  const requested = new Map()
+  for (const candidate of candidates) {
+    const requiresCommitment = requiresOriginCommitment(config, candidate)
+    for (const { id } of candidate.origins) requested.set(id, requested.get(id) || requiresCommitment)
+  }
+  const statuses = new Map()
+  let complete = true
+  for (const ids of batches([...requested.keys()], 100)) {
+    let rows
+    try {
+      rows = await originStatuses(config, ids, (id) => requested.get(id))
+    } catch {
+      complete = false
+      continue
+    }
+    remember(db, [...rows.values()].filter(({ status }) => status === 'available'))
+    for (const [id, row] of rows) statuses.set(id, row)
+  }
+  return { verified: candidates.filter((candidate) => knownCurrent(db, candidate) &&
+    matchesOriginStatus(statuses, candidate, requiresOriginCommitment(config, candidate))), complete }
+}
+
+async function publisherProof({ publishers, publisherHeads, signal }, key, space_id, ids, witnesses) {
+  const host = publishers.get(key)
+  requireValue(host)
+  const id = randomUUID()
+  const grouped = witnesses.length > 1
+  const proofArgs = grouped ? { witnesses } : { witness: witnesses[0] }
+  const reply = await post(host, host.url, { jsonrpc: '2.0', id, method: 'tools/call', params: {
+    name: 'check_memory_revisions', arguments: { space_id, record_ids: ids, include_cursor: true, ...proofArgs },
+  } }, signal, true)
+  requireValue(object(reply) && reply.jsonrpc === '2.0' && reply.id === id)
+  if (grouped) {
+    if (!Object.hasOwn(reply, 'result') && reply.error?.code === -32602) return undefined
+    const content = reply.result?.content
+    if (!Object.hasOwn(reply, 'error') && reply.result?.isError === true && reply.result.structuredContent === undefined &&
+      Array.isArray(content) && content.length === 1 && content[0]?.type === 'text' &&
+      content[0].text === 'Input validation error: Invalid arguments for tool check_memory_revisions: Unrecognized key: "witnesses"') {
+      return undefined
+    }
+  }
+  requireValue(!Object.hasOwn(reply, 'error') && object(reply.result) &&
+    (reply.result.isError === undefined || reply.result.isError === false))
+  const proof = reply.result.structuredContent
+  requireValue(object(proof) && text(proof.cursor, 128))
+  if (publisherHeads.has(key) && publisherHeads.get(key) !== proof.cursor) throw new SnapshotChanged()
+  if (!grouped) publisherHeads.set(key, proof.cursor)
+  const rows = byId(proof.records, ids)
+  requireValue([...rows.values()].every((row) => !Object.hasOwn(row, 'record') &&
+    (row.status === 'unavailable' || (row.status === 'available' && revision(row.revision)))))
+  let verified = new Set(witnesses)
+  if (grouped) {
+    if (!Object.hasOwn(proof, 'verified_witnesses')) return undefined
+    requireValue(Array.isArray(proof.verified_witnesses) && proof.verified_witnesses.every((value) => verified.has(value)))
+    verified = new Set(proof.verified_witnesses)
+    requireValue(verified.size === proof.verified_witnesses.length)
+  }
+  if (grouped) publisherHeads.set(key, proof.cursor)
+  return { rows, verified }
+}
+
+function publisherMatches({ rows, verified }, receipts) {
+  return verified.has(receipts[0].witness) && receipts.every(({ record_id, revision }) => {
+    const row = rows.get(record_id)
+    return row.status === 'available' && row.revision === revision
+  })
+}
+
+function* publisherBatches(entries) {
+  let group = []
+  let ids = new Set()
+  for (const entry of entries) {
+    const sources = entry.receipts.map(({ record_id }) => record_id)
+    if (new Set([...ids, ...sources]).size > 100) {
+      yield group
+      group = []
+      ids = new Set()
+    }
+    group.push(entry)
+    for (const id of sources) ids.add(id)
+  }
+  if (group.length) yield group
+}
+
+async function verifyQuietPublishers(config, candidates) {
+  const scopes = new Map()
+  for (const candidate of candidates) {
+    for (const [key, receipts] of Map.groupBy(candidate.receipts, ({ endpoint, space_id }) => authorityKey(endpoint, space_id))) {
+      const entry = { candidate, receipts }
+      if (scopes.has(key)) scopes.get(key).push(entry)
+      else scopes.set(key, [entry])
+    }
+  }
+  const verified = new Set(candidates)
+  let complete = true
+  async function checkGroup(key, group) {
+    const [{ space_id }] = group[0].receipts
+    const ids = [...new Set(group.flatMap(({ receipts }) => receipts.map(({ record_id }) => record_id)))]
+    const witnesses = [...new Set(group.map(({ receipts }) => receipts[0].witness))]
+    try {
+      const proof = await publisherProof(config, key, space_id, ids, witnesses)
+      if (proof) {
+        for (const { candidate, receipts } of group) if (!publisherMatches(proof, receipts)) verified.delete(candidate)
+        return
+      }
+      requireValue(witnesses.length > 1)
+      for (const entries of Map.groupBy(group, ({ receipts }) => receipts[0].witness).values()) {
+        await checkGroup(key, entries)
+      }
+    } catch (error) {
+      if (error instanceof SnapshotChanged) throw error
+      complete = false
+      for (const { candidate } of group) verified.delete(candidate)
+    }
+  }
+  const outcomes = await Promise.allSettled([...scopes].map(async ([key, entries]) => {
+    for (const group of publisherBatches(entries)) await checkGroup(key, group)
+  }))
+  const failure = outcomes.find((entry) => entry.status === 'rejected')
+  if (failure) throw failure.reason
+  return { verified, complete }
+}
+
+async function livePublishers(config, candidate) {
+  const { issuer } = config
   const groups = Map.groupBy(candidate.receipts, ({ endpoint, space_id }) => authorityKey(endpoint, space_id))
   const checks = [...groups].map(async ([key, receipts]) => {
-    const host = publishers.get(key)
-    requireValue(host)
-    const ids = receipts.map(({ record_id }) => record_id)
     const [{ space_id, witness }] = receipts
-    const id = randomUUID()
-    const reply = await post(host, host.url, { jsonrpc: '2.0', id, method: 'tools/call', params: {
-      name: 'check_memory_revisions', arguments: { space_id, record_ids: ids, include_cursor: true, witness },
-    } }, signal, true)
-    requireValue(object(reply) && reply.jsonrpc === '2.0' && reply.id === id && !Object.hasOwn(reply, 'error') &&
-      object(reply.result) && (reply.result.isError === undefined || reply.result.isError === false))
-    const proof = reply.result.structuredContent
-    requireValue(object(proof) && text(proof.cursor, 128))
-    if (publisherHeads.has(key) && publisherHeads.get(key) !== proof.cursor) throw new SnapshotChanged()
-    publisherHeads.set(key, proof.cursor)
-    const rows = byId(proof.records, ids)
-    requireValue([...rows.values()].every((row) => !Object.hasOwn(row, 'record') &&
-      (row.status === 'unavailable' || (row.status === 'available' && revision(row.revision)))))
-    return receipts.every(({ record_id, revision }) => {
-      const row = rows.get(record_id)
-      return row.status === 'available' && row.revision === revision
-    })
+    const proof = await publisherProof(config, key, space_id, receipts.map(({ record_id }) => record_id), [witness])
+    return publisherMatches(proof, receipts)
   })
   if (!issuer.pull) return (await Promise.all(checks)).every(Boolean)
   const outcomes = await Promise.allSettled(checks)
@@ -692,18 +811,20 @@ async function recallAndPull(db, config) {
     return { records: [], complete: false }
   }
   if (!await enrollPending(db, issuer, signal) || !await drain(db, issuer, signal)) return { records: [], complete: false }
-  const accepted = new Set(agreement.candidates)
+  const quiet = agreement.candidates.filter((copy) => !hasNewerRoot(db, config, copy.record) && knownCurrent(db, copy))
+  const origins = await verifyQuietOrigins(db, config, quiet)
+  const publishers = await verifyQuietPublishers(config, origins.verified)
   const missing = new Set(agreement.missing)
   const retained = []
-  let complete = true
+  let complete = origins.complete && publishers.complete
   for (const copy of copies) {
     try {
-      if (accepted.has(copy) && !hasNewerRoot(db, config, copy.record) && await verifyLive(db, config, copy)) retained.push(copy)
-      else if (hasNewerRoot(db, config, copy.record)) {
+      if (hasNewerRoot(db, config, copy.record)) {
         const replacement = await pullCopy(db, config, copy.record)
         if (replacement) retained.push(replacement)
         else complete = false
-      } else if (missing.has(copy)) complete = false
+      } else if (publishers.verified.has(copy)) retained.push(copy)
+      else if (missing.has(copy)) complete = false
     } catch (error) {
       if (error instanceof ResetScope || error instanceof SnapshotChanged) throw error
       complete = false

@@ -36,6 +36,8 @@ jobs:
         run: node scripts/portable-signed-service-trial.mjs --https --pull
       - name: Verify source edits and capture operator receipts from live services
         run: node scripts/portable-signed-service-trial.mjs --https --pull --follow --operator-receipts
+      - name: Verify quiet destination refresh under a shared source quota
+        run: node scripts/portable-destination-refresh-trial.mjs
       - name: Verify quiet witness restoration with selective checkpoint replay
         run: node scripts/portable-signed-service-trial.mjs --https --pull --follow --repair
       - name: Verify bounded publication and checkpoint delivery across stalls and restarts

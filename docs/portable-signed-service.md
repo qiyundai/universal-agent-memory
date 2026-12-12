@@ -153,6 +153,10 @@ On recall, set `operation` to `recall` and omit `bundle`. Keep the record ID and
 
 Set `pull` to `true` inside `issuer` to enable automatic replacement on recall. Supply the first signed bundle using `import` to establish the copy in this store. After another publication and witness delivery, repeat `recall` with the same copy ID. The receiver can fetch the new signed bundle from the configured issuer and uses its issuer key, publisher grants and witness policy to verify it before replacing the stored copy.
 
+An operator can schedule the same `recall` request for already imported copy IDs to refresh them before an assistant reads them. Use a single writer for each downstream projection and atomically update the requested IDs, including removing unavailable copies. A direct reader of an external snapshot sees the last applied result until its next update. Historical copies can still exist in the destination.
+
+With `pull` enabled, a recall shares issuer status checks across unchanged copies and groups publisher checks by configured authority. Each request checks at most 100 IDs and each returned copy retains its own revision, commitment and source witnesses. Older publishers that lack grouped witness support are checked using their original single-witness requests. New replacements still pass their individual admission checks. Raw downstream reads use no upstream quota. Each scheduled refresh still contacts the authorized services, including when nothing has changed.
+
 Use explicit issuer, witness and publisher HTTPS URLs. Publisher URLs must match the receipt authorities exactly. The receiver verifies TLS certificates and hostnames and refuses redirects. If your services use a private CA, supply its PEM file with `NODE_EXTRA_CA_CERTS` when starting the adapter process. [Node.js certificate configuration](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
 
 ## Verify repeated corrections
@@ -168,6 +172,8 @@ Use `npm run test:portable-signed-service-pull` to test two automatic correction
 Use `npm run test:portable-signed-service-follow` to test the source follower and the same receiver. The trial interrupts checkpoint delivery, restarts the publisher, and checks that the receiver picks up both corrections after the original import.
 
 Add `-- --operator-receipts` to that trial to capture all three stages with the standalone Python/OpenSSL kit. The test observes both predecessors withheld, recalls the corrected Markdown, verifies the three signed stages offline and rejects an altered receipt. Use `--operator-receipt-kit /path/to/extracted-kit` with this option to run the same checks against a downloaded kit.
+
+Run `node scripts/portable-destination-refresh-trial.mjs` after `npm run build` to check 64 imported copies under a shared 30-request source quota. The trial verifies one issuer-side and one destination-side source request for the unchanged set, exercises an older publisher response, and withholds one edited source while returning its unchanged peers.
 
 Run `npm run test:portable-signed-service-follow -- --adapter-command node --adapter-arg /path/to/your-adapter.mjs` to exercise source-driven corrections through your own adapter. The runner supplies disposable credentials and uses the [signed receiver protocol](./portability.md#test-a-signed-receiver-across-two-issuers).
 
