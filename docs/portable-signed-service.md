@@ -29,6 +29,8 @@ The server prints its role and loopback URL when listening. The publish command 
 
 The issuer accepts authenticated JSON POSTs to `/check`, `/watch`, and `/changes`. The routes serve revision status, scoped subscription membership, and change metadata using the [portable protocol fields](./portability.md). The issuer uses its source credential to revalidate the source receipts before marking a copy available.
 
+To let a reader fetch replacements automatically, set `bundleRecordIds` on that reader's issuer configuration to the exact signed copy IDs returned by the publish command. Existing reader entries without that setting retain metadata access. The issuer stores the signed replacement when the local publish command runs. The serving process reads that signed envelope from its database using the authorized copy ID.
+
 ## Witness
 
 Use a separate Ed25519 private key and database for each witness. Pin the issuer name and public key. Give the read token to the receiver and the checkpoint token to the authorized checkpoint sender.
@@ -84,6 +86,8 @@ node -e 'const pem = require("node:fs").readFileSync(process.argv[1]); console.l
 
 On recall, set `operation` to `recall` and omit `bundle`. Keep the record ID and local database path. [Request, quorum and result fields](./portability.md#test-a-signed-receiver-across-two-issuers)
 
+Set `pull` to `true` inside `issuer` to enable automatic replacement on recall. Supply the first signed bundle using `import` to establish the copy in this store. After another publication and witness delivery, repeat `recall` with the same copy ID. The receiver can fetch the new signed bundle from the configured issuer and uses its issuer key, publisher grants and witness policy to verify it before replacing the stored copy.
+
 Use explicit issuer, witness and publisher HTTPS URLs. Publisher URLs must match the receipt authorities exactly. The receiver verifies TLS certificates and hostnames and refuses redirects. If your services use a private CA, supply its PEM file with `NODE_EXTRA_CA_CERTS` when starting the adapter process. [Node.js certificate configuration](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
 
 ## Verify repeated corrections
@@ -93,5 +97,7 @@ Use explicit issuer, witness and publisher HTTPS URLs. Publisher URLs must match
 `npm run test:portable-signed-service-https` runs the two-correction trial through local HTTPS proxies with a dedicated test CA. It installs the receiver in a clean directory and checks that it can reopen a separate operator-owned database through both corrections. It checks that the receiver withholds copies when the CA is untrusted or an endpoint redirects, and that the redirect destination receives no request. The test requires OpenSSL to generate its local certificates.
 
 Use `npm run test:portable-signed-service-https -- --live-agent claude` to verify the final fresh recall over the HTTPS path with an authenticated Claude Code profile.
+
+Use `npm run test:portable-signed-service-pull` to test two automatic corrections from a single import. Add `-- --live-agent claude` to check the version guidance from a fresh Claude Code session in the same run.
 
 For a production pilot, preserve the independent store's original signed import and receipts from two later corrections. Each receipt should show the superseded revision withheld and a fresh recall returning the new commitment with its applicable version guidance. The [conformance guide](./portable-handoff-conformance.md) describes the test vectors and pilot evidence.

@@ -109,9 +109,11 @@ function forward(upstream, incoming, outgoing) {
   incoming.pipe(request)
 }
 
-async function openTlsProxy(credentials, upstreamOrigin, { redirect } = {}) {
+async function openTlsProxy(credentials, upstreamOrigin, { redirect, respond } = {}) {
   const upstream = loopbackUrl(upstreamOrigin, 'http:')
-  if (redirect !== undefined && typeof redirect !== 'function') throw new TypeError('Provide a redirect function.')
+  if ([redirect, respond].some((override) => override !== undefined && typeof override !== 'function')) {
+    throw new TypeError('Provide functions for the TLS fixture overrides.')
+  }
   const sockets = new Set()
   let requests = 0
   let tlsConnections = 0
@@ -124,8 +126,17 @@ async function openTlsProxy(credentials, upstreamOrigin, { redirect } = {}) {
     }
     try {
       const location = redirect?.(incoming)
-      if (location === undefined) forward(upstream, incoming, outgoing)
-      else endReply(outgoing, 307, { Location: loopbackUrl(location, 'https:').href })
+      if (location !== undefined) {
+        endReply(outgoing, 307, { Location: loopbackUrl(location, 'https:').href })
+        return
+      }
+      const result = respond?.(incoming)
+      if (result === undefined) forward(upstream, incoming, outgoing)
+      else {
+        const body = JSON.stringify(result)
+        outgoing.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body),
+          Connection: 'close', 'Cache-Control': 'no-store' }).end(body)
+      }
     } catch {
       endReply(outgoing, 502)
     }

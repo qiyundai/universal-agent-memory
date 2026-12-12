@@ -27,6 +27,7 @@
     "test:portable-handoff-conformance": "node scripts/portable-handoff-conformance.mjs",
     "test:portable-signed-service": "npm run build && node scripts/portable-signed-service-trial.mjs",
     "test:portable-signed-service-https": "npm run build && node scripts/portable-signed-service-trial.mjs --https",
+    "test:portable-signed-service-pull": "npm run build && node scripts/portable-signed-service-trial.mjs --https --pull",
     "test:ui": "playwright test",
     "check": "npm run typecheck && npm run lint:css && npm test && npm run test:ui"
   },

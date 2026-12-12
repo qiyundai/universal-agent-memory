@@ -837,6 +837,18 @@ export class PortableReceiver {
     return this.#derivations.exportDerived(id, options)
   }
 
+  savePublishedBundle(bundle, signer) {
+    this.#derivations.savePublishedBundle(bundle, signer)
+  }
+
+  readPublishedBundle(issuer, id, afterRevision) {
+    recordIdsForRequest([id])
+    if (!Number.isSafeInteger(afterRevision) || afterRevision < 0 || Object.is(afterRevision, -0)) {
+      throw new TypeError('Provide a nonnegative revision to read a published bundle.')
+    }
+    return this.#derivations.readPublishedBundle(issuer, id, afterRevision)
+  }
+
   checkDerivedExports(recordIds) {
     return this.#derivations.checkExports(recordIdsForRequest(recordIds))
   }

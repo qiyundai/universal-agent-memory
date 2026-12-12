@@ -102,6 +102,21 @@ const importSchema = `
     END;
 `
 
+const publishedSchema = `
+  CREATE TABLE IF NOT EXISTS receiver_published_bundles (
+    issuer TEXT NOT NULL,
+    record_id TEXT NOT NULL REFERENCES receiver_derived(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 9007199254740991),
+    commitment TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    PRIMARY KEY (issuer, record_id)
+  ) STRICT, WITHOUT ROWID;
+`
+
+const publishedBundle = `SELECT revision, commitment, payload, signature FROM receiver_published_bundles
+  WHERE issuer = ? AND record_id = ? AND revision > ?`
+
 const loadSql = `
   SELECT d.id, d.path, d.title, d.markdown, d.revision, d.witness,
     i.issuer, i.origin_id, i.origin_revision, i.payload, i.signature,
@@ -264,6 +279,10 @@ function entryCommitment(entry) {
   if (!entry) return undefined
   const payload = entry.imported ? inspectDerived(entry.imported.bundle) : attestationPayload(entry, 'local')
   return payload && derivedCommitment(payload)
+}
+
+function isPublishedRevision(entry, { revision, commitment }) {
+  return entry?.locallyCurrent && !entry.imported && entry.record.revision === revision && entryCommitment(entry) === commitment
 }
 
 function localVersionsEqual(db, refs, spaceId, primary) {
@@ -667,6 +686,43 @@ export class PortableDerivations {
     const { records: [entry] } = await this.#admit(this.#load([id]).filter(({ imported }) => !imported))
     if (!entry) throw new Error('The derived record is unavailable for export.')
     return signDerived(attestationPayload(entry, issuer), privateKey)
+  }
+
+  savePublishedBundle(bundle, { issuer, publicKey }) {
+    const envelope = { payload: bundle?.payload, signature: bundle?.signature }
+    const signed = verifyDerived(envelope, publicKey)
+    if (!signed || signed.issuer !== issuer) throw new Error('The published bundle does not match the issuer.')
+    const { id, revision } = signed.record
+    const commitment = derivedCommitment(signed)
+    this.write((db) => {
+      const [entry] = readEntries(db, [id], this.spaceId, this.primary)
+      if (!isPublishedRevision(entry, { revision, commitment })) throw new Error('The published note changed before its bundle was saved.')
+      db.exec(publishedSchema)
+      const existing = db.prepare(publishedBundle).get(issuer, id, 0)
+      if (existing?.revision > revision || (existing?.revision === revision &&
+        (existing.commitment !== commitment || existing.payload !== envelope.payload || existing.signature !== envelope.signature))) {
+        throw new Error('A different bundle is already published for this revision or a newer one.')
+      }
+      db.prepare(`INSERT INTO receiver_published_bundles VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (issuer, record_id) DO UPDATE SET revision = excluded.revision,
+          commitment = excluded.commitment, payload = excluded.payload, signature = excluded.signature
+        WHERE excluded.revision > receiver_published_bundles.revision`)
+        .run(issuer, id, revision, commitment, envelope.payload, envelope.signature)
+    })
+  }
+
+  async readPublishedBundle(issuer, id, afterRevision) {
+    const saved = this.database((db) => {
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'receiver_published_bundles'").get()) return undefined
+      return db.prepare(publishedBundle).get(issuer, id, afterRevision)
+    })
+    if (!saved) return null
+    const bundle = { payload: saved.payload, signature: saved.signature }
+    const signed = inspectDerived(bundle)
+    if (!signed || signed.issuer !== issuer || signed.record.id !== id || signed.record.revision !== saved.revision ||
+      derivedCommitment(signed) !== saved.commitment) return null
+    const { records } = await this.#admit(this.#load([id]).filter((entry) => isPublishedRevision(entry, saved)))
+    return records.length ? bundle : null
   }
 
   async checkExports(ids) {

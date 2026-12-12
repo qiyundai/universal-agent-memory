@@ -18,7 +18,7 @@ const configuration = z.discriminatedUnion('role', [
     role: z.literal('issuer'), ...listener,
     source: z.strictObject({ endpoint: text, spaceId: recordId, tokenEnv: envName }),
     issuer: issuerName, signingKeyFile: text.optional(),
-    readers: z.array(z.strictObject({ tokenEnv: envName, principal: text })).min(1),
+    readers: z.array(z.strictObject({ tokenEnv: envName, principal: text, bundleRecordIds: z.array(recordId).optional() })).min(1),
   }),
   z.strictObject({
     role: z.literal('witness'), ...listener,
@@ -79,8 +79,8 @@ function sourceReceiver(config, directory) {
 
 async function serveIssuer(config, directory) {
   const receiver = sourceReceiver(config, directory)
-  const readers = config.readers.map(({ tokenEnv, principal }) => ({ token: credential(tokenEnv), principal }))
-  return openSignedIssuerService(receiver, { port: config.port, readers })
+  const readers = config.readers.map(({ tokenEnv, principal, bundleRecordIds }) => ({ token: credential(tokenEnv), principal, bundleRecordIds }))
+  return openSignedIssuerService(receiver, { port: config.port, issuer: config.issuer, readers })
 }
 
 async function serveWitness(config, directory) {

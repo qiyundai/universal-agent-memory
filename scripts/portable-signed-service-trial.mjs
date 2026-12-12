@@ -17,7 +17,7 @@ import { cookiesCorrectionPhases, cookiesPrompt } from './portable-trial-guidanc
 
 const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.generated/build' },
   'adapter-command': { type: 'string' }, 'adapter-arg': { type: 'string', multiple: true },
-  'live-agent': { type: 'string' }, 'codex-home': { type: 'string' }, https: { type: 'boolean' } } })
+  'live-agent': { type: 'string' }, 'codex-home': { type: 'string' }, https: { type: 'boolean' }, pull: { type: 'boolean' } } })
 const client = values['live-agent']
 assert.ok(values['adapter-command'] || !values['adapter-arg'], 'Use --adapter-command with --adapter-arg.')
 assert.ok(!client || portableAgentClients.includes(client), 'Select codex or claude with --live-agent.')
@@ -231,6 +231,12 @@ async function rejected(response, status) {
   assertPublic(await response.text())
 }
 
+async function assertServedBundle(post, endpoint, token, record_id, after_revision, bundle) {
+  const reply = await post(endpoint, '/bundle', token, { record_id, after_revision })
+  assert.equal(reply.status, 200)
+  assert.deepEqual(responseObject(await reply.text()), { bundle })
+}
+
 function exactCopy(record) {
   return { records: [record], unavailable: [], complete: true }
 }
@@ -274,17 +280,49 @@ try {
   await writeFile(join(directory, 'issuer-public.pem'), publicPem(signer.publicKey))
   const fingerprint = issuerFingerprint(signer.publicKey)
   const readIssuer = hiddenToken()
+  const metadataReader = values.pull ? hiddenToken() : undefined
   const sourceToken = fixture.clients.codex.token
   confidential.push(sourceToken, fixture.clients.claude.token, fixture.clients.owner.token)
-  const issuerEnvironment = { ...tlsEnvironment, PORTABLE_PILOT_SOURCE_TOKEN: sourceToken, PORTABLE_PILOT_ISSUER_TOKEN: readIssuer }
+  const issuerEnvironment = { ...tlsEnvironment, PORTABLE_PILOT_SOURCE_TOKEN: sourceToken, PORTABLE_PILOT_ISSUER_TOKEN: readIssuer,
+    ...(metadataReader ? { PORTABLE_PILOT_METADATA_TOKEN: metadataReader } : {}) }
+  const issuerReader = { tokenEnv: 'PORTABLE_PILOT_ISSUER_TOKEN', principal: 'receiver-pilot' }
   const issuerConfig = { role: 'issuer', port: 0, database: 'issuer.sqlite',
     source: { endpoint: publisherEndpoint, spaceId: fixture.space, tokenEnv: 'PORTABLE_PILOT_SOURCE_TOKEN' },
-    issuer, readers: [{ tokenEnv: 'PORTABLE_PILOT_ISSUER_TOKEN', principal: 'receiver-pilot' }] }
+    issuer, readers: [issuerReader] }
   const publishConfig = join(directory, 'issuer-publish.json')
   await writeFile(publishConfig, JSON.stringify({ ...issuerConfig, signingKeyFile: 'issuer.pem' }))
+  let initial
+  let other
+  if (values.pull) {
+    initial = await publish(publishConfig, source.id, issuerEnvironment)
+    const unshared = await sourceCall('create_memory', { space_id: fixture.space, path: 'next/internal-example.md',
+      title: 'Unshared publisher example', type: 'note', markdown: 'An unrelated note in the same issuer store.' })
+    other = await publish(publishConfig, unshared.id, issuerEnvironment)
+    assert.notEqual(other.record_id, initial.record_id)
+    issuerConfig.readers = [{ ...issuerReader, bundleRecordIds: [initial.record_id] },
+      { tokenEnv: 'PORTABLE_PILOT_METADATA_TOKEN', principal: 'metadata-only-pilot' }]
+  }
+
   let serving = await startService('issuer.json', issuerConfig, issuerEnvironment)
-  const issuerProxy = tls ? await openProxy(serving.endpoint) : undefined
+  let bundleRequests = 0
+  let substitutedResponse
+  const issuerProxy = tls ? await openProxy(serving.endpoint, { respond(incoming) {
+    if (incoming.url !== '/bundle' || incoming.headers.authorization !== 'Bearer ' + readIssuer) return undefined
+    bundleRequests++
+    return substitutedResponse
+  } }) : undefined
   const issuerEndpoint = issuerProxy?.endpoint ?? serving.endpoint
+  const pulls = []
+  if (values.pull) {
+    const status = await post(issuerEndpoint, '/check', metadataReader, { record_ids: [initial.record_id, other.record_id] })
+    assert.equal(status.status, 200)
+    assert.deepEqual(responseObject(await status.text()).map(({ record_id, status }) => ({ record_id, status })),
+      [initial, other].map(({ record_id }) => ({ record_id, status: 'available' })))
+    await assertServedBundle(post, issuerEndpoint, readIssuer, initial.record_id, 0, initial.bundle)
+    await assertServedBundle(post, issuerEndpoint, readIssuer, initial.record_id, 1, null)
+    await assertServedBundle(post, issuerEndpoint, metadataReader, initial.record_id, 0, null)
+    await assertServedBundle(post, issuerEndpoint, readIssuer, other.record_id, 0, null)
+  }
 
   const witnesses = []
   for (let index = 1; index <= 4; index++) {
@@ -301,27 +339,32 @@ try {
   }
   assert.equal(new Set([serving.pid, ...witnesses.map(({ service }) => service.pid), process.pid]).size, 6)
 
-  let recordId
+  let recordId = initial?.record_id
   let previous
   let current
-  const invoke = (operation, bundle, trusted = true, file = storeFile) => runTrialAdapter(adapter, adapterArgs,
-    { operation, file, issuer: { name: issuer, endpoint: issuerEndpoint,
-      bearer: readIssuer, public_key: publicWire(signer.publicKey) }, publishers: [{ endpoint: publisherEndpoint,
-      space_id: fixture.space, bearer: fixture.clients.claude.token }], revision_witnesses: {
-      members: witnesses.map(({ endpoint, reader, keys }) => ({ endpoint: endpoint + '/check',
-        bearer: reader, public_key: publicWire(keys.publicKey) })), max_faults: 1 },
-    record_ids: [recordId], ...(bundle ? { bundle } : {}) }, { cwd: installation?.root, tlsCaFile: trusted ? tls?.caFile : undefined }).then((result) => {
-    assertPublic(JSON.stringify(result))
-    return result
-  })
+  let importRequests = 0
+  const invoke = (operation, bundle, { trusted = true, file = storeFile } = {}) => {
+    if (operation === 'import') importRequests++
+    return runTrialAdapter(adapter, adapterArgs,
+      { operation, file, issuer: { name: issuer, endpoint: issuerEndpoint,
+        bearer: readIssuer, public_key: publicWire(signer.publicKey), ...(values.pull ? { pull: true } : {}) }, publishers: [{ endpoint: publisherEndpoint,
+        space_id: fixture.space, bearer: fixture.clients.claude.token }], revision_witnesses: {
+        members: witnesses.map(({ endpoint, reader, keys }) => ({ endpoint: endpoint + '/check',
+          bearer: reader, public_key: publicWire(keys.publicKey) })), max_faults: 1 },
+      record_ids: [recordId], ...(bundle ? { bundle } : {}) }, { cwd: installation?.root, tlsCaFile: trusted ? tls?.caFile : undefined }).then((result) => {
+      assertPublic(JSON.stringify(result))
+      return result
+    })
+  }
 
   for (const [index, phase] of phases.entries()) {
     if (index) {
       await sourceCall('update_memory', { record_id: source.id, expected_revision: index,
         patch: { markdown: phase.markdown, sources: phase.sources } })
       assertWithheld(await invoke('recall'), recordId)
+      if (values.pull) await assertServedBundle(post, issuerEndpoint, readIssuer, recordId, 0, null)
     }
-    const artifact = await publish(publishConfig, source.id, issuerEnvironment)
+    const artifact = index === 0 && initial ? initial : await publish(publishConfig, source.id, issuerEnvironment)
     recordId ??= artifact.record_id
     assert.equal(artifact.record_id, recordId)
     const proof = verifyDerived(artifact.bundle, signer.publicKey)
@@ -352,27 +395,52 @@ try {
       evidence.rejected = { invalidSignature: true, readGrantAsWriter: true, writeGrantAsReader: true, otherServiceGrant: true }
     }
 
-    assertWithheld(await invoke('import', artifact.bundle), recordId)
+    const pullingReplacement = values.pull && index > 0
+    assertWithheld(values.pull ? await invoke('recall') : await invoke('import', artifact.bundle), recordId)
     for (const [slot, witness] of witnesses.entries()) {
       const posted = await post(witness.endpoint, '/checkpoint', witness.writer, artifact.checkpoint)
       assert.ok(posted.ok, 'The hosted witness rejected a signed checkpoint.')
       assertPublic(await posted.text())
       await witnessProof(post, witness, recordId, fingerprint, proof)
-      if (index === 0 && slot === 1) assertWithheld(await invoke('import', artifact.bundle), recordId)
-      if (index === 0 && slot === 2) assert.deepEqual(await invoke('import', artifact.bundle), exactCopy(proof.record))
+      if (!values.pull && index === 0 && slot === 1) assertWithheld(await invoke('import', artifact.bundle), recordId)
+      if (!values.pull && index === 0 && slot === 2) assert.deepEqual(await invoke('import', artifact.bundle), exactCopy(proof.record))
     }
     if (previous) {
-      assertWithheld(await invoke('import', previous.bundle), recordId)
+      if (!values.pull) assertWithheld(await invoke('import', previous.bundle), recordId)
       for (const witness of witnesses) {
         const replay = await post(witness.endpoint, '/checkpoint', witness.writer, previous.checkpoint)
         assertPublic(await replay.text())
         await witnessProof(post, witness, recordId, fingerprint, proof)
       }
       evidence.corrections.push({ before: previous.revision, after: artifact.revision, staleRecallWithheld: true,
-        staleBundleWithheld: true, staleCheckpointCannotRewind: true })
+        ...(values.pull ? { recallBeforeWitnessUpdatesWithheld: true } : { staleBundleWithheld: true }), staleCheckpointCannotRewind: true })
     }
-    assert.deepEqual(await invoke('import', artifact.bundle), exactCopy(proof.record))
+    if (pullingReplacement) {
+      const pull = { before: previous.revision, after: artifact.revision }
+      if (issuerProxy) {
+        const beforeSubstitution = bundleRequests
+        substitutedResponse = { bundle: index === 1 ? previous.bundle : { ...artifact.bundle, signature: randomBytes(64).toString('base64url') } }
+        try {
+          assertWithheld(await invoke('recall'), recordId)
+          assert.ok(bundleRequests > beforeSubstitution, 'The adapter did not fetch the substituted bundle.')
+        } finally {
+          substitutedResponse = undefined
+        }
+        pull.rejectedResponse = index === 1 ? 'older-signed-bundle' : 'tampered-signature'
+      }
+      const beforePull = bundleRequests
+      assert.deepEqual(await invoke('recall'), exactCopy(proof.record))
+      if (issuerProxy) {
+        pull.bundleRequests = bundleRequests - beforePull
+        assert.ok(pull.bundleRequests > 0, 'The replacement recall did not fetch a bundle from the issuer.')
+      }
+      pulls.push(pull)
+    } else {
+      assert.deepEqual(await invoke('import', artifact.bundle), exactCopy(proof.record))
+    }
+    const beforeQuiet = bundleRequests
     assert.deepEqual(await invoke('recall'), exactCopy(proof.record))
+    if (values.pull && issuerProxy) assert.equal(bundleRequests, beforeQuiet, 'A quiet recall fetched another bundle.')
     evidence.revisions.push({ revision: artifact.revision, digest: derivedCommitment(proof) })
     previous = artifact
     current = proof
@@ -386,11 +454,19 @@ try {
       evidence.restarted = { issuer: true, witnesses: witnesses.length, sameStore: true, publicationReplayIdentical: true }
     }
   }
+  if (values.pull) {
+    const beforeUnimported = bundleRequests
+    assertWithheld(await invoke('recall', undefined, { file: join(installation?.data ?? directory, 'unimported.sqlite') }), recordId)
+    if (issuerProxy) assert.equal(bundleRequests, beforeUnimported, 'A recall fetched a bundle for a record never imported into the store.')
+    evidence.pull = { bootstrapRevision: initial.revision, replacements: pulls, bundleScope: { metadataReaderDenied: true,
+      unsharedExistingRecordDenied: true, matchingRevisionReturnedNull: true, staleSourceReturnedNull: true }, unimportedWithheld: true,
+      ...(issuerProxy ? { quietRecallBundleRequests: 0, unimportedBundleRequests: 0 } : {}) }
+  }
   if (tls) {
     const witnessProxies = witnesses.map(({ proxy }) => proxy)
     const proxies = [publisherProxy, issuerProxy, ...witnessProxies]
     const trustedTraffic = proxies.map(proxyTraffic)
-    const untrusted = await invoke('recall', undefined, false)
+    const untrusted = await invoke('recall', undefined, { trusted: false })
     assertWithheld(untrusted, recordId)
     assert.equal(untrusted.complete, false)
     assert.deepEqual(proxies.map(({ requests }) => requests), trustedTraffic.map(({ requests }) => requests),
@@ -425,7 +501,8 @@ try {
       trustedRecallRestored: true }
     if (installation) {
       const beforeEscape = proxies.map(({ requests }) => requests)
-      const escaped = await invoke('import', previous.bundle, true, join(installation.root, 'outside.sqlite'))
+      const outOfRoot = { file: join(installation.root, 'outside.sqlite') }
+      const escaped = values.pull ? await invoke('recall', undefined, outOfRoot) : await invoke('import', previous.bundle, outOfRoot)
       assertWithheld(escaped, recordId)
       assert.equal(escaped.complete, false)
       assert.deepEqual(proxies.map(({ requests }) => requests), beforeEscape, 'The rejected store escape reached a hosted service.')
@@ -435,7 +512,7 @@ try {
       assert.deepEqual(await invoke('recall'), exactCopy(current.record))
       evidence.adapterInstallation = { moduleSha256: createHash('sha256').update(await readFile(installation.script)).digest('hex'),
         standaloneModule: true, explicitStoreRoot: true, adjacentGenerated: false, sameDatabaseReopened: true,
-        outOfRootImportWithheld: true, outOfRootFileCreated: false, outOfRootHttpRequests: 0 }
+        ...(values.pull ? { outOfRootRecallWithheld: true } : { outOfRootImportWithheld: true }), outOfRootFileCreated: false, outOfRootHttpRequests: 0 }
     }
   }
   if (client) {
@@ -454,6 +531,10 @@ try {
     const answer = responseObject(model.answer.trim().replace(/^\x60{3}(?:json)?\s*\n([\s\S]*?)\n\x60{3}$/iu, '$1'))
     assert.deepEqual(answer, phases.at(-1).answer)
     evidence.agent = { client, receivedRevision: current.record.revision, answer }
+  }
+  if (values.pull) {
+    assert.equal(importRequests, 1, 'Automatic correction must follow exactly one bootstrap import.')
+    evidence.pull.importRequests = importRequests
   }
   Object.assign(evidence, { passed: true, witnessProcesses: witnesses.length, approvalsRequired: 3,
     insufficientWitnessesWithheld: true, issuerServerDidNotRequireSigningKey: true, processOutputChecked: true })

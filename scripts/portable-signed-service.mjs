@@ -5,6 +5,7 @@ import { z } from 'zod'
 const requestTimeout = 10_000
 const maxRequestBytes = 128 * 1024
 const maxCheckpointBytes = 256 * 1024
+const maxBundlePayload = 1024 * 1024
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const text = (length) => z.string().min(1).max(length).refine((value) => value.isWellFormed() && !value.includes('\0'))
 const recordId = text(128)
@@ -16,9 +17,13 @@ const usableText = (schema) => schema.refine((value) => value.trim().length > 0)
 const uniqueIds = (schema, limit) => z.array(schema).min(1).max(limit).refine((ids) => ids.length === new Set(ids).size)
 const base64url = (max) => z.string().min(1).max(max).regex(/^[A-Za-z0-9_-]+$/u)
   .refine((value) => Buffer.from(value, 'base64url').toString('base64url') === value)
-const envelope = z.strictObject({ payload: base64url(maxRequestBytes), signature: base64url(86).length(86) })
+const signedEnvelope = (limit) => z.strictObject({ payload: base64url(limit), signature: base64url(86).length(86) })
+const envelope = signedEnvelope(maxRequestBytes)
 
 const checkRequest = z.strictObject({ record_ids: z.array(recordId).max(100) })
+const bundleRequest = z.strictObject({ record_id: usableText(recordId),
+  after_revision: z.int().nonnegative().refine((value) => !Object.is(value, -0)) })
+const bundleResult = z.strictObject({ bundle: signedEnvelope(maxBundlePayload).nullable() })
 const checkResult = z.array(z.discriminatedUnion('status', [
   z.strictObject({ record_id: recordId, status: z.literal('unavailable') }),
   z.strictObject({ record_id: recordId, status: z.literal('available'), revision, digest, commitment: digest.optional() }),
@@ -38,7 +43,10 @@ const witnessRequest = z.strictObject({ issuer: usableText(text(256)), issuer_ke
 }).refine(({ epoch, policy }) => (epoch === undefined) === (policy === undefined))
 const acceptedResult = z.strictObject({ accepted: z.int().nonnegative() })
 const tokenSchema = z.string().max(4096).regex(/^[A-Za-z0-9._~+/-]+=*$/u)
-const readerSchema = z.array(z.strictObject({ token: tokenSchema, principal: usableText(text(256)) })).min(1)
+const identityName = usableText(text(256))
+const readerSchema = z.array(z.strictObject({ token: tokenSchema, principal: identityName,
+  bundleRecordIds: z.array(usableText(recordId)).refine((ids) => ids.length === new Set(ids).size).optional(),
+})).min(1)
 const portSchema = z.int().min(0).max(65535)
 
 class RequestError extends Error {
@@ -135,19 +143,25 @@ async function openService(port, routes) {
   } }
 }
 
-export async function openSignedIssuerService(receiver, { port = 0, readers } = {}) {
+export async function openSignedIssuerService(receiver, { port = 0, issuer, readers } = {}) {
   const configured = readerSchema.parse(readers)
   if (new Set(configured.map(({ token }) => token)).size !== configured.length ||
     new Set(configured.map(({ principal }) => principal)).size !== configured.length) {
     throw new TypeError('Provide one distinct token per distinct issuer principal.')
   }
-  const grants = configured.map(({ token, principal }) => grant(token, Object.freeze({ principal })))
+  if (configured.some(({ bundleRecordIds }) => bundleRecordIds?.length)) identityName.parse(issuer)
+  const grants = configured.map(({ token, principal, bundleRecordIds }) => grant(token,
+    Object.freeze({ authorization: Object.freeze({ principal }), bundleRecordIds: new Set(bundleRecordIds) })))
   return openService(port, new Map([
     ['/check', { grants, input: checkRequest, output: checkResult, run: ({ record_ids }) => receiver.checkDerivedExports(record_ids) }],
     ['/watch', { grants, input: watchRequest, output: watchResult,
-      run: (input, context) => receiver.watchDerivedExportChanges(input, context) }],
+      run: (input, { authorization }) => receiver.watchDerivedExportChanges(input, authorization) }],
     ['/changes', { grants, input: changesRequest, output: changesResult,
-      run: (input, context) => receiver.readDerivedExportChanges(input, context) }],
+      run: (input, { authorization }) => receiver.readDerivedExportChanges(input, authorization) }],
+    ['/bundle', { grants, input: bundleRequest, output: bundleResult,
+      async run({ record_id, after_revision }, { bundleRecordIds }) {
+        return { bundle: bundleRecordIds.has(record_id) ? await receiver.readPublishedBundle(issuer, record_id, after_revision) : null }
+      } }],
   ]))
 }
 

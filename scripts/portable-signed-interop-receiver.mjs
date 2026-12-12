@@ -77,6 +77,7 @@ const clearHandoff = `DELETE FROM witness_handoff_rows;
   DELETE FROM witness_handoff_pending;`
 
 class ResetScope extends Error {}
+class SnapshotChanged extends Error {}
 
 function requireValue(condition) {
   if (!condition) throw new Error('Invalid adapter input or authority proof.')
@@ -150,8 +151,9 @@ function signingAuthority(value) {
 
 function configuredIssuer(value) {
   const authority = signingAuthority(value)
-  requireValue(text(value.name, 256))
-  return { ...authority, name: value.name, binding: JSON.stringify([value.name, authority.url.href, value.public_key]) }
+  requireValue(text(value.name, 256) && (value.pull === undefined || typeof value.pull === 'boolean'))
+  return { ...authority, name: value.name, pull: value.pull === true,
+    binding: JSON.stringify([value.name, authority.url.href, value.public_key]) }
 }
 
 function configuredWitness(value) {
@@ -445,10 +447,19 @@ function exactWitness(reference, proof) {
     !proof.conflict && proof.commitment === reference.commitment
 }
 
+function matchCandidates(eligible, matches) {
+  const candidates = []
+  const missing = []
+  for (const candidate of eligible) {
+    (matches(candidate) ? candidates : missing).push(candidate)
+  }
+  return { candidates, missing }
+}
+
 async function witnessedCandidates(db, config, candidates) {
   const current = (candidate) => knownCurrent(db, candidate) && knownWitnessCurrent(db, candidate)
   let eligible = candidates.filter(current)
-  if (!eligible.length) return []
+  if (!eligible.length) return { candidates: [], missing: [] }
   const rememberWitness = db.prepare(mergeWitnessRows('witness_observed', ['id']))
   const ids = [...new Set(eligible.flatMap((candidate) => candidate.origins.map(({ id }) => id)))]
   const verified = new Map()
@@ -459,20 +470,23 @@ async function witnessedCandidates(db, config, candidates) {
       if (row.revision !== null) rememberWitness.run(row.record_id, row.revision, row.commitment, Number(row.conflict))
     }
     eligible = eligible.filter(current)
-    if (!eligible.length) return []
+    if (!eligible.length) return { candidates: [], missing: [] }
   }
-  requireValue(eligible.every((candidate) => candidate.origins.every((reference) => exactWitness(reference, verified.get(reference.id)))))
-  return eligible
+  return matchCandidates(eligible, (candidate) => candidate.origins.every((reference) => exactWitness(reference, verified.get(reference.id))))
+}
+
+function quorumMemberKey({ epoch }, { fingerprint }) {
+  return epoch === undefined ? fingerprint : `${epoch}:${fingerprint}`
 }
 
 async function quorumCandidates(db, config, candidates) {
-  const { members, minimum, epoch } = config.quorum
-  const memberKey = ({ fingerprint }) => epoch === undefined ? fingerprint : `${epoch}:${fingerprint}`
+  const { members, minimum } = config.quorum
+  const memberKey = (member) => quorumMemberKey(config.quorum, member)
   const retained = db.prepare('SELECT revision, commitment, conflict FROM quorum_observed WHERE member_key = ? AND id = ?')
   const current = (candidate) => knownCurrent(db, candidate) && knownWitnessCurrent(db, candidate) && !candidate.origins.some(({ id, revision }) =>
     members.filter((member) => retained.get(memberKey(member), id)?.revision > revision).length >= minimum)
   let eligible = candidates.filter(current)
-  if (!eligible.length) return { candidates: [], complete: true }
+  if (!eligible.length) return { candidates: [], missing: [] }
   const rememberMember = db.prepare(mergeWitnessRows('quorum_observed', ['member_key', 'id']))
   const ids = [...new Set(eligible.flatMap((candidate) => candidate.origins.map(({ id }) => id)))]
   const fresh = members.map(() => new Map())
@@ -487,12 +501,17 @@ async function quorumCandidates(db, config, candidates) {
       }
     }
     eligible = eligible.filter(current)
-    if (!eligible.length) return { candidates: [], complete: true }
+    if (!eligible.length) return { candidates: [], missing: [] }
   }
-  const verified = eligible.filter((candidate) => members.filter((member, index) => candidate.origins.every((reference) =>
+  return matchCandidates(eligible, (candidate) => members.filter((member, index) => candidate.origins.every((reference) =>
     exactWitness(reference, fresh[index].get(reference.id)) && exactWitness(reference, retained.get(memberKey(member), reference.id))
   )).length >= minimum)
-  return { candidates: verified, complete: verified.length === eligible.length }
+}
+
+function availableCandidates(db, config, candidates) {
+  if (config.quorum) return quorumCandidates(db, config, candidates)
+  if (config.witness) return witnessedCandidates(db, config, candidates)
+  return { candidates, missing: [] }
 }
 
 function currentScope(db) {
@@ -571,9 +590,9 @@ async function liveOrigin(db, { issuer, signal, witness, quorum }, candidate) {
   })
 }
 
-async function livePublishers({ publishers, publisherHeads, signal }, candidate) {
+async function livePublishers({ issuer, publishers, publisherHeads, signal }, candidate) {
   const groups = Map.groupBy(candidate.receipts, ({ endpoint, space_id }) => authorityKey(endpoint, space_id))
-  const outcomes = await Promise.all([...groups].map(async ([key, receipts]) => {
+  const checks = [...groups].map(async ([key, receipts]) => {
     const host = publishers.get(key)
     requireValue(host)
     const ids = receipts.map(({ record_id }) => record_id)
@@ -586,7 +605,7 @@ async function livePublishers({ publishers, publisherHeads, signal }, candidate)
       object(reply.result) && (reply.result.isError === undefined || reply.result.isError === false))
     const proof = reply.result.structuredContent
     requireValue(object(proof) && text(proof.cursor, 128))
-    requireValue(!publisherHeads.has(key) || publisherHeads.get(key) === proof.cursor)
+    if (publisherHeads.has(key) && publisherHeads.get(key) !== proof.cursor) throw new SnapshotChanged()
     publisherHeads.set(key, proof.cursor)
     const rows = byId(proof.records, ids)
     requireValue([...rows.values()].every((row) => !Object.hasOwn(row, 'record') &&
@@ -595,8 +614,14 @@ async function livePublishers({ publishers, publisherHeads, signal }, candidate)
       const row = rows.get(record_id)
       return row.status === 'available' && row.revision === revision
     })
-  }))
-  return outcomes.every(Boolean)
+  })
+  if (!issuer.pull) return (await Promise.all(checks)).every(Boolean)
+  const outcomes = await Promise.allSettled(checks)
+  const changed = outcomes.find((outcome) => outcome.status === 'rejected' && outcome.reason instanceof SnapshotChanged)
+  if (changed) throw changed.reason
+  const failed = outcomes.find((outcome) => outcome.status === 'rejected')
+  if (failed) throw failed.reason
+  return outcomes.every(({ value }) => value)
 }
 
 async function verifyLive(db, config, candidate) {
@@ -615,6 +640,79 @@ function* savedCopies(db, { ids, issuer, secrets }) {
   }
 }
 
+function hasNewerRoot(db, { witness, quorum }, { id, revision }) {
+  if (db.prepare('SELECT revision FROM observed WHERE id = ?').get(id)?.revision > revision) return true
+  if ((witness || quorum) && db.prepare('SELECT revision FROM witness_observed WHERE id = ?').get(id)?.revision > revision) return true
+  if (!quorum) return false
+  const read = db.prepare('SELECT revision FROM quorum_observed WHERE member_key = ? AND id = ?')
+  return quorum.members.filter((member) => read.get(quorumMemberKey(quorum, member), id)?.revision > revision).length >= quorum.minimum
+}
+
+function stillAdmitted(db, { witness, quorum }, candidate) {
+  if (!knownCurrent(db, candidate) || ((witness || quorum) && !knownWitnessCurrent(db, candidate))) return false
+  if (!quorum) return true
+  const read = db.prepare('SELECT revision, commitment, conflict FROM quorum_observed WHERE member_key = ? AND id = ?')
+  return quorum.members.filter((member) => candidate.origins.every((reference) =>
+    exactWitness(reference, read.get(quorumMemberKey(quorum, member), reference.id)))).length >= quorum.minimum
+}
+
+async function admitCopy(db, config, candidate) {
+  const { issuer, signal } = config
+  const { id, revision } = candidate.record
+  const saved = db.prepare('SELECT payload, signature, revision FROM copies WHERE id = ?').get(id)
+  if (saved && (saved.revision > revision || (saved.revision === revision &&
+    (saved.payload !== candidate.bundle.payload || saved.signature !== candidate.bundle.signature)))) return { records: [], complete: true }
+  const baselines = await enroll(db, issuer, candidate.origins.map(({ id }) => id), signal)
+  if (!await drain(db, issuer, signal)) return { records: [], complete: false }
+  if (!candidate.origins.every(({ id, revision }) => baselines.get(id).revision === revision) ||
+    !await verifyLive(db, config, candidate)) return { records: [], complete: true }
+  db.prepare(`INSERT INTO copies VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
+    payload = excluded.payload, signature = excluded.signature`).run(id, revision, candidate.bundle.payload, candidate.bundle.signature)
+  return { records: [candidate.record], complete: true }
+}
+
+async function pullCopy(db, config, { id, revision }) {
+  const { issuer, signal, secrets } = config
+  const { bundle } = fields(await issuerCall(issuer, 'bundle', { record_id: id, after_revision: revision }, signal), ['bundle'])
+  if (bundle === null) return undefined
+  const candidate = signedRecord(bundle, issuer, secrets)
+  requireValue(candidate.record.id === id && candidate.record.revision > revision)
+  const agreement = await availableCandidates(db, config, [candidate])
+  if (!agreement.candidates.length) return undefined
+  const result = await admitCopy(db, config, candidate)
+  return result.records.length ? candidate : undefined
+}
+
+async function recallAndPull(db, config) {
+  const copies = [...savedCopies(db, config)]
+  if (!copies.length) return { records: [], complete: true }
+  const { issuer, signal } = config
+  const agreement = await availableCandidates(db, config, copies)
+  if (agreement.missing.length && !agreement.candidates.length && !copies.some(({ record }) => hasNewerRoot(db, config, record))) {
+    return { records: [], complete: false }
+  }
+  if (!await enrollPending(db, issuer, signal) || !await drain(db, issuer, signal)) return { records: [], complete: false }
+  const accepted = new Set(agreement.candidates)
+  const missing = new Set(agreement.missing)
+  const retained = []
+  let complete = true
+  for (const copy of copies) {
+    try {
+      if (accepted.has(copy) && !hasNewerRoot(db, config, copy.record) && await verifyLive(db, config, copy)) retained.push(copy)
+      else if (hasNewerRoot(db, config, copy.record)) {
+        const replacement = await pullCopy(db, config, copy.record)
+        if (replacement) retained.push(replacement)
+        else complete = false
+      } else if (missing.has(copy)) complete = false
+    } catch (error) {
+      if (error instanceof ResetScope || error instanceof SnapshotChanged) throw error
+      complete = false
+    }
+  }
+  const current = retained.filter((candidate) => stillAdmitted(db, config, candidate))
+  return { records: current.map(({ record }) => record), complete: complete && current.length === retained.length }
+}
+
 async function scopedOperation(db, config) {
   const { issuer, signal, ids, importing, input, secrets, witness, quorum } = config
   const empty = { records: [], complete: false }
@@ -628,33 +726,19 @@ async function scopedOperation(db, config) {
     }
   }
   try {
+    if (!importing && issuer.pull) return await recallAndPull(db, config)
     let witnessed
     let complete = true
     if (witness || quorum) {
       const candidates = importing ? [candidate] : [...savedCopies(db, config)]
-      if (quorum) {
-        const agreement = await quorumCandidates(db, config, candidates)
-        witnessed = agreement.candidates
-        complete = agreement.complete
-      } else {
-        witnessed = await witnessedCandidates(db, config, candidates)
-      }
+      const agreement = await availableCandidates(db, config, candidates)
+      witnessed = agreement.candidates
+      complete = agreement.missing.length === 0
+      if (!quorum) requireValue(complete)
       if (!witnessed.length) return { records: [], complete }
     }
     if (!await enrollPending(db, issuer, signal)) return empty
-    if (importing) {
-      const { id, revision } = candidate.record
-      const saved = db.prepare('SELECT payload, signature, revision FROM copies WHERE id = ?').get(id)
-      if (saved && (saved.revision > revision || (saved.revision === revision &&
-        (saved.payload !== candidate.bundle.payload || saved.signature !== candidate.bundle.signature)))) return { records: [], complete: true }
-      const baselines = await enroll(db, issuer, candidate.origins.map(({ id }) => id), signal)
-      if (!await drain(db, issuer, signal)) return empty
-      if (!candidate.origins.every(({ id, revision }) => baselines.get(id).revision === revision) ||
-        !await verifyLive(db, config, candidate)) return { records: [], complete: true }
-      db.prepare(`INSERT INTO copies VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
-        payload = excluded.payload, signature = excluded.signature`).run(id, revision, candidate.bundle.payload, candidate.bundle.signature)
-      return { records: [candidate.record], complete: true }
-    }
+    if (importing) return await admitCopy(db, config, candidate)
     if (!await drain(db, issuer, signal)) return empty
     const records = []
     for (const copy of witnessed ?? savedCopies(db, config)) {

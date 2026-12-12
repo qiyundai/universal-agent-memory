@@ -32,6 +32,8 @@ jobs:
         run: node scripts/portable-signed-service-trial.mjs
       - name: Verify correction delivery through trusted HTTPS endpoints
         run: node scripts/portable-signed-service-trial.mjs --https
+      - name: Verify automatic correction recall after one import
+        run: node scripts/portable-signed-service-trial.mjs --https --pull
       - name: Upload the standalone signed receiver
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
