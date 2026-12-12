@@ -32,6 +32,14 @@ jobs:
         run: node scripts/portable-signed-service-trial.mjs
       - name: Verify correction delivery through trusted HTTPS endpoints
         run: node scripts/portable-signed-service-trial.mjs --https
+      - name: Upload the standalone signed receiver
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: portable-signed-receiver
+          path: |
+            scripts/portable-signed-interop-receiver.mjs
+            LICENSE
+          if-no-files-found: error
       - name: Verify signed copies and agreement across independent revision witnesses
         run: node scripts/portable-signed-interop-trial.mjs --witness-agreement
       - name: Verify a signed handoff between witness rosters

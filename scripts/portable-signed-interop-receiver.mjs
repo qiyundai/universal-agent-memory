@@ -2,6 +2,7 @@ import { createHash, createPublicKey, randomBytes, randomUUID, verify } from 'no
 import { lstat, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { parseArgs } from 'node:util'
 
 const maxInput = 2 * 1024 * 1024
 const maxReply = 2 * 1024 * 1024
@@ -666,11 +667,11 @@ async function scopedOperation(db, config) {
   }
 }
 
-async function scratchFile(value) {
+async function storeFile(value, storeRoot) {
   requireValue(typeof value === 'string' && isAbsolute(value))
-  const scratch = await realpath(new URL('../.generated/', import.meta.url))
+  const root = storeRoot ?? await realpath(new URL('../.generated/', import.meta.url))
   const directory = await realpath(dirname(value))
-  const segment = relative(scratch, directory)
+  const segment = relative(root, directory)
   requireValue(!isAbsolute(segment) && segment !== '..' && !segment.startsWith('..' + sep))
   const file = join(directory, basename(value))
   try {
@@ -762,7 +763,7 @@ function pinWitnessPolicy(db, binding, epoch) {
   }
 }
 
-async function execute(input, ids, secrets) {
+async function execute(input, ids, secrets, storeRoot) {
   const handoffOperation = handoffInputs.has(input.operation)
   requireValue(input.api_version === 1 && (handoffOperation || ['import', 'recall'].includes(input.operation)))
   requireValue(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0')
@@ -778,7 +779,7 @@ async function execute(input, ids, secrets) {
   requireValue(handoffOperation ? input.record_ids.length === 0 : input.witness_handoff === undefined)
   const handoff = handoffOperation ? configuredHandoff(input.witness_handoff, quorum, issuer, input.operation) : undefined
   const publishers = configuredPublishers(input.publishers)
-  const file = await scratchFile(input.file)
+  const file = await storeFile(input.file, storeRoot)
   const config = { input, issuer, witness, quorum, publishers, ids, secrets, publisherHeads: new Map(),
     importing: input.operation === 'import', signal: AbortSignal.timeout(20_000) }
   const db = new DatabaseSync(file)
@@ -822,19 +823,42 @@ async function inputCommand() {
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)))
 }
 
-let ids = []
-let secrets = []
-let outcome = { records: [], complete: false }
-try {
-  const input = await inputCommand()
-  requireValue(object(input))
-  const configs = Array.isArray(input.publishers) ? input.publishers : []
-  const members = Array.isArray(input.revision_witnesses?.members) ? input.revision_witnesses.members : []
-  secrets = [input.issuer, input.revision_witness, ...members, ...configs].map((entry) => entry?.bearer)
-    .filter((value) => typeof value === 'string' && value.length)
-  requireValue(Array.isArray(input.record_ids) && input.record_ids.length <= 100 && input.record_ids.every((id) => text(id, 128)))
-  ids = [...new Set(input.record_ids)].filter((id) => !secrets.some((secret) => id.includes(secret)))
-  outcome = await execute(input, ids, secrets)
-} catch {}
-const returned = new Set(outcome.records.map(({ id }) => id))
-console.log(JSON.stringify({ records: outcome.records, unavailable: ids.filter((id) => !returned.has(id)), complete: outcome.complete }))
+async function configuredStoreRoot() {
+  const { values, tokens } = parseArgs({ options: { 'store-root': { type: 'string' } }, tokens: true })
+  requireValue(tokens.filter(({ name }) => name === 'store-root').length <= 1)
+  const value = values['store-root']
+  if (value === undefined) return undefined
+  requireValue(isAbsolute(value))
+  const root = await realpath(value)
+  requireValue((await lstat(root)).isDirectory())
+  return root
+}
+
+async function main() {
+  let storeRoot
+  try {
+    storeRoot = await configuredStoreRoot()
+  } catch {
+    console.error('Usage: node portable-signed-interop-receiver.mjs [--store-root <existing absolute directory>]')
+    process.exitCode = 2
+    return
+  }
+
+  let ids = []
+  let outcome = { records: [], complete: false }
+  try {
+    const input = await inputCommand()
+    requireValue(object(input))
+    const configs = Array.isArray(input.publishers) ? input.publishers : []
+    const members = Array.isArray(input.revision_witnesses?.members) ? input.revision_witnesses.members : []
+    const secrets = [input.issuer, input.revision_witness, ...members, ...configs].map((entry) => entry?.bearer)
+      .filter((value) => typeof value === 'string' && value.length)
+    requireValue(Array.isArray(input.record_ids) && input.record_ids.length <= 100 && input.record_ids.every((id) => text(id, 128)))
+    ids = [...new Set(input.record_ids)].filter((id) => !secrets.some((secret) => id.includes(secret)))
+    outcome = await execute(input, ids, secrets, storeRoot)
+  } catch {}
+  const returned = new Set(outcome.records.map(({ id }) => id))
+  console.log(JSON.stringify({ records: outcome.records, unavailable: ids.filter((id) => !returned.has(id)), complete: outcome.complete }))
+}
+
+await main()

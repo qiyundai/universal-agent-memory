@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { generateKeyPairSync, randomBytes } from 'node:crypto'
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
+import { copyFile, mkdir, mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { request as httpsRequest } from 'node:https'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,8 +23,7 @@ assert.ok(values['adapter-command'] || !values['adapter-arg'], 'Use --adapter-co
 assert.ok(!client || portableAgentClients.includes(client), 'Select codex or claude with --live-agent.')
 assert.ok(client !== 'codex' || values['codex-home'], 'Codex requires a clean authenticated profile.')
 const adapter = values['adapter-command'] ?? process.execPath
-const adapterArgs = values['adapter-command'] ? values['adapter-arg'] ?? [] :
-  [fileURLToPath(new URL('./portable-signed-interop-receiver.mjs', import.meta.url))]
+const standaloneAdapter = new URL('./portable-signed-interop-receiver.mjs', import.meta.url)
 const host = fileURLToPath(new URL('./portable-signed-host.mjs', import.meta.url))
 const inheritedEnvironment = Object.fromEntries(['PATH', 'HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA',
   'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR'].filter((key) => process.env[key] !== undefined)
@@ -38,6 +37,18 @@ const evidence = { passed: false, scope: 'disposable publisher, separate local i
 
 await mkdir('.generated', { recursive: true })
 const directory = await mkdtemp(resolve('.generated/portable-signed-service-'))
+
+async function installAdapter() {
+  const root = join(directory, 'operator')
+  const bin = join(root, 'bin')
+  const data = join(root, 'data')
+  const filename = 'portable-signed-interop-receiver.mjs'
+  const script = join(bin, filename)
+  await mkdir(root)
+  await Promise.all([mkdir(bin), mkdir(data)])
+  await copyFile(standaloneAdapter, script)
+  return { root, bin, data, filename, script }
+}
 
 function hiddenToken() {
   const token = randomBytes(32).toString('base64url')
@@ -231,6 +242,10 @@ function assertWithheld(result, id) {
 
 try {
   const tls = values.https ? await createPortableTestTls(directory) : undefined
+  const installation = tls && !values['adapter-command'] ? await installAdapter() : undefined
+  const adapterArgs = values['adapter-command'] ? values['adapter-arg'] ?? [] : installation
+    ? [installation.script, '--store-root', installation.data] : [fileURLToPath(standaloneAdapter)]
+  const storeFile = join(installation?.data ?? directory, 'independent.sqlite')
   const post = tls?.post ?? postHttp
   const tlsEnvironment = tls ? { NODE_EXTRA_CA_CERTS: tls.caFile } : {}
   async function openProxy(upstream, options) {
@@ -289,13 +304,13 @@ try {
   let recordId
   let previous
   let current
-  const invoke = (operation, bundle, trusted = true) => runTrialAdapter(adapter, adapterArgs,
-    { operation, file: join(directory, 'independent.sqlite'), issuer: { name: issuer, endpoint: issuerEndpoint,
+  const invoke = (operation, bundle, trusted = true, file = storeFile) => runTrialAdapter(adapter, adapterArgs,
+    { operation, file, issuer: { name: issuer, endpoint: issuerEndpoint,
       bearer: readIssuer, public_key: publicWire(signer.publicKey) }, publishers: [{ endpoint: publisherEndpoint,
       space_id: fixture.space, bearer: fixture.clients.claude.token }], revision_witnesses: {
       members: witnesses.map(({ endpoint, reader, keys }) => ({ endpoint: endpoint + '/check',
         bearer: reader, public_key: publicWire(keys.publicKey) })), max_faults: 1 },
-    record_ids: [recordId], ...(bundle ? { bundle } : {}) }, { tlsCaFile: trusted ? tls?.caFile : undefined }).then((result) => {
+    record_ids: [recordId], ...(bundle ? { bundle } : {}) }, { cwd: installation?.root, tlsCaFile: trusted ? tls?.caFile : undefined }).then((result) => {
     assertPublic(JSON.stringify(result))
     return result
   })
@@ -408,6 +423,20 @@ try {
       untrusted: { certificateError, httpRequests: 0, witnessConnections: untrustedWitnessConnections, withheld: true },
       redirect: { status: 307, responses: redirectReplies, trapRequests: trap.requests, trapConnections: trap.tlsConnections, withheld: true },
       trustedRecallRestored: true }
+    if (installation) {
+      const beforeEscape = proxies.map(({ requests }) => requests)
+      const escaped = await invoke('import', previous.bundle, true, join(installation.root, 'outside.sqlite'))
+      assertWithheld(escaped, recordId)
+      assert.equal(escaped.complete, false)
+      assert.deepEqual(proxies.map(({ requests }) => requests), beforeEscape, 'The rejected store escape reached a hosted service.')
+      assert.deepEqual((await readdir(installation.root)).sort(), ['bin', 'data'])
+      assert.deepEqual(await readdir(installation.bin), [installation.filename])
+      assert.ok((await stat(storeFile)).isFile(), 'The installed adapter did not persist its configured database.')
+      assert.deepEqual(await invoke('recall'), exactCopy(current.record))
+      evidence.adapterInstallation = { moduleSha256: createHash('sha256').update(await readFile(installation.script)).digest('hex'),
+        standaloneModule: true, explicitStoreRoot: true, adjacentGenerated: false, sameDatabaseReopened: true,
+        outOfRootImportWithheld: true, outOfRootFileCreated: false, outOfRootHttpRequests: 0 }
+    }
   }
   if (client) {
     let observed = false

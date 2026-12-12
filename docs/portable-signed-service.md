@@ -51,13 +51,46 @@ node scripts/portable-signed-host.mjs serve witness.json
 
 POST the publish result's `checkpoint` object as JSON to `/checkpoint` with the writer token. The response's `accepted` is the number of newly retained records. A replay can return zero once the revisions are retained. The receiver sends a JSON challenge to `/check` with the reader token and verifies the reply against the pinned witness public key.
 
+## Install the standalone receiver
+
+Download `portable-signed-receiver` from the Artifacts section of a successful Core CI run. The archive contains the receiver module and its license. The module runs with Node.js 26.14.0, the version used by Core CI. It has no npm dependencies. [GitHub artifact downloads](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
+
+Extract the module to a directory of your choice. Create a data directory owned by the account running the receiver and pass its absolute path as `--store-root`. The absolute `file` in each request selects a database inside that directory. Use the same `file` on later invocations to retain copies and observed revisions.
+
+```sh
+node /opt/uam/scripts/portable-signed-interop-receiver.mjs --store-root /var/lib/uam < receiver-request.json
+```
+
+Build the request from your own endpoint, grant and public-key configuration. The receiver reads one request on stdin and writes one JSON result on stdout. Keep requests that contain bearer credentials in the receiver host. This example uses one witness. Replace the placeholders with values from your configuration and the issuer's publish result.
+
+```json
+{
+  "api_version": 1,
+  "operation": "import",
+  "file": "/var/lib/uam/receipts.sqlite",
+  "issuer": {"name": "example-issuer", "endpoint": "https://issuer.example", "bearer": "<issuer read grant>", "public_key": "<issuer key>"},
+  "publishers": [{"endpoint": "https://publisher.example/mcp", "space_id": "<space ID>", "bearer": "<publisher read grant>"}],
+  "revision_witness": {"endpoint": "https://witness.example/check", "bearer": "<witness read grant>", "public_key": "<witness key>"},
+  "record_ids": ["<published record_id>"],
+  "bundle": {"payload": "<published bundle.payload>", "signature": "<published bundle.signature>"}
+}
+```
+
+The public keys use unpadded base64url-encoded Ed25519 SPKI DER. To convert a PEM public key with Node.js, run the following command for each pin.
+
+```sh
+node -e 'const pem = require("node:fs").readFileSync(process.argv[1]); console.log(require("node:crypto").createPublicKey(pem).export({format:"der",type:"spki"}).toString("base64url"))' issuer-public.pem
+```
+
+On recall, set `operation` to `recall` and omit `bundle`. Keep the record ID and local database path. [Request, quorum and result fields](./portability.md#test-a-signed-receiver-across-two-issuers)
+
+Use explicit issuer, witness and publisher HTTPS URLs. Publisher URLs must match the receipt authorities exactly. The receiver verifies TLS certificates and hostnames and refuses redirects. If your services use a private CA, supply its PEM file with `NODE_EXTRA_CA_CERTS` when starting the adapter process. [Node.js certificate configuration](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
+
 ## Verify repeated corrections
 
 `npm run test:portable-signed-service` runs the commands with a disposable publisher. The trial publishes successive revisions of one version-scoped Markdown workaround, restarts the services, and verifies recalls in an independent receiver. The host command provisions fixed rosters through separate witness processes. Epoch handoff tests exercise the witness library's rotation APIs.
 
-For a remote pilot, configure the issuer, witness, and publisher HTTPS URLs explicitly and supply the corresponding grants and public-key pins. Publisher URLs must match the receipt authorities exactly. The bundled adapter verifies TLS certificates and hostnames and refuses redirects. If your services use a private CA, supply its PEM file with `NODE_EXTRA_CA_CERTS` when starting the adapter process. [Node.js certificate configuration](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
-
-`npm run test:portable-signed-service-https` runs the two-correction trial through local HTTPS proxies with a dedicated test CA. It checks that the receiver withholds copies when the CA is untrusted or an endpoint redirects, and that the redirect destination receives no request. The test requires OpenSSL to generate its local certificates.
+`npm run test:portable-signed-service-https` runs the two-correction trial through local HTTPS proxies with a dedicated test CA. It installs the receiver in a clean directory and checks that it can reopen a separate operator-owned database through both corrections. It checks that the receiver withholds copies when the CA is untrusted or an endpoint redirects, and that the redirect destination receives no request. The test requires OpenSSL to generate its local certificates.
 
 Use `npm run test:portable-signed-service-https -- --live-agent claude` to verify the final fresh recall over the HTTPS path with an authenticated Claude Code profile.
 

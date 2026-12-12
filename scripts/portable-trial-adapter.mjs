@@ -1,12 +1,12 @@
 import { spawn } from 'node:child_process'
 
-export function runTrialAdapter(command, args, request, { tlsCaFile } = {}) {
+export function runTrialAdapter(command, args, request, { tlsCaFile, cwd } = {}) {
   return new Promise((resolveResult, rejectResult) => {
     const env = Object.fromEntries(['PATH', 'HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'SystemRoot', 'WINDIR',
       'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR'].filter((key) => process.env[key] !== undefined)
       .map((key) => [key, process.env[key]]))
     if (tlsCaFile !== undefined) env.NODE_EXTRA_CA_CERTS = tlsCaFile
-    const child = spawn(command, args, { windowsHide: true, env: { ...env, PYTHONIOENCODING: 'utf-8' },
+    const child = spawn(command, args, { cwd, windowsHide: true, env: { ...env, PYTHONIOENCODING: 'utf-8' },
       stdio: ['pipe', 'pipe', 'ignore'] })
     const failure = (reason) => rejectResult(new Error(`The independent adapter ${reason} during ${request.operation}.`))
     const chunks = []
