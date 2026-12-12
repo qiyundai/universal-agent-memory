@@ -26,19 +26,22 @@ const rounded = (value) => Math.round(value * 10) / 10
 function holdNext() {
   let current
   let calls = 0
-  return { get calls() { return calls }, arm() {
+  return { get calls() { return calls }, arm(count = 1) {
     assert.equal(current, undefined)
     const arrived = Promise.withResolvers()
     const released = Promise.withResolvers()
-    current = { arrived, released }
+    current = { arrived, released, remaining: count }
     return { arrived: arrived.promise, release: released.resolve }
   }, async observe(value, inspect = () => undefined) {
     calls++
     if (!current) return value
-    const { arrived, released } = current
-    current = undefined
-    arrived.resolve({ time: performance.now(), evidence: await inspect(value) })
-    await released.promise
+    const held = current
+    held.remaining--
+    if (!held.remaining) {
+      current = undefined
+      held.arrived.resolve({ time: performance.now(), evidence: await inspect(value) })
+    }
+    await held.released.promise
     return value
   } }
 }
@@ -86,7 +89,7 @@ async function holdForThreeSeconds(start) {
 }
 
 async function contention({ recall, file, separateFile, witnessHold, issuerHold, expected }) {
-  const witness = witnessHold.arm()
+  const witness = witnessHold.arm(2)
   const background = track(recall(file))
   let issuer
   let same
@@ -370,7 +373,7 @@ try {
     witnesses.push(witness)
     const endpoint = await openRevisionWitnessEndpoint((request) => {
       const reply = witness.check(request)
-      return index === 0 ? witnessHold.observe(reply) : reply
+      return index < 2 ? witnessHold.observe(reply) : reply
     })
     resources.push(endpoint)
     members.push({ endpoint: endpoint.endpoint, bearer: endpoint.token,
@@ -398,7 +401,7 @@ try {
     assert.equal(sameFileLockedDuringWitness, true)
     assert.equal(sameFileLockedDuringIssuer, true)
     assert.equal(issuerPhaseFinishedBeforeRelease, false)
-    assert.equal(newWitnessCallsBeforeRelease, 1)
+    assert.equal(newWitnessCallsBeforeRelease, 2)
     assert.ok(durationMs >= 4950)
     assert.deepEqual(reply, { records: [], unavailable: [initial.record_id], complete: false })
   } else {
@@ -406,7 +409,7 @@ try {
     assert.equal(sameFileLockedDuringWitness, false)
     assert.equal(sameFileLockedDuringIssuer, false)
     assert.equal(issuerPhaseFinishedBeforeRelease, true, 'Same-store foreground recall could not finish during the background issuer hold')
-    assert.equal(newWitnessCallsBeforeRelease, 2)
+    assert.equal(newWitnessCallsBeforeRelease, 4)
     assert.deepEqual(reply, expected)
     evidence.watchRecovery = await lostWatchReply({ file, issuerFile, initialId: initial.record_id, watchHold, watchCalls, request, invoke,
       async publishAdditional(name) {

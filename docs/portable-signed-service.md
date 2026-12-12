@@ -165,6 +165,8 @@ An unchanged pull recall can finish during another copy's update when the receiv
 
 The receiver checks these dependencies from the witness request through the final recall. It advances the issuer journal only from the cursor and membership used to request that page. If a concurrent recall already advanced the journal, the receiver continues from the saved cursor. An authenticated issuer response that reports a copy unavailable also triggers a fresh check for an overlapping recall of that copy.
 
+When every previously imported copy in a quiet recall has a fresh quorum, the receiver can start the issuer and publisher checks before spare witnesses reply. Each copy still needs the same matching witnesses for its root and all signed ancestors across request batches. The receiver saves verified replies that arrive during the live checks and can cancel remaining witness requests once verification completes. It checks that the fresh signers still match the durable witness observations before returning the copy.
+
 Use explicit issuer, witness and publisher HTTPS URLs. Publisher URLs must match the receipt authorities exactly. The receiver verifies TLS certificates and hostnames and refuses redirects. If your services use a private CA, supply its PEM file with `NODE_EXTRA_CA_CERTS` when starting the adapter process. [Node.js certificate configuration](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
 
 ## Verify repeated corrections
