@@ -15,8 +15,16 @@ const maxDeliveryBatches = 8
 const auditLeaseMs = 10_000
 const maxAcknowledgmentBytes = 4096
 const deliveryTimeout = 5_000
+const deliveryLeaseMs = 10_000
+const retryFallbackMs = 5_000
+const minimumRetryMs = 1_000
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const loopback = new Set(['127.0.0.1', '[::1]'])
+const weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+const imfDate = /^(?<weekday>[A-Z][a-z]{2}), (?<day>\d{2}) (?<month>[A-Z][a-z]{2}) (?<year>\d{4}) (?<clock>\d{2}:\d{2}:\d{2}) GMT$/u
+const rfc850Date = /^(?<weekday>Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday), (?<day>\d{2})-(?<month>[A-Z][a-z]{2})-(?<year>\d{2}) (?<clock>\d{2}:\d{2}:\d{2}) GMT$/u
+const asctimeDate = /^(?<weekday>[A-Z][a-z]{2}) (?<month>[A-Z][a-z]{2}) (?<day>\d{2}| \d) (?<clock>\d{2}:\d{2}:\d{2}) (?<year>\d{4})$/u
 
 const schema = `
   CREATE TABLE IF NOT EXISTS publication_feed (
@@ -56,6 +64,12 @@ const schema = `
     payload TEXT NOT NULL,
     signature TEXT NOT NULL,
     members TEXT NOT NULL CHECK(json_valid(members))
+  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS publication_delivery_pacing (
+    witness_key TEXT PRIMARY KEY,
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    lease_until INTEGER NOT NULL DEFAULT 0,
+    claim TEXT
   ) STRICT, WITHOUT ROWID;
 `
 
@@ -218,15 +232,55 @@ async function readAcknowledgment(response, batchSize) {
     !Object.is(value.accepted, -0) && value.accepted >= 0 && value.accepted <= batchSize
 }
 
+function parseHttpDate(value, now) {
+  const date = (imfDate.exec(value) ?? rfc850Date.exec(value) ?? asctimeDate.exec(value))?.groups
+  if (!date) return undefined
+  const month = monthNames.indexOf(date.month)
+  const day = Number(date.day)
+  const [hour, minute, second] = date.clock.split(':').map(Number)
+  if (month < 0 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) return undefined
+  let year = Number(date.year)
+  const time = new Date(0)
+  time.setUTCHours(hour, minute, Math.min(second, 59), 0)
+  if (date.year.length === 2) {
+    const limit = new Date(now)
+    limit.setUTCFullYear(limit.getUTCFullYear() + 50)
+    year += Math.floor(limit.getUTCFullYear() / 100) * 100
+    if (time.setUTCFullYear(year, month, day) > limit.getTime()) year -= 100
+  }
+  const deadline = time.setUTCFullYear(year, month, day)
+  if (year < 1900 || time.getUTCDate() !== day || weekdayNames[time.getUTCDay()] !== date.weekday.slice(0, 3)) return undefined
+  return deadline + (second === 60 ? 1000 : 0)
+}
+
+function retryDeadline(header, now) {
+  const value = header?.trim() ?? ''
+  const latest = Number.MAX_SAFE_INTEGER
+  const floor = Math.min(now + minimumRetryMs, latest)
+  if (/^\d+$/u.test(value)) {
+    const seconds = Number(value)
+    if (seconds > Math.floor((latest - now) / 1000)) return latest
+    return seconds === 0 ? floor : now + seconds * 1000
+  }
+  const date = parseHttpDate(value, now)
+  if (date === undefined) return Math.min(now + retryFallbackMs, latest)
+  return date > now ? date : floor
+}
+
 async function deliverCheckpoint({ url, token }, { payload, signature, members }, signal) {
   try {
     const response = await fetch(url, { method: 'POST', redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(deliveryTimeout)]),
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ payload, signature }) })
-    return await readAcknowledgment(response, members.length)
+    if (response.status === 429 || response.status === 503) {
+      const retryAt = retryDeadline(response.headers.get('retry-after'), Date.now())
+      await response.body?.cancel().catch(() => {})
+      return { acknowledged: false, retryAt }
+    }
+    return { acknowledged: await readAcknowledgment(response, members.length) }
   } catch {
-    return false
+    return { acknowledged: false }
   }
 }
 
@@ -385,38 +439,59 @@ export function openPublicationReconciler({ file, source, receiver, signing, rec
     return { ...envelope, members: [member] }
   }
 
+  function stagedDelivery(target) {
+    const staged = db.prepare(`SELECT batch_id, payload, signature, members FROM publication_delivery_batches
+      WHERE witness_key = ?`).get(target.key)
+    if (staged) return { ...staged, members: JSON.parse(staged.members) }
+
+    const rows = []
+    const ids = new Set()
+    for (const entry of db.prepare(pendingDeliveries).iterate(selected, target.key)) {
+      const { source_id, record_id, revision, checkpoint_key, payload, signature } = entry
+      const envelope = { payload, signature }
+      const proof = verifyRevisionCheckpoint(envelope, publicKey)
+      const [record] = proof?.records ?? []
+      if (proof?.version !== 2 || proof.issuer !== issuing.issuer || proof.records.length !== 1 ||
+        record.record_id !== record_id || record.revision !== revision || !record.commitment || ids.has(record_id) ||
+        sha256(`${payload}.${signature}`) !== checkpoint_key) continue
+      rows.push({ envelope, record, member: { source_id, checkpoint_key } })
+      ids.add(record_id)
+      if (rows.length === maxDeliveryRecords) break
+    }
+    if (!rows.length) return undefined
+    const batch = { batch_id: randomUUID(), ...signDelivery(rows) }
+    db.prepare('INSERT INTO publication_delivery_batches VALUES (?, ?, ?, ?, ?)')
+      .run(target.key, batch.batch_id, batch.payload, batch.signature, JSON.stringify(batch.members))
+    return batch
+  }
+
   function reserveDelivery(target) {
     return writeTransaction(db, () => {
       scope()
-      const staged = db.prepare(`SELECT batch_id, payload, signature, members FROM publication_delivery_batches
-        WHERE witness_key = ?`).get(target.key)
-      if (staged) return { ...staged, members: JSON.parse(staged.members) }
-
-      const rows = []
-      const ids = new Set()
-      for (const entry of db.prepare(pendingDeliveries).iterate(selected, target.key)) {
-        const { source_id, record_id, revision, checkpoint_key, payload, signature } = entry
-        const envelope = { payload, signature }
-        const proof = verifyRevisionCheckpoint(envelope, publicKey)
-        const [record] = proof?.records ?? []
-        if (proof?.version !== 2 || proof.issuer !== issuing.issuer || proof.records.length !== 1 ||
-          record.record_id !== record_id || record.revision !== revision || !record.commitment || ids.has(record_id) ||
-          sha256(`${payload}.${signature}`) !== checkpoint_key) continue
-        rows.push({ envelope, record, member: { source_id, checkpoint_key } })
-        ids.add(record_id)
-        if (rows.length === maxDeliveryRecords) break
-      }
-      if (!rows.length) return undefined
-      const batch = { batch_id: randomUUID(), ...signDelivery(rows) }
-      db.prepare('INSERT INTO publication_delivery_batches VALUES (?, ?, ?, ?, ?)')
-        .run(target.key, batch.batch_id, batch.payload, batch.signature, JSON.stringify(batch.members))
-      return batch
+      const now = Date.now()
+      const pacing = db.prepare('SELECT retry_at, lease_until FROM publication_delivery_pacing WHERE witness_key = ?').get(target.key)
+      if (pacing && (pacing.retry_at > now || pacing.lease_until > now)) return undefined
+      const batch = stagedDelivery(target)
+      if (!batch) return undefined
+      const claim = randomUUID()
+      db.prepare(`INSERT INTO publication_delivery_pacing (witness_key, lease_until, claim) VALUES (?, ?, ?)
+        ON CONFLICT(witness_key) DO UPDATE SET lease_until = excluded.lease_until, claim = excluded.claim`)
+        .run(target.key, Math.min(Date.now() + deliveryLeaseMs, Number.MAX_SAFE_INTEGER), claim)
+      return { ...batch, claim }
     })
   }
 
-  function acknowledge(target, batch) {
+  function completeDelivery(target, batch, { acknowledged, retryAt }) {
     return writeTransaction(db, () => {
-      scope()
+      if (retryAt !== undefined) {
+        db.prepare(`UPDATE publication_delivery_pacing SET retry_at = ?, lease_until = 0, claim = NULL
+          WHERE witness_key = ? AND claim = ?`).run(retryAt, target.key, batch.claim)
+        return 0
+      }
+      const released = db.prepare('DELETE FROM publication_delivery_pacing WHERE witness_key = ? AND claim = ?')
+        .run(target.key, batch.claim)
+      if (!released.changes || !acknowledged ||
+        db.prepare('SELECT selection FROM publication_feed WHERE singleton = 1').get()?.selection !== selection) return 0
       const completed = db.prepare('DELETE FROM publication_delivery_batches WHERE witness_key = ? AND batch_id = ?')
         .run(target.key, batch.batch_id)
       if (!completed.changes) return 0
@@ -437,8 +512,10 @@ export function openPublicationReconciler({ file, source, receiver, signing, rec
       let acknowledged = 0
       for (let attempt = 0; attempt < maxDeliveryBatches && !signal.aborted; attempt++) {
         const batch = reserveDelivery(target)
-        if (!batch || !await deliverCheckpoint(target, batch, signal)) break
-        acknowledged += acknowledge(target, batch)
+        if (!batch) break
+        const result = await deliverCheckpoint(target, batch, signal)
+        acknowledged += completeDelivery(target, batch, result)
+        if (!result.acknowledged) break
       }
       return { ...audited, acknowledged }
     }))

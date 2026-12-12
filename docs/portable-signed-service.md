@@ -92,6 +92,8 @@ The follower records delivery acknowledgments by witness URL and checkpoint and 
 
 The follower can deliver up to 100 pending checkpoint rows to a witness in a single signed request. It persists the exact envelope before sending it. On an interrupted request it retries the same envelope and records delivery only for members whose stored checkpoints still match. Removing a source record from the selection discards any staged batch that includes it. The witness's `accepted` count covers the request as a whole. Current retention is verified through its signed audit response.
 
+When a checkpoint request gets HTTP 429 or 503, the follower stores the retry deadline for that writer endpoint. It accepts `Retry-After` as a delay in seconds or an HTTP date and keeps the deadline across restart. An absent or invalid value uses a five-second delay. A due or past deadline waits at least one second. Other witnesses continue delivery during the pause. [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after)
+
 Use `reconcile` in place of `follow` to run one cycle and print its progress as JSON. A cycle reads up to eight feed pages before processing its pending work. Use `follow` for continued processing as source edits arrive.
 
 ## Install the standalone receiver
@@ -145,6 +147,6 @@ Use `npm run test:portable-signed-service-follow` to test the source follower an
 
 Use `npm run test:portable-signed-service-repair` to replace two acknowledged witness stores at the same endpoints and verify that the quiet follower restores quorum on the same receiving store.
 
-Use `npm run test:portable-signed-batch-delivery` to restore 205 checkpoint rows and test an interrupted batch acknowledgment across restart.
+Use `npm run test:portable-signed-batch-delivery` to restore 205 checkpoint rows and test interrupted acknowledgments and retry deadlines across restart.
 
 For a production pilot, preserve the independent store's original signed import and receipts from two later corrections. Each receipt should show the superseded revision withheld and a fresh recall returning the new commitment with its applicable version guidance. The [conformance guide](./portable-handoff-conformance.md) describes the test vectors and pilot evidence.

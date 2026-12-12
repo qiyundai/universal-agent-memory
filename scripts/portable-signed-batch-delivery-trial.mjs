@@ -99,7 +99,12 @@ async function openWitness(name, { previous = [], lost = false, beforeDelivery, 
     const delivery = path === '/checkpoint' ? { wire, rows: verifiedRows(input) } : undefined
     if (delivery) {
       deliveries.push(delivery)
-      await beforeDelivery?.(delivery)
+      const rejection = await beforeDelivery?.(delivery)
+      if (rejection) {
+        response.writeHead(rejection.status, { 'Content-Type': 'application/json',
+          ...(rejection.retryAfter === undefined ? {} : { 'Retry-After': rejection.retryAfter }) }).end('{"error":"delivery_delayed"}')
+        return
+      }
     }
     const reply = await post(new URL(path, service.endpoint), credential, wire)
     assert.equal(reply.status, 200)
@@ -345,12 +350,88 @@ async function runExcessiveAck() {
   return { batchSize: jobs.length, excessiveAcceptedCount: jobs.length + 1, rejected: true, retryAccepted: 0 }
 }
 
+function retryDeadline(file, target) {
+  return inspectState(file, (db) => db.prepare('SELECT retry_at FROM publication_delivery_pacing WHERE witness_key = ?')
+    .get(digest(target.config.endpoint))?.retry_at)
+}
+
+function expireRetryDeadline(file, target) {
+  inspectState(file, (db) => {
+    assert.equal(db.prepare('UPDATE publication_delivery_pacing SET retry_at = ? WHERE witness_key = ?')
+      .run(Date.now() - 1, digest(target.config.endpoint)).changes, 1)
+  })
+}
+
+async function runDeliveryPacing() {
+  const jobs = fixtureJobs('pacing', 100)
+  const healthy = await openWitness('pacing-healthy')
+  let rejection
+  const limited = await openWitness('pacing-limited', { beforeDelivery: () => rejection })
+  const state = await seededState('pacing', jobs, [limited, healthy])
+  const cases = [
+    { name: 'delta-seconds', status: 429, header: () => '60', delay: 60_000, polls: 5 },
+    { name: 'http-date', status: 503, header: () => new Date(Date.now() + 90_000).toUTCString(), polls: 5 },
+    { name: 'malformed', status: 429, header: () => 'invalid-delay', delay: 5000, polls: 1 },
+    { name: 'missing', status: 503, header: () => undefined, delay: 5000, polls: 1 },
+    { name: 'maximum', status: 429, header: () => '9007199254740991', polls: 1 },
+  ]
+  const expectedKeys = new Map(jobs.map(({ sourceId, key }) => [sourceId, key]))
+  const results = []
+  let reconciler = state.open()
+  for (const { name, status, header, delay, polls } of cases) {
+    const retryAfter = header()
+    rejection = { status, retryAfter }
+    const started = Date.now()
+    const before = limited.deliveries.length
+    assert.equal((await reconciler.run()).pendingDeliveries, jobs.length)
+    const retryAt = retryDeadline(state.file, limited)
+    if (delay) assert.ok(retryAt >= started + delay && retryAt <= Date.now() + delay, `${name} recorded the wrong retry delay.`)
+    else assert.equal(retryAt, name === 'http-date' ? Date.parse(retryAfter) : Number.MAX_SAFE_INTEGER)
+    assert.equal(limited.deliveries.length, before + 1)
+    const [staged] = limited.deliveries
+    assert.equal(staged.rows.length, jobs.length)
+    assert.equal(limited.deliveries.at(-1).wire, staged.wire)
+    assert.equal(persistedBatch(state.file, limited), staged.wire)
+    assert.deepEqual(acknowledgments(state.file, healthy), expectedKeys)
+    assert.equal(acknowledgments(state.file, limited).size, 0)
+    assert.deepEqual(await limited.check(jobs), batchRows(jobs).map(({ record_id }) => ({ record_id, revision: null, commitment: null, conflict: false })))
+
+    await reconciler.close()
+    reconciler = state.open()
+    for (let poll = 1; poll < polls; poll++) assert.equal((await reconciler.run()).pendingDeliveries, jobs.length)
+    assert.equal(retryDeadline(state.file, limited), retryAt)
+    assert.equal(limited.deliveries.length, before + 1)
+    assert.equal(persistedBatch(state.file, limited), staged.wire)
+    results.push({ header: name, status, polls, posts: limited.deliveries.length - before, elapsedMs: Date.now() - started,
+      durableRetryAt: retryAt, reopened: true })
+    expireRetryDeadline(state.file, limited)
+  }
+
+  rejection = undefined
+  assert.equal((await reconciler.run()).pendingDeliveries, 0)
+  const [staged] = limited.deliveries
+  assert.equal(limited.deliveries.length, cases.length + 1)
+  assert.ok(limited.deliveries.every(({ wire }) => wire === staged.wire))
+  assert.equal(limited.deliveries.at(-1).witnessAccepted, jobs.length)
+  assert.equal(healthy.deliveries.length, 1)
+  assert.equal(healthy.deliveries[0].witnessAccepted, jobs.length)
+  assert.equal(persistedBatch(state.file, limited), undefined)
+  assert.deepEqual(acknowledgments(state.file, limited), expectedKeys)
+  assert.deepEqual(await limited.check(jobs), expectedWitnessRows(jobs))
+  assert.deepEqual(await healthy.check(jobs), expectedWitnessRows(jobs))
+  assert.deepEqual(limited.errors, [])
+  assert.deepEqual(healthy.errors, [])
+  return { batchSize: jobs.length, results, healthyCheckpointPosts: healthy.deliveries.length,
+    pendingWitnessAcceptedAfterExpiry: limited.deliveries.at(-1).witnessAccepted, identicalBatchAcrossRetries: true }
+}
+
 try {
   const scaling = await runScaling()
   const lostAcknowledgment = await runLostAckRace()
   const invalidAcknowledgment = await runExcessiveAck()
+  const deliveryPacing = await runDeliveryPacing()
   const evidence = { passed: true, scope: 'Synthetic signed publication work and real loopback SQLite witnesses',
-    scaling, lostAcknowledgment, invalidAcknowledgment }
+    scaling, lostAcknowledgment, invalidAcknowledgment, deliveryPacing }
   const file = join(directory, 'evidence.json')
   await writeFile(file, JSON.stringify(evidence, null, 2) + '\n')
   console.log(JSON.stringify({ evidence: file, ...evidence }))
