@@ -245,6 +245,7 @@ export class PortableReceiver {
   #token
   #fetch
   #paceSource
+  #plainSourceGroups = false
   #derivations
   #queue = Promise.resolve()
 
@@ -457,7 +458,13 @@ export class PortableReceiver {
           envelope.result.structuredContent?.code === 'cursor_reset_required'
         const rejectedArguments = envelope.error?.code === -32602
         const toolNotFound = rejectedArguments && envelope.error.message === `Tool ${name} not found`
-        return { reason: 'source_unavailable', rejectedArguments, cursorResetRequired, toolNotFound }
+        const content = envelope.result?.content
+        const latestArgumentRejected = name === 'read_memory_change_groups' && !envelope.error &&
+          envelope.result?.isError === true && envelope.result.structuredContent === undefined &&
+          Array.isArray(content) && content.length === 1 && content[0]?.type === 'text' &&
+          content[0].text === `Input validation error: Invalid arguments for tool ${name}: Unrecognized key: "latest_per_record"`
+        return { reason: 'source_unavailable', rejectedArguments, rpcInvalidParams: rejectedArguments,
+          cursorResetRequired, toolNotFound, latestArgumentRejected }
       }
       if (!envelope.result?.structuredContent) return { reason: 'invalid_source_response' }
       return { payload: envelope.result.structuredContent }
@@ -860,18 +867,33 @@ export class PortableReceiver {
     return page && pageIdentity(page)
   }
 
-  async readSourceChangeGroups(selections) {
+  async readSourceChangeGroups(selections, { latestPerRecord = false } = {}) {
     if (!Array.isArray(selections) || !selections.length || selections.length > maxSourceFeedGroups) {
       throw new TypeError(`Provide one to ${maxSourceFeedGroups} source selections.`)
     }
+    if (typeof latestPerRecord !== 'boolean') throw new TypeError('Set latestPerRecord to a boolean.')
     const groups = selections.map(({ recordIds, after, through }) => ({ record_ids: sourceFeedSelection(recordIds), after, through }))
     if (new Set(groups.map(({ record_ids }) => JSON.stringify(record_ids))).size !== groups.length) {
       throw new TypeError('Provide distinct source selections.')
     }
-    const { payload, toolNotFound } = await this.#call('read_memory_change_groups', { space_id: this.#spaceId, groups })
-    if (toolNotFound) return { batchUnsupported: true }
+    const args = { space_id: this.#spaceId, groups }
+    const requestedLatest = latestPerRecord && !this.#plainSourceGroups
+    let response = await this.#call('read_memory_change_groups', requestedLatest ? { ...args, latest_per_record: true } : args)
+    if (response.toolNotFound) return { batchUnsupported: true }
+    const retryPlain = requestedLatest && (response.rpcInvalidParams || response.latestArgumentRejected)
+    if (retryPlain) response = await this.#call('read_memory_change_groups', args)
+    if (response.toolNotFound) return { batchUnsupported: true }
+    const { payload } = response
     if (!Array.isArray(payload?.groups) || payload.groups.length !== groups.length) return undefined
-    return { pages: payload.groups.map((page, index) => checkedSourceGroup(page, groups[index])) }
+    if (Object.hasOwn(payload, 'latest_per_record') && (!requestedLatest || retryPlain || payload.latest_per_record !== true)) return undefined
+    const pages = payload.groups.map((raw, index) => {
+      const page = checkedSourceGroup(raw, groups[index])
+      if (payload.latest_per_record === true && page?.changes &&
+        new Set(page.changes.map(({ record_id }) => record_id)).size !== page.changes.length) return undefined
+      return page
+    })
+    if (retryPlain && pages.every((page) => page !== undefined) && pages.some(({ changes }) => changes)) this.#plainSourceGroups = true
+    return { pages }
   }
 
   searchCopiedNotes(query) {

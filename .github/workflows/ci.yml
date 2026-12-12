@@ -56,6 +56,8 @@ jobs:
         run: node scripts/portable-quiet-feed-trial.mjs
       - name: Verify grouped source reads preserve publication progress and scope
         run: node scripts/portable-multi-group-feed-trial.mjs
+      - name: Verify corrections progress through repeated edits to a selected note
+        run: node scripts/portable-latest-feed-trial.mjs
       - name: Verify the operator receipt kit outside the checkout
         shell: bash
         run: |

@@ -137,7 +137,7 @@ export function memoryMcp(vault: Vault, oauth = false, env: EvidenceEnvironment 
 
     server.registerTool('read_memory_change_groups', {
       title: 'Read grouped memory change notices',
-      description: 'Read change notices for up to eight selected record groups in one authorized space. Each group uses its own after and through cursors and returns up to 40 notices with the exact sorted selection. Restart a group whose response requires a cursor reset.',
+      description: 'Read change notices for up to eight selected record groups in one authorized space. Each group uses its own after and through cursors and returns up to 40 notices with the exact sorted selection. Set latest_per_record to true to return only the last notice for each selected record in the frozen range. Restart a group whose response requires a cursor reset.',
       inputSchema: memoryChangeGroupsInput,
       annotations: { readOnlyHint: true },
       _meta: security(readScope),

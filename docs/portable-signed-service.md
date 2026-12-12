@@ -78,6 +78,8 @@ The follower requests selected change notices in groups of up to 256 record IDs 
 
 When every group has finished reading through the same checkpoint, one confirmed read at that checkpoint completes the quiet poll. If the source head moves or a group has an unfinished page range, the follower tracks progress separately for each group within its usual page budget.
 
+When following multiple records, the follower requests the latest notice per changed record in each frozen range. One heavily edited record then contributes one notice for that range. The follower accepts chronological history from older sources. If an older grouped source rejects the optional mode, the follower can retry the same selection and bounds without it. The follower verifies the current body before signing a replacement.
+
 The follower records delivery acknowledgments by witness URL and checkpoint and reuses them after restart. To check that a witness still has those checkpoints, add an `audit` entry to its publication destination with the full `/check` URL, reader token environment variable, and pinned Ed25519 public key file.
 
 ```json
@@ -174,6 +176,8 @@ Use `npm run test:portable-selected-feed` to verify scoped pagination and discov
 Use `npm run test:portable-quiet-feed` to verify that quiet polling leaves request capacity for the next edit and that a moved source head resumes per-group reads.
 
 Use `npm run test:portable-multi-group-feed` to verify discovery, signing, and delivery during unrelated source activity and check recovery with older publishers.
+
+Use `npm run test:portable-latest-feed` to verify that repeated edits to one selected note leave room to discover and publish a correction to another note in the same cycle.
 
 For a production pilot, preserve the independent store's original signed import and receipts from two later corrections. Each receipt should show the superseded revision withheld and a fresh recall returning the new commitment with its applicable version guidance. The [conformance guide](./portable-handoff-conformance.md) describes the test vectors and pilot evidence.
 

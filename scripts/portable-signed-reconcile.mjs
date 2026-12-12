@@ -320,7 +320,7 @@ async function readPage(receiver, options) {
 
 async function readGroupPages(receiver, options) {
   try {
-    return await receiver.readSourceChangeGroups(options)
+    return await receiver.readSourceChangeGroups(options, { latestPerRecord: true })
   } catch {
     return undefined
   }
@@ -501,9 +501,10 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
       const snapshots = db.prepare('SELECT * FROM publication_feed_groups ORDER BY visited, record_ids').all()
       const pending = snapshots.filter(({ record_ids }) => !stopped.has(record_ids))
       if (!pending.length) break
-      const batch = !batchUnsupported && budget.remaining > 1 && pending.length > 1 && typeof receiver.readSourceChangeGroups === 'function'
-      const planned = pending.slice(0, batch ? budget.remaining : 1).map((group) => {
-        const recordIds = JSON.parse(group.record_ids)
+      const firstIds = JSON.parse(pending[0].record_ids)
+      const batch = !batchUnsupported && (pending.length > 1 || firstIds.length > 1) && typeof receiver.readSourceChangeGroups === 'function'
+      const planned = pending.slice(0, batch ? budget.remaining : 1).map((group, index) => {
+        const recordIds = index === 0 ? firstIds : JSON.parse(group.record_ids)
         const options = group.initialized
           ? { after: group.cursor, ...(group.through === null ? {} : { through: group.through }), recordIds } : { recordIds }
         return { group, options }

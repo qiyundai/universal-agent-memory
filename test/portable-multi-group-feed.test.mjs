@@ -25,6 +25,17 @@ function success(envelope) {
   return envelope.result.structuredContent
 }
 
+async function readGroups({ fixture, worker }, groups, { client = fixture.clients.reader, latestPerRecord } = {}) {
+  const response = await worker.fetch(endpoint, { method: 'POST',
+    headers: { Authorization: `Bearer ${client.token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: groupedTool,
+      arguments: { space_id: fixture.space, groups, latest_per_record: latestPerRecord } } }) })
+  assert.equal(response.status, 200)
+  const envelope = await readEnvelope(response)
+  assert.equal(envelope.id, 1)
+  return envelope
+}
+
 test('grouped source reads isolate reset or malformed peers and keep frozen page cutoffs', async (t) => {
   const publisher = await openPortablePublisher('.generated/build', undefined, { requestLimit: 200 })
   const directory = await mkdtemp(join(tmpdir(), 'uam-grouped-reader-'))
@@ -39,16 +50,7 @@ test('grouped source reads isolate reset or malformed peers and keep frozen page
   const edit = ({ id, revision }, markdown) =>
     owner('update_memory', { record_id: id, expected_revision: revision, patch: { markdown } })
   const head = () => owner('read_memory_changes', { space_id: fixture.space })
-  const grouped = async (groups, client = fixture.clients.reader) => {
-    const response = await worker.fetch(endpoint, { method: 'POST',
-      headers: { Authorization: `Bearer ${client.token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: groupedTool,
-        arguments: { space_id: fixture.space, groups } } }) })
-    assert.equal(response.status, 200)
-    const envelope = await readEnvelope(response)
-    assert.equal(envelope.id, 1)
-    return envelope
-  }
+  const grouped = (groups, client) => readGroups(publisher, groups, { client })
 
   const busy = await create('retained-window')
   const peer = await create('fresh-window')
@@ -119,6 +121,65 @@ test('grouped source reads isolate reset or malformed peers and keep frozen page
     assert.ok(rejected.error || rejected.result?.isError)
     assert.equal(rejected.result?.structuredContent?.groups, undefined)
   }
+})
+
+test('latest grouped mode orders kept notices and preserves deletions at the frozen cutoff', async (t) => {
+  const publisher = await openPortablePublisher('.generated/build', undefined, { requestLimit: 200 })
+  t.after(() => publisher.close())
+  const { fixture, worker } = publisher
+  const owner = (tool, args) => callPortablePublisher(worker, fixture.clients.owner, tool, args)
+  const create = (name) => owner('create_memory', { space_id: fixture.space, path: `latest-grouped/${name}.md`,
+    title: name, type: 'note', markdown: name })
+  const edit = ({ id, revision }, markdown) =>
+    owner('update_memory', { record_id: id, expected_revision: revision, patch: { markdown } })
+  const readHead = async () => (await owner('read_memory_changes', { space_id: fixture.space })).cursor
+  const anchor = await readHead()
+  const notes = []
+  for (let index = 0; index < 41; index++) notes.push(await create('selected-' + index))
+  const [hot, deleted] = notes
+  const second = await edit(hot, 'Intermediate source value.')
+  const changed = await edit({ ...hot, revision: second.revision }, 'Newest source value inside the frozen window.')
+  assert.equal(changed.revision, 3)
+  const origin = 'http://localhost'
+  const deletion = await worker.fetch(origin + '/vault/action', { method: 'POST', redirect: 'manual',
+    headers: { Origin: origin, Cookie: `uam_trial=${fixture.clients.owner.token}` },
+    body: new URLSearchParams({ intent: 'delete', record: deleted.id, space: fixture.space,
+      revision: String(deleted.revision), confirmed: 'yes' }) })
+  assert.equal(deletion.status, 303)
+  const unrelated = await create('unselected-tail')
+  const through = await readHead()
+  const ids = notes.map(({ id }) => id).sort()
+  const compact = async (groups) => {
+    const page = success(await readGroups(publisher, groups, { latestPerRecord: true }))
+    assert.equal(page.latest_per_record, true)
+    return page.groups
+  }
+  const [first, reset] = await compact([{ record_ids: ids.toReversed(), after: anchor },
+    { record_ids: [unrelated.id], after: 'unrecognized-cursor' }])
+  assert.deepEqual(first.record_ids, ids)
+  assert.deepEqual(first.changes, [...notes.slice(2).map(({ id }) => ({ record_id: id, revision: 1 })),
+    { record_id: hot.id, revision: changed.revision }])
+  assert.equal(first.changes.length, 40)
+  assert.equal(first.through, through)
+  assert.notEqual(first.cursor, through)
+  assert.equal(first.has_more, true)
+  assert.deepEqual(reset, { record_ids: [unrelated.id], error: 'cursor_reset_required' })
+
+  const later = await edit({ ...hot, revision: changed.revision }, 'This edit arrives after the window is frozen.')
+  const nextHead = await readHead()
+  assert.notEqual(nextHead, through)
+  const [last] = await compact([{ record_ids: ids, after: first.cursor, through }])
+  assert.deepEqual(last, { record_ids: ids, changes: [{ record_id: deleted.id, revision: deleted.revision + 1 }],
+    cursor: through, through, has_more: false })
+  const [next] = await compact([{ record_ids: ids, after: last.cursor }])
+  assert.deepEqual(next, { record_ids: ids, changes: [{ record_id: hot.id, revision: later.revision }],
+    cursor: nextHead, through: nextHead, has_more: false })
+  const [quiet] = await compact([{ record_ids: ids, after: nextHead }])
+  assert.deepEqual(quiet, { record_ids: ids, changes: [], cursor: nextHead, through: nextHead, has_more: false })
+
+  const rejected = await readGroups(publisher, [{ record_ids: ids, after: anchor }], { latestPerRecord: false })
+  assert.ok(rejected.error || rejected.result?.isError)
+  assert.equal(rejected.result?.structuredContent?.groups, undefined)
 })
 
 async function reconcilerFixture(t, count) {

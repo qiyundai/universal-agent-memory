@@ -28,6 +28,7 @@ export const memoryChangeInput = z.object({
 
 export const memoryChangeGroupsInput = z.object({
   space_id: recordId,
+  latest_per_record: z.literal(true).optional(),
   groups: z.array(z.object({
     record_ids: changeRecordIds,
     after: z.string().nullable().optional(),
@@ -42,6 +43,7 @@ type ChangeRead = {
   witness?: string
   limit: number
   recordIds?: string[]
+  latestPerRecord?: true
 }
 
 type ChangePageRow = {
@@ -157,9 +159,27 @@ function validChangeRange({ after, through, witness }: ChangeRead) {
     [after, through, witness].every((token) => token == null || cursorPattern.test(token))
 }
 
-function prepareChangePage(db: D1Database, spaceId: string, { after, through, witness, limit, recordIds }: ChangeRead) {
+function prepareChangePage(db: D1Database, spaceId: string, { after, through, witness, limit, recordIds, latestPerRecord }: ChangeRead) {
   const index = recordIds ? 'INDEXED BY changes_space_record_sequence' : ''
   const filter = recordIds ? 'AND record_id IN (SELECT value FROM json_each(?7))' : ''
+  const inWindow = `space_id = ?1 AND NOT ?5
+    AND sequence > (SELECT CASE WHEN ?2 IS NULL THEN 0 ELSE after_sequence END FROM bounds WHERE witness_valid)
+    AND sequence <= (SELECT through_sequence FROM bounds)`
+  const entries = latestPerRecord && recordIds ? `
+    SELECT entry.sequence, entry.record_id, entry.revision, entry.portable_cursor
+    FROM json_each(?7) requested
+    JOIN changes entry ON entry.sequence = (
+      SELECT sequence FROM changes INDEXED BY changes_space_record_sequence
+      WHERE ${inWindow} AND record_id = requested.value
+      ORDER BY sequence DESC LIMIT 1
+    )
+    ORDER BY entry.sequence LIMIT ?6
+  ` : `
+    SELECT sequence, record_id, revision, portable_cursor
+    FROM changes ${index}
+    WHERE ${inWindow} ${filter}
+    ORDER BY sequence LIMIT ?6
+  `
   return db.prepare(`
     WITH bounds AS MATERIALIZED (
       SELECT
@@ -168,14 +188,7 @@ function prepareChangePage(db: D1Database, spaceId: string, { after, through, wi
           ELSE (SELECT sequence FROM changes WHERE portable_cursor = ?3 AND space_id = ?1)
         END AS through_sequence,
         (?4 IS NULL OR EXISTS (SELECT 1 FROM changes WHERE portable_cursor = ?4 AND space_id = ?1)) AS witness_valid
-    ), page AS MATERIALIZED (
-      SELECT sequence, record_id, revision, portable_cursor
-      FROM changes ${index}
-      WHERE space_id = ?1 AND NOT ?5 ${filter}
-        AND sequence > (SELECT CASE WHEN ?2 IS NULL THEN 0 ELSE after_sequence END FROM bounds WHERE witness_valid)
-        AND sequence <= (SELECT through_sequence FROM bounds)
-      ORDER BY sequence LIMIT ?6
-    )
+    ), page AS MATERIALIZED (${entries})
     SELECT bounds.*, head.portable_cursor AS through_cursor,
       page.sequence, page.record_id, page.revision, page.portable_cursor
     FROM bounds
@@ -236,9 +249,10 @@ export async function readMemoryChanges(vault: Vault, input: z.infer<typeof memo
 }
 
 export async function readMemoryChangeGroups(vault: Vault, input: z.infer<typeof memoryChangeGroupsInput>) {
-  const { space_id: spaceId } = input
+  const { space_id: spaceId, latest_per_record: latestPerRecord } = input
+  const mode = latestPerRecord ? { latest_per_record: latestPerRecord } : {}
   const groups = input.groups.map(({ after, through, record_ids }) =>
-    ({ after, through, limit: changePageSize, recordIds: canonicalRecordIds(record_ids) }))
+    ({ after, through, limit: changePageSize, recordIds: canonicalRecordIds(record_ids), latestPerRecord }))
   await vault.assertSpaceAccess(spaceId)
 
   const commonAfter = groups[0]?.after
@@ -247,7 +261,7 @@ export async function readMemoryChangeGroups(vault: Vault, input: z.infer<typeof
     if (position?.witness_valid && position.cursor === commonAfter) {
       await assertCurrentChangeSpaceAccess(vault, spaceId)
       return { groups: groups.map(({ recordIds }) =>
-        ({ record_ids: recordIds, changes: [], cursor: commonAfter, through: commonAfter, has_more: false })) }
+        ({ record_ids: recordIds, changes: [], cursor: commonAfter, through: commonAfter, has_more: false })), ...mode }
     }
   }
 
@@ -259,5 +273,5 @@ export async function readMemoryChangeGroups(vault: Vault, input: z.infer<typeof
   return { groups: groups.map((group, index) => {
     const page = valid[index] ? changePage(pages.shift()?.results ?? [], group) : undefined
     return page ?? { record_ids: group.recordIds, error: 'cursor_reset_required' }
-  }) }
+  }), ...mode }
 }
