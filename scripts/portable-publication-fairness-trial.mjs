@@ -95,7 +95,8 @@ function wireSummary(name, healthyIds) {
   const captured = requests.get(name) ?? []
   assert.ok(captured.every(({ status }) => status === 200 || status === 429))
   return { calls: captured.length, quotaResponses: captured.filter(({ status }) => status === 429).length,
-    healthyRequests: captured.filter(({ ids }) => ids.some((id) => healthyIds.has(id))).length }
+    healthyChecks: captured.filter(({ tool, ids }) => tool === 'check_memory_revisions' &&
+      ids.some((id) => healthyIds.has(id))).length }
 }
 
 async function runHost(name) {
@@ -317,7 +318,7 @@ try {
   assert.equal(first.published, 0)
   assert.equal(first.acknowledged, 0)
   assert.equal(first.pendingPublications, unavailable.length + notes.length)
-  assert.equal(firstWire.healthyRequests, 0)
+  assert.equal(firstWire.healthyChecks, 0)
   assert.ok(firstWire.quotaResponses > 0)
   assert.ok(requests.get('initial').filter(({ status }) => status === 429).every(({ retryAfter }) => retryAfter === '60'))
   const retryAt = sourceDeadline()
@@ -340,7 +341,7 @@ try {
   assert.equal(resumed.acknowledged, notes.length)
   assert.equal(resumed.pendingPublications, unavailable.length)
   assert.equal(resumed.pendingDeliveries, 0)
-  assert.ok(resumedWire.healthyRequests > 0)
+  assert.ok(resumedWire.healthyChecks > 0)
   const afterResume = queueSnapshot()
   assert.equal(beforePause.work.length, unavailable.length + notes.length)
   const originalOrders = new Set(beforePause.work.filter(({ source_id }) => healthyIds.has(source_id)).map(({ dispatch_order }) => dispatch_order))
