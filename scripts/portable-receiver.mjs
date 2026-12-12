@@ -434,6 +434,10 @@ export class PortableReceiver {
       return { reason: 'source_unavailable' }
     }
     if (!response.ok) {
+      if (response.status === 413 && name === 'check_memory_revisions') {
+        void response.body?.cancel().catch(() => {})
+        return { reason: 'source_unavailable', payloadTooLarge: true }
+      }
       if (this.#paceSource && (response.status === 429 || response.status === 503)) {
         const retryAt = retryDeadline(response.headers.get('retry-after'), Date.now())
         this.#database((db) => db.prepare(`
@@ -492,7 +496,7 @@ export class PortableReceiver {
     return { revisions, witness: payload.cursor, verified }
   }
 
-  async #recall(recordIds, importMissing, evidence) {
+  async #recall(recordIds, importMissing, evidence, { reportPayloadLimit = false } = {}) {
     const ids = recordIdsForRequest(recordIds)
     const records = []
     const unavailable = []
@@ -516,7 +520,7 @@ export class PortableReceiver {
     const witness = status.payload?.cursor
     if (!revisions || (includeCursor && !validRevisionWitness(revisions, witness, following?.witness))) {
       for (const id of eligible) unavailable.push({ record_id: id, reason: status.reason ?? 'invalid_source_response' })
-      return { records, unavailable }
+      return { records, unavailable, ...(reportPayloadLimit && status.payloadTooLarge ? { payloadTooLarge: true } : {}) }
     }
 
     const candidates = []
@@ -939,11 +943,19 @@ export class PortableReceiver {
   }
 
   copyPublishedMarkdownBatch(sourceIds) {
-    return this.#serial(async () => {
-      const { records: imported } = await this.#recall(sourceIds, true)
-      const captured = await this.#recall(imported.map(({ id }) => id), false, 'capture')
-      return this.#derivations.copyPublishedMarkdownBatch(imported, captured)
-    })
+    return this.#serial(() => this.#capturePublicationBatch(recordIdsForRequest(sourceIds)))
+  }
+
+  async #capturePublicationBatch(sourceIds) {
+    const imported = await this.#recall(sourceIds, true, undefined, { reportPayloadLimit: true })
+    const captured = imported.payloadTooLarge ? imported : await this.#recall(imported.records.map(({ id }) => id),
+      false, 'capture', { reportPayloadLimit: true })
+    if (!captured.payloadTooLarge) return this.#derivations.copyPublishedMarkdownBatch(imported.records, captured)
+    if (sourceIds.length <= 1) return new Map()
+    const midpoint = Math.ceil(sourceIds.length / 2)
+    const copies = await this.#capturePublicationBatch(sourceIds.slice(0, midpoint))
+    for (const [sourceId, copyId] of await this.#capturePublicationBatch(sourceIds.slice(midpoint))) copies.set(sourceId, copyId)
+    return copies
   }
 
   exportDerived(id, options) {

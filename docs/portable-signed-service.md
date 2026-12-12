@@ -106,7 +106,9 @@ The follower records dispatch order in its publication database. Attempted notes
 
 When the incremental feed reports an edit to a previously published note, the follower alternates that work with ordinary pending work. Each queue keeps its own dispatch order, and the next turn survives restart. A source pause preserves the correction's priority. A matching publication or an attempt completed without a source pause clears it.
 
-Use `reconcile` in place of `follow` to run one cycle and print its progress as JSON. The source side reads up to eight feed pages before processing queued publications. Up to four workers verify batches of up to four notes each. Each note retains its own source receipt, revision, and checkpoint. Witness delivery starts with any checkpoints already saved in SQLite while source reads are pending. While new checkpoints arrive, the writer can wait up to 40 ms to group them before sending. Use `follow` for continued processing as source edits arrive.
+Use `reconcile` in place of `follow` to run one cycle and print its progress as JSON. The source side reads up to eight feed pages before processing queued publications. Up to four workers verify batches of up to sixteen notes each. Each note retains its own source receipt, revision, and checkpoint. Witness delivery starts with any checkpoints already saved in SQLite while source reads are pending. While new checkpoints arrive, the writer can wait up to 40 ms to group them before sending. Use `follow` for continued processing as source edits arrive.
+
+If the source rejects a body batch with HTTP 413, the follower retries the same notes in smaller groups. Each smaller group gets its own verification. Authorization failures and source cooldowns retain their usual handling.
 
 ## Install the standalone receiver
 
@@ -165,7 +167,7 @@ Use `npm run test:portable-signed-batch-delivery` to restore 205 checkpoint rows
 
 Use `npm run test:portable-source-pacing` to check that a Worker rate limit survives a publisher restart, allows a ready checkpoint to deliver during the pause, and leaves pending publications available to resume.
 
-Use `npm run test:portable-publication-batch` to verify one cycle of 64 corrections and an edit that arrives during publication. The trial counts source requests, checks signed witness commitments, and verifies that the affected note stays pending until it can be published at its current revision.
+Use `npm run test:portable-publication-batch` to verify 64 corrections under a source quota and an edit that arrives during publication. The trial counts source requests, checks signed witness commitments, and verifies that the affected note stays pending until it can be published at its current revision.
 
 Use `npm run test:portable-publication-fairness` to verify delivery past an unavailable queue prefix and check reservation expiry and stale results across concurrent runs.
 

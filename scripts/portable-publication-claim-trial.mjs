@@ -90,7 +90,7 @@ function scenario(name) {
   const file = join(directory, `${name}-publication.sqlite`)
   const issuerFile = join(directory, `${name}-issuer.sqlite`)
   const receiver = () => new PortableReceiver({ ...source, file: issuerFile, token: publisher.fixture.clients.reader.token })
-  const select = (notes, { beforeCopy, afterExport } = {}) => {
+  const select = (notes, { beforeCopy, afterExport, beforeBatch, afterBatchExport, batchPublications = false } = {}) => {
     const worker = receiver()
     if (beforeCopy) {
       const copy = worker.copyPublishedMarkdown.bind(worker)
@@ -107,7 +107,22 @@ function scenario(name) {
         return bundle
       }
     }
-    const handle = openPublicationReconciler({ file, source, receiver: worker, signing, recordIds: notes.map(({ id }) => id),
+    if (beforeBatch) {
+      const copy = worker.copyPublishedMarkdownBatch.bind(worker)
+      worker.copyPublishedMarkdownBatch = async (ids) => {
+        beforeBatch(ids)
+        return copy(ids)
+      }
+    }
+    if (afterBatchExport) {
+      const exportDerived = worker.exportDerivedBatch.bind(worker)
+      worker.exportDerivedBatch = async (ids, options) => {
+        const bundles = await exportDerived(ids, options)
+        await afterBatchExport(bundles)
+        return bundles
+      }
+    }
+    const handle = openPublicationReconciler({ file, source, receiver: worker, signing, recordIds: notes.map(({ id }) => id), batchPublications,
       witnesses: [{ endpoint: `${service.endpoint}/checkpoint`, token: checkpointToken }] })
     handles.push(handle)
     return handle
@@ -199,6 +214,96 @@ async function expiredLease() {
   assert.equal(delivered.acknowledged, 1)
   await verifyPublication(trial, note)
   return { recoveredSameGeneration: true, expiredCallbackDiscarded: true, delivered }
+}
+
+async function widePartialClaim() {
+  const trial = scenario('wide-partial-claim')
+  const notes = []
+  for (let index = 0; index < 16; index++) notes.push(await create('wide-peer-' + index))
+  notes.sort((left, right) => left.id.localeCompare(right.id))
+  const unavailable = { id: '00000000-0000-4000-8000-000000000001' }
+  assert.ok(unavailable.id < notes[0].id)
+  const selected = [unavailable, ...notes]
+  const cohort = selected.slice(0, 16)
+  const peer = selected.at(-1)
+  const [expired, edited] = notes
+  const block = gate()
+  const firstCalls = []
+  let signed = 0
+  const first = trial.select(selected, { batchPublications: true,
+    beforeBatch(ids) { firstCalls.push(ids) },
+    async afterBatchExport(bundles) {
+      signed = bundles.size
+      await block.hold()
+    },
+  })
+  const running = start(first)
+  await waitFor(block, 'the wide batch of signed results')
+  assert.deepEqual(firstCalls.map(({ length }) => length), [16], 'The first native publication claim did not reserve the full slice.')
+  assert.deepEqual(firstCalls, [cohort.map(({ id }) => id)])
+  assert.equal(signed, 15)
+  const claims = new Map(cohort.map((note) => [note.id, activeClaim(trial, note)]))
+  const heldRows = [...claims.values()]
+  assert.equal(new Set(heldRows.map(({ dispatch_claim }) => dispatch_claim)).size, 1)
+  assert.ok(heldRows.every(({ checkpoint_key }) => checkpoint_key === null))
+
+  const peerCalls = []
+  const second = trial.select(selected, { batchPublications: true, beforeBatch(ids) { peerCalls.push(ids) } })
+  const progressed = await second.run()
+  assert.deepEqual(peerCalls, [[peer.id]])
+  assert.equal(progressed.published, 1)
+  assert.equal(progressed.acknowledged, 1)
+  assert.equal(progressed.pendingPublications, 16)
+  const peerRow = await verifyPublication(trial, peer)
+  for (const note of cohort) assert.deepEqual(trial.work(note), claims.get(note.id))
+  await second.close()
+
+  assert.equal(trial.expire(expired, claims.get(expired.id)), 1)
+  const correction = await edit(edited, 'A new source revision supersedes a signed result held in the wide batch.')
+  const recoveryCalls = []
+  const reopened = trial.select(selected, { batchPublications: true, beforeBatch(ids) { recoveryCalls.push(ids) } })
+  const recovered = await reopened.run()
+  assert.deepEqual(recoveryCalls.flat().toSorted(), [expired.id, correction.id].sort())
+  assert.equal(recovered.published, 2)
+  assert.equal(recovered.acknowledged, 2)
+  assert.equal(recovered.pendingPublications, 14)
+  const expiredRow = await verifyPublication(trial, expired)
+  const currentRow = await verifyPublication(trial, correction)
+  assert.equal(expiredRow.requested, claims.get(expired.id).requested)
+  assert.ok(currentRow.requested > claims.get(edited.id).requested)
+  assert.equal(currentRow.revision, 2)
+  await reopened.close()
+
+  block.release()
+  const completed = await running
+  assert.equal(completed.published, 13)
+  assert.equal(completed.acknowledged, 13)
+  assert.equal(completed.pendingPublications, 1)
+  assert.equal(completed.pendingDeliveries, 0)
+  assert.deepEqual(trial.work(peer), peerRow)
+  assert.deepEqual(trial.work(expired), expiredRow)
+  assert.deepEqual(trial.work(correction), currentRow)
+  assert.deepEqual(trial.acknowledgments(correction), [currentRow.checkpoint_key])
+  assert.equal((await witnessFloor(currentRow.record_id)).revision, 2)
+  await first.close()
+
+  const finalCalls = []
+  const final = trial.select(selected, { batchPublications: true, beforeBatch(ids) { finalCalls.push(ids) } })
+  const resumed = await final.run()
+  assert.deepEqual(finalCalls, [[unavailable.id]])
+  assert.equal(resumed.published, 0)
+  assert.equal(resumed.acknowledged, 0)
+  assert.equal(resumed.pendingPublications, 1)
+  assert.equal(resumed.pendingDeliveries, 0)
+  const pending = trial.work(unavailable)
+  assert.ok(pending.requested > pending.completed)
+  assert.equal(pending.record_id, null)
+  assert.equal(pending.dispatch_claim, null)
+  assert.deepEqual(trial.acknowledgments(unavailable), [])
+  for (const note of notes) await verifyPublication(trial, note.id === correction.id ? correction : note)
+  return { firstSliceSize: firstCalls[0].length, initiallySigned: signed, peerDeliveredWhileHeld: true, progressed, recovered,
+    recoveredSourceRevision: correction.revision, recoveredWitnessRevision: currentRow.revision,
+    lateResultsPreservedNewerCheckpoint: true, completed, resumed, verifiedWitnessRecords: notes.length }
 }
 
 async function fenceLateGeneration(name, swapSelection) {
@@ -295,7 +400,8 @@ try {
   service = await openRevisionWitnessService(witness, { readToken, checkpointToken })
   const concurrent = await concurrentFollowers()
   const scenarios = values.baseline ? {} : { expiredLease: await expiredLease(),
-    newerGeneration: await fenceLateGeneration('newer-generation', false), selectionABA: await fenceLateGeneration('selection-aba', true) }
+    newerGeneration: await fenceLateGeneration('newer-generation', false), selectionABA: await fenceLateGeneration('selection-aba', true),
+    widePartialClaim: await widePartialClaim() }
   const evidence = { passed: true, baseline: Boolean(values.baseline), concurrent, ...scenarios }
   const file = join(directory, 'evidence.json')
   await writeFile(file, JSON.stringify(evidence, null, 2) + '\n')

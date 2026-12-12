@@ -3,6 +3,7 @@ import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { derivedCommitment, issuerFingerprint, verifyDerived } from './portable-attestations.mjs'
 import { makeFixture } from './fixture.mjs'
@@ -13,9 +14,13 @@ import { openPublicationReconciler } from './portable-signed-reconcile.mjs'
 import { openRevisionWitnessService } from './portable-signed-service.mjs'
 import { callPortablePublisher, openPortablePublisher } from './portable-trial-fixture.mjs'
 
-const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.generated/build' }, baseline: { type: 'boolean' } } })
+const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.generated/build' }, baseline: { type: 'boolean' },
+  'cap-four': { type: 'boolean' } } })
+assert.ok(!(values.baseline && values['cap-four']), 'Choose one control.')
 const noteCount = 64
-const sliceSize = 4
+const sliceSize = 16
+const sourceQuota = values.baseline ? 1200 : 30
+const markdownPadding = values.baseline ? '' : '確'.repeat(23_950)
 const predecessorRevisionChecks = 256
 const issuer = 'publication-batch-trial'
 const signing = { issuer, ...generateKeyPairSync('ed25519') }
@@ -29,15 +34,24 @@ await mkdir('.generated', { recursive: true })
 const directory = await mkdtemp(resolve('.generated/portable-publication-batch-'))
 const issuerFile = join(directory, 'issuer.sqlite')
 const publicationFile = join(directory, 'publication.sqlite')
-const publisher = await openPortablePublisher(values.bundle, fixture, { requestLimit: 1200 })
+const publisher = await openPortablePublisher(values.bundle, fixture, { requestLimit: sourceQuota })
 const source = { endpoint: publisher.endpoint, spaceId: fixture.space }
 const requests = []
 let service
 let reconciler
 let phase = 'initial'
 let race
+let setupWrites = 0
+let setupReads = 0
 
-const ownerCall = (tool, args) => callPortablePublisher(publisher.worker, fixture.clients.owner, tool, args)
+function ownerCall(tool, args) {
+  const address = '192.0.2.' + (1 + Math.floor(setupWrites++ / 20))
+  return callPortablePublisher({ fetch(url, options) {
+    const headers = new Headers(options.headers)
+    headers.set('CF-Connecting-IP', address)
+    return publisher.worker.fetch(url, { ...options, headers })
+  } }, fixture.clients.owner, tool, args)
+}
 
 async function edit(note, markdown) {
   const updated = await ownerCall('update_memory', { record_id: note.id, expected_revision: note.revision, patch: { markdown } })
@@ -45,25 +59,34 @@ async function edit(note, markdown) {
   return { ...note, markdown, revision: updated.revision }
 }
 
-async function revisionRows(response) {
+async function sourcePayload(response) {
   const body = await response.clone().text()
   const serialized = response.headers.get('content-type')?.includes('text/event-stream')
     ? body.split('\n').find((line) => line.startsWith('data: '))?.slice(6) : body
   const { result } = JSON.parse(serialized)
-  assert.ok(!result?.isError && Array.isArray(result?.structuredContent?.records))
-  return result.structuredContent.records
+  assert.ok(!result?.isError && result?.structuredContent)
+  return result.structuredContent
 }
 
 function createReceiver() {
   return new PortableReceiver({ ...source, file: issuerFile, token: fixture.clients.reader.token, paceSource: true,
     async fetch(url, options) {
       const { params: { name, arguments: args } } = JSON.parse(options.body)
-      const response = await fetch(url, options)
+      const headers = new Headers(options.headers)
+      const address = phase === 'correction' ? '192.0.2.200' : '198.51.100.' + (1 + Math.floor(setupReads++ / 20))
+      headers.set('CF-Connecting-IP', address)
+      const response = await publisher.worker.fetch(url, { ...options, headers })
+      const feed = name === 'read_memory_changes' || name === 'read_memory_change_groups'
+      const metadataOnly = !Object.hasOwn(args, 'known_revisions')
+      const payload = feed && response.ok ? await sourcePayload(response) : undefined
+      const announced = payload?.groups?.flatMap(({ changes }) => changes ?? []) ?? payload?.changes ?? []
+      const replyBytes = phase === 'correction' && !values.baseline && !feed && !metadataOnly && response.ok
+        ? (await response.clone().arrayBuffer()).byteLength : 0
       requests.push({ phase, tool: name, status: response.status, ids: args.record_ids?.length ?? 0,
-        metadataOnly: !Object.hasOwn(args, 'known_revisions') })
+        metadataOnly, feed, announced, replyBytes, latest: payload?.latest_per_record === true })
       if (race && !race.edited && !race.editing && name === 'check_memory_revisions' && response.status === 200 &&
-        args.record_ids?.includes(race.note.id) && args.record_ids.length > 1) {
-        const rows = await revisionRows(response)
+        args.include_cursor === true && !metadataOnly && args.record_ids?.includes(race.note.id) && args.record_ids.length > 1) {
+        const { records: rows } = await sourcePayload(response)
         const captured = rows.find(({ record_id }) => record_id === race.note.id)?.record
         if (!race.editing && !race.edited && captured?.revision === race.note.revision) {
           assert.equal(captured.markdown, race.note.markdown)
@@ -76,13 +99,18 @@ function createReceiver() {
     } })
 }
 
-function requestSummary(name) {
+function requestSummary(name, allowRateLimit = false) {
   const rows = requests.filter((request) => request.phase === name)
-  assert.ok(rows.every(({ status }) => status === 200), 'The source returned an HTTP error during the publication trial.')
+  assert.ok(rows.every(({ status }) => status === 200 || (allowRateLimit && status === 429)),
+    'The source returned an unexpected HTTP error during the publication trial.')
   const checks = rows.filter(({ tool }) => tool === 'check_memory_revisions')
-  return { requests: rows.length, feedRequests: rows.filter(({ tool }) => tool === 'read_memory_changes').length,
+  const measuredBodyReplies = name === 'correction' && !values.baseline
+  return { requests: rows.length, feedRequests: rows.filter(({ feed }) => feed).length,
+    compactedFeedRequests: rows.filter(({ latest }) => latest).length, rateLimited: rows.filter(({ status }) => status === 429).length,
+    announced: new Set(rows.flatMap(({ announced }) => announced)).size,
     revisionChecks: checks.length, singleIdChecks: checks.filter(({ ids }) => ids === 1).length,
-    maxIdsPerCheck: Math.max(0, ...checks.map(({ ids }) => ids)), metadataOnlyChecks: checks.filter(({ metadataOnly }) => metadataOnly).length }
+    maxIdsPerCheck: Math.max(0, ...checks.map(({ ids }) => ids)), metadataOnlyChecks: checks.filter(({ metadataOnly }) => metadataOnly).length,
+    ...(measuredBodyReplies ? { maxBodyReplyBytes: Math.max(0, ...checks.map(({ replyBytes }) => replyBytes)) } : {}) }
 }
 
 function query(file, sql, ...bindings) {
@@ -117,10 +145,13 @@ async function verifyPublications(notes) {
   const work = publicationWork()
   const bundles = new Map(query(issuerFile, 'SELECT record_id, payload, signature FROM receiver_published_bundles WHERE issuer = ?', issuer)
     .map(({ record_id, payload, signature }) => [record_id, { payload, signature }]))
+  const acknowledgments = new Map(query(publicationFile, 'SELECT source_id, checkpoint_key FROM publication_acks')
+    .map(({ source_id, checkpoint_key }) => [source_id, checkpoint_key]))
   const expected = notes.map((note) => {
     const row = work.get(note.id)
     assert.ok(row?.record_id, 'A selected note has no published copy.')
     assert.equal(row.requested, row.completed)
+    assert.equal(acknowledgments.get(note.id), row.checkpoint_key)
     const bundle = verifyDerived(bundles.get(row.record_id), signing.publicKey)
     assert.equal(bundle?.issuer, issuer)
     assert.deepEqual({ id: bundle.record.id, path: bundle.record.path, title: bundle.record.title,
@@ -157,7 +188,7 @@ async function runBatchPhase() {
 
 async function runStaleCohort(notes, previousFloors) {
   const cohort = []
-  for (const [index, note] of notes.slice(0, 8).entries()) {
+  for (const [index, note] of notes.entries()) {
     cohort.push(await edit(note, `Third source revision for the stale-slice fixture, item ${index}.`))
   }
   const [stale, ...peers] = cohort
@@ -168,7 +199,7 @@ async function runStaleCohort(notes, previousFloors) {
   const { captureIds, edited } = race
   race = undefined
   assert.equal(edited?.revision, 4, 'The real source did not change between batch capture and verification.')
-  assert.ok(captureIds.length >= 2 && captureIds.length <= sliceSize)
+  assert.equal(captureIds.length, sliceSize)
   assert.ok(captureIds.includes(stale.id))
   assert.ok(captureIds.every((id) => cohort.some((note) => note.id === id)))
   assert.equal(raced.published, peers.length)
@@ -212,22 +243,37 @@ try {
     issuers: { [issuer]: signing.publicKey } })
   service = await openRevisionWitnessService(witness, { readToken, checkpointToken })
   reconciler = openPublicationReconciler({ file: publicationFile, source, receiver: createReceiver(),
-    createPublicationReceiver: createReceiver, ...(values.baseline ? {} : { batchPublications: true }), signing,
+    createPublicationReceiver: createReceiver, batchPublications: !values.baseline, filterSourceChanges: !values.baseline, signing,
     recordIds: notes.map(({ id }) => id), witnesses: [{ endpoint: `${service.endpoint}/checkpoint`, token: checkpointToken }] })
 
   const initial = await runBatchPhase()
   const initialFloors = await verifyPublications(notes)
   assert.ok(initialFloors.every(({ revision }) => revision === 1))
   const correctedNotes = []
-  for (const [index, note] of notes.entries()) correctedNotes.push(await edit(note, `Corrected synthetic Markdown for note ${index}.`))
+  for (const [index, note] of notes.entries()) {
+    correctedNotes.push(await edit(note, `Corrected synthetic Markdown for note ${index}.` + markdownPadding))
+  }
+  if (values['cap-four']) {
+    const remaining = 60_000 - Date.now() % 60_000
+    if (remaining <= 12_000) await delay(remaining + 250)
+  }
   phase = 'correction'
   const started = performance.now()
-  const correction = await runBatchPhase()
+  const correction = values['cap-four'] ? { first: await reconciler.run() } : await runBatchPhase()
   const elapsedMs = Math.round(performance.now() - started)
-  const correctionRequests = requestSummary('correction')
-  const correctedFloors = await verifyPublications(correctedNotes)
+  const correctionRequests = requestSummary('correction', Boolean(values['cap-four']))
+  const correctedWork = publicationWork()
+  const corrected = correctedNotes.filter(({ id }) => correctedWork.get(id).revision === 2)
+  const correctedIds = new Set(corrected.map(({ id }) => id))
+  const correctedFloors = await verifyPublications(corrected)
   assert.deepEqual(correctedFloors.map(({ record_id, revision }) => ({ record_id, revision })),
-    initialFloors.map(({ record_id }) => ({ record_id, revision: 2 })))
+    initialFloors.filter((_, index) => correctedIds.has(notes[index].id)).map(({ record_id }) => ({ record_id, revision: 2 })))
+  if (!values.baseline) {
+    assert.equal(correction.first.sourceComplete, true)
+    assert.equal(correctionRequests.feedRequests, 3)
+    assert.equal(correctionRequests.compactedFeedRequests, 3)
+    assert.equal(correctionRequests.announced, noteCount)
+  }
 
   let staleCohort
   let quiet
@@ -235,11 +281,22 @@ try {
     assert.equal(correctionRequests.revisionChecks, predecessorRevisionChecks)
     assert.equal(correctionRequests.singleIdChecks, predecessorRevisionChecks)
     assert.equal(correctionRequests.maxIdsPerCheck, 1)
+  } else if (values['cap-four']) {
+    assert.equal(correctionRequests.maxIdsPerCheck, 4)
+    assert.ok(correctionRequests.rateLimited > 0)
+    assert.equal(correctionRequests.requests - correctionRequests.rateLimited, sourceQuota)
+    assert.ok(corrected.length > 0 && corrected.length < noteCount)
+    assert.equal(correction.first.published, corrected.length)
+    assert.equal(correction.first.acknowledged, corrected.length)
+    assert.equal(correction.first.pendingPublications, noteCount - corrected.length)
+    const waiting = initialFloors.filter((_, index) => !correctedIds.has(notes[index].id))
+    assert.deepEqual(await witnessFloors(waiting.map(({ record_id }) => record_id)), waiting)
   } else {
-    assert.ok(correctionRequests.revisionChecks <= 96 && correctionRequests.revisionChecks > 0,
-      'Grouped publication exceeded the source revision-check budget.')
+    assert.equal(correctionRequests.revisionChecks, 16)
     assert.equal(correctionRequests.maxIdsPerCheck, sliceSize)
-    assert.ok(correctionRequests.singleIdChecks < correctionRequests.revisionChecks)
+    assert.equal(correctionRequests.singleIdChecks, 0)
+    assert.ok(correctionRequests.requests <= sourceQuota)
+    assert.equal(corrected.length, noteCount)
     staleCohort = await runStaleCohort(correctedNotes, correctedFloors)
     phase = 'quiet'
     const result = await reconciler.run()
@@ -253,7 +310,8 @@ try {
   }
 
   const evidence = { passed: true, scope: 'Disposable native Worker and SQLite witness, synthetic Markdown',
-    baseline: Boolean(values.baseline), notes: noteCount, initial, correction, elapsedMs,
+    baseline: Boolean(values.baseline), capFour: Boolean(values['cap-four']), notes: noteCount, sourceQuota, initial, correction, elapsedMs,
+    maxCorrectionMarkdownBytes: Math.max(...correctedNotes.map(({ markdown }) => Buffer.byteLength(markdown))),
     initialRequests: requestSummary('initial'), correctionRequests,
     comparedToPredecessorRevisionChecks: predecessorRevisionChecks, verifiedCorrectionFloors: correctedFloors.length,
     ...(staleCohort ? { staleCohort, quiet } : {}) }

@@ -21,7 +21,7 @@ const requestLimit = 30
 const quotaWindowMs = 60_000
 const hostTimeoutMs = 30_000
 const quotaWindowMarginMs = 500
-const unavailable = Array.from({ length: 160 }, (_, index) => '00000000-0000-4000-8000-' + index.toString(16).padStart(12, '0'))
+const unavailable = Array.from({ length: 640 }, (_, index) => '00000000-0000-4000-8000-' + index.toString(16).padStart(12, '0'))
 const issuer = 'publication-fairness-trial'
 const signing = generateKeyPairSync('ed25519')
 const witnessKeys = generateKeyPairSync('ed25519')
@@ -65,6 +65,8 @@ function readDatabase(file, read) {
 function queueSnapshot() {
   return readDatabase(publicationFile, (db) => ({
     feed: db.prepare('SELECT * FROM publication_feed').all(),
+    groups: db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'publication_feed_groups'").get()
+      ? db.prepare('SELECT * FROM publication_feed_groups ORDER BY record_ids').all() : [],
     work: db.prepare('SELECT * FROM publication_work ORDER BY source_id').all(),
   }))
 }
@@ -94,9 +96,10 @@ function openFreshQuotaBucket(address) {
 function wireSummary(name, healthyIds) {
   const captured = requests.get(name) ?? []
   assert.ok(captured.every(({ status }) => status === 200 || status === 429))
+  const checks = captured.filter(({ tool }) => tool === 'check_memory_revisions')
   return { calls: captured.length, quotaResponses: captured.filter(({ status }) => status === 429).length,
-    healthyChecks: captured.filter(({ tool, ids }) => tool === 'check_memory_revisions' &&
-      ids.some((id) => healthyIds.has(id))).length }
+    maxCheckedIds: Math.max(0, ...checks.map(({ ids }) => ids.length)),
+    healthyChecks: checks.filter(({ ids }) => ids.some((id) => healthyIds.has(id))).length }
 }
 
 async function runHost(name) {
@@ -315,6 +318,11 @@ try {
   const first = await runHost('initial')
   const beforePause = queueSnapshot()
   const firstWire = wireSummary('initial', healthyIds)
+  const sourceGroups = beforePause.groups.filter(({ initialized }) => initialized).map(({ record_ids }) => JSON.parse(record_ids))
+  if (sourceGroups.length) {
+    assert.deepEqual(sourceGroups.map(({ length }) => length), [256, 256, 130])
+    assert.deepEqual(sourceGroups.flat(), [...unavailable, ...healthyIds].sort())
+  }
   assert.equal(first.published, 0)
   assert.equal(first.acknowledged, 0)
   assert.equal(first.pendingPublications, unavailable.length + notes.length)
@@ -360,6 +368,7 @@ try {
   const restored = await restoreEarlierNote()
   const evidence = { passed: true, scope: 'Disposable Worker source quota, fresh native issuer processes and signed SQLite witness',
     requestLimit, unavailable: unavailable.length, healthy: notes.length, quotaHintSeconds: 60,
+    sourceGroupSizes: sourceGroups.map(({ length }) => length),
     freshQuotaBuckets: 3 + restored.windows, expiry: 'Reset only the source retry deadline and used a fresh isolated quota bucket.',
     freshHostProcesses: 5 + restored.windows, rotatedRows,
     queueUnchangedWhilePaused: true, first, paused, resumed, firstWire, pausedWire, resumedWire, witnessRevisions, correction, restored }
