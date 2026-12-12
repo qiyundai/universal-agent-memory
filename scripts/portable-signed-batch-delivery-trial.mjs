@@ -1,0 +1,359 @@
+import assert from 'node:assert/strict'
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
+import { once } from 'node:events'
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { issuerFingerprint } from './portable-attestations.mjs'
+import { signRevisionCheckpoint, verifyRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
+import { PortableRevisionWitness } from './portable-revision-witness.mjs'
+import { openPublicationReconciler } from './portable-signed-reconcile.mjs'
+import { openRevisionWitnessService } from './portable-signed-service.mjs'
+
+const issuer = 'batch-delivery-fixture'
+const signing = { issuer, ...generateKeyPairSync('ed25519') }
+const issuerKey = issuerFingerprint(signing.publicKey)
+const digest = (value) => createHash('sha256').update(value).digest('hex')
+const keyOf = ({ payload, signature }) => digest(payload + '.' + signature)
+const token = () => randomBytes(32).toString('base64url')
+const resources = []
+
+await mkdir('.generated', { recursive: true })
+const directory = await mkdtemp(resolve('.generated/portable-signed-batch-delivery-'))
+
+function job(sourceId, recordId, revision) {
+  const row = { record_id: recordId, revision, commitment: digest(`${recordId}@${revision}`) }
+  const checkpoint = signRevisionCheckpoint({ issuer, records: [row] }, signing.privateKey)
+  return { sourceId, row, checkpoint, key: keyOf(checkpoint) }
+}
+
+function fixtureJobs(name, count) {
+  return Array.from({ length: count }, (_, index) => {
+    const suffix = String(index).padStart(4, '0')
+    return job(`${name}-source-${suffix}`, `derived:${name}-${suffix}`, 3)
+  })
+}
+
+function verifiedRows(envelope) {
+  const proof = verifyRevisionCheckpoint(envelope, signing.publicKey)
+  assert.equal(proof?.issuer, issuer)
+  assert.equal(proof.issuer_key, issuerKey)
+  return proof.records
+}
+
+function witnessRows(envelope, publicKey, { nonce, record_ids }) {
+  const proof = verifyRevisionWitness(envelope, publicKey)
+  assert.equal(proof?.version, 2)
+  assert.equal(proof.issuer, issuer)
+  assert.equal(proof.issuer_key, issuerKey)
+  assert.equal(proof.nonce, nonce)
+  assert.deepEqual(proof.records.map(({ record_id }) => record_id), record_ids)
+  return proof.records
+}
+
+const batchRows = (jobs) => jobs.map(({ row }) => row)
+const expectedWitnessRows = (jobs) => batchRows(jobs).map((row) => ({ ...row, conflict: false }))
+
+async function post(endpoint, credential, wire) {
+  return fetch(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(4_000),
+    headers: { Authorization: `Bearer ${credential}`, 'Content-Type': 'application/json' }, body: wire })
+}
+
+async function readBody(request) {
+  let size = 0
+  const chunks = []
+  for await (const chunk of request) {
+    size += chunk.length
+    if (size > 256 * 1024) throw new RangeError('The trial proxy request is too large.')
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks, size).toString('utf8')
+}
+
+async function openWitness(name, { previous = [], lost = false, beforeDelivery, afterDelivery } = {}) {
+  const keys = generateKeyPairSync('ed25519')
+  const openStore = (file) => new PortableRevisionWitness({ file: join(directory, file), privateKey: keys.privateKey,
+    issuers: { [issuer]: signing.publicKey } })
+  const saved = openStore(`${name}.sqlite`)
+  for (const { checkpoint } of previous) assert.equal(saved.accept(checkpoint), 1)
+  const store = lost ? openStore(`${name}-replacement.sqlite`) : saved
+  const writer = token()
+  const reader = token()
+  const service = await openRevisionWitnessService(store, { readToken: reader, checkpointToken: writer })
+  resources.push(service)
+  const deliveries = []
+  const audits = []
+  const errors = []
+
+  async function forward(request, response) {
+    const path = request.url
+    const credential = path === '/checkpoint' ? writer : reader
+    if (request.method !== 'POST' || !['/checkpoint', '/check'].includes(path) ||
+      request.headers.authorization !== `Bearer ${credential}`) {
+      response.writeHead(401).end()
+      return
+    }
+    const wire = await readBody(request)
+    const input = JSON.parse(wire)
+    const delivery = path === '/checkpoint' ? { wire, rows: verifiedRows(input) } : undefined
+    if (delivery) {
+      deliveries.push(delivery)
+      await beforeDelivery?.(delivery)
+    }
+    const reply = await post(new URL(path, service.endpoint), credential, wire)
+    assert.equal(reply.status, 200)
+    const output = await reply.json()
+    let body = output
+    if (delivery) {
+      assert.equal(Number.isSafeInteger(output.accepted), true)
+      delivery.witnessAccepted = output.accepted
+      if (afterDelivery) body = await afterDelivery(delivery, output)
+    } else {
+      audits.push(witnessRows(output, keys.publicKey, input))
+    }
+    if (body === null) response.destroy()
+    else response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body))
+  }
+
+  const server = createServer((request, response) => {
+    void forward(request, response).catch((error) => {
+      errors.push(error)
+      if (!response.destroyed && !response.headersSent) response.writeHead(502).end()
+    })
+  })
+  await once(server.listen(0, '127.0.0.1'), 'listening')
+  resources.push({ close: () => new Promise((resolveClose, reject) => {
+    server.close((error) => error ? reject(error) : resolveClose())
+    server.closeAllConnections()
+  }) })
+  const origin = `http://127.0.0.1:${server.address().port}`
+  return { deliveries, audits, errors, config: { endpoint: `${origin}/checkpoint`, token: writer,
+    audit: { endpoint: `${origin}/check`, token: reader, publicKey: keys.publicKey } }, async check(jobs) {
+    const input = { issuer, issuer_key: issuerKey, nonce: randomBytes(16).toString('hex'), record_ids: batchRows(jobs).map(({ record_id }) => record_id) }
+    const reply = await post(new URL('/check', service.endpoint), reader, JSON.stringify(input))
+    assert.equal(reply.status, 200)
+    return witnessRows(await reply.json(), keys.publicKey, input)
+  } }
+}
+
+function inspectState(file, action) {
+  const db = new DatabaseSync(file)
+  try {
+    db.exec('PRAGMA busy_timeout = 3000')
+    return action(db)
+  } finally {
+    db.close()
+  }
+}
+
+function replaceWork(db, { sourceId, row, checkpoint, key }) {
+  assert.deepEqual(verifiedRows(checkpoint), [row])
+  assert.equal(db.prepare(`UPDATE publication_work SET completed = requested, record_id = ?, revision = ?,
+    checkpoint_key = ?, payload = ?, signature = ? WHERE source_id = ?`)
+    .run(row.record_id, row.revision, key, checkpoint.payload, checkpoint.signature, sourceId).changes, 1)
+}
+
+function acknowledgments(file, target) {
+  return inspectState(file, (db) => new Map(db.prepare(`SELECT source_id, checkpoint_key FROM publication_acks
+    WHERE witness_key = ? ORDER BY source_id`).all(digest(target.config.endpoint)).map(({ source_id, checkpoint_key }) => [source_id, checkpoint_key])))
+}
+
+function persistedBatch(file, target) {
+  const row = inspectState(file, (db) => db.prepare(`SELECT payload, signature FROM publication_delivery_batches
+    WHERE witness_key = ?`).get(digest(target.config.endpoint)))
+  return row && JSON.stringify({ payload: row.payload, signature: row.signature })
+}
+
+async function seededState(name, jobs, targets, { legacyAcknowledgments = false } = {}) {
+  const file = join(directory, `${name}-publication.sqlite`)
+  const options = { file, source: { endpoint: 'http://127.0.0.1:1/mcp', spaceId: 'synthetic-batch-source' }, signing,
+    recordIds: jobs.map(({ sourceId }) => sourceId), witnessAuditIntervalMs: 60_000, receiver: {
+      async readSourceChanges() { return { changes: [], cursor: null, through: null, has_more: false } },
+      async copyPublishedMarkdown() { assert.fail('A quiet source attempted to publish during the delivery trial.') },
+    } }
+  await openPublicationReconciler({ ...options, witnesses: targets.map(({ config: { endpoint, token } }) => ({ endpoint, token })) }).close()
+  inspectState(file, (db) => {
+    db.exec('BEGIN IMMEDIATE')
+    db.exec('UPDATE publication_feed SET initialized = 1')
+    const acknowledge = db.prepare('INSERT INTO publication_acks (source_id, witness_key, checkpoint_key) VALUES (?, ?, ?)')
+    for (const item of jobs) {
+      replaceWork(db, item)
+      if (legacyAcknowledgments) for (const { config } of targets) acknowledge.run(item.sourceId, digest(config.endpoint), item.key)
+    }
+    db.exec('COMMIT')
+    if (legacyAcknowledgments) {
+      db.exec(`DROP INDEX publication_ack_due; ALTER TABLE publication_acks DROP COLUMN audit_due;
+        ALTER TABLE publication_acks DROP COLUMN audit_claim; DROP TABLE publication_auditors`)
+      assert.deepEqual(db.prepare('PRAGMA table_info(publication_acks)').all().map(({ name }) => name),
+        ['source_id', 'witness_key', 'checkpoint_key'])
+    }
+  })
+  return { file, open() {
+    const reconciler = openPublicationReconciler({ ...options, witnesses: targets.map(({ config }) => config) })
+    resources.push(reconciler)
+    return reconciler
+  } }
+}
+
+async function runScaling() {
+  const jobs = fixtureJobs('scale', 205)
+  const restored = await openWitness('scale-lost', { previous: jobs, lost: true })
+  const healthy = await openWitness('scale-healthy', { previous: jobs })
+  const targets = [restored, healthy]
+  const state = await seededState('scale', jobs, targets, { legacyAcknowledgments: true })
+  for (const target of targets) assert.equal(acknowledgments(state.file, target).size, jobs.length)
+  let reconciler = state.open()
+  const cycles = [await reconciler.run()]
+  await reconciler.close()
+  reconciler = state.open()
+  for (let cycle = 1; cycle < 8 && (restored.deliveries.flatMap(({ rows }) => rows).length < jobs.length ||
+    targets.some(({ audits }) => audits.flat().length < jobs.length)); cycle++) cycles.push(await reconciler.run())
+  const quiet = await reconciler.run()
+  await reconciler.close()
+  for (const target of targets) {
+    assert.deepEqual(target.errors, [])
+    assert.deepEqual(target.audits.map(({ length }) => length), [100, 100, 5])
+    assert.deepEqual(acknowledgments(state.file, target), new Map(jobs.map(({ sourceId, key }) => [sourceId, key])))
+  }
+  assert.deepEqual(restored.audits.flat().map(({ revision }) => revision), Array(jobs.length).fill(null))
+  assert.deepEqual(healthy.audits.flat(), expectedWitnessRows(jobs))
+  assert.deepEqual(restored.deliveries.map(({ rows }) => rows.length), [100, 100, 5])
+  assert.deepEqual(restored.deliveries.flatMap(({ rows }) => rows), batchRows(jobs))
+  assert.deepEqual(restored.deliveries.map(({ witnessAccepted }) => witnessAccepted), [100, 100, 5])
+  assert.equal(healthy.deliveries.length, 0)
+  for (let offset = 0; offset < jobs.length; offset += 100) {
+    const slice = jobs.slice(offset, offset + 100)
+    assert.deepEqual(await restored.check(slice), expectedWitnessRows(slice))
+  }
+  const published = cycles.reduce((sum, { published }) => sum + published, 0)
+  assert.equal(published, 0)
+  assert.equal(quiet.pendingDeliveries, 0)
+  assert.equal(quiet.auditRequests, 0)
+  return { records: jobs.length, migratedAcknowledgments: jobs.length * targets.length,
+    readBatches: targets.map(({ audits }) => audits.map(({ length }) => length)),
+    deliveryBatches: restored.deliveries.map(({ rows }) => rows.length), healthyPosts: healthy.deliveries.length, published }
+}
+
+async function bounded(promise, message) {
+  let timeout
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(new Error(message)), 3000)
+    })])
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+async function runLostAckRace() {
+  const jobs = fixtureJobs('race', 3)
+  const [older, ...unchanged] = jobs
+  const newer = job(older.sourceId, older.row.record_id, older.row.revision + 1)
+  const held = Promise.withResolvers()
+  const releaseOld = Promise.withResolvers()
+  const enteredNew = Promise.withResolvers()
+  const releaseNew = Promise.withResolvers()
+  let drop = true
+  const witness = await openWitness('race-witness', {
+    async beforeDelivery(delivery) {
+      if (!delivery.rows.some(({ revision }) => revision === newer.row.revision)) return
+      enteredNew.resolve(delivery)
+      await releaseNew.promise
+    },
+    async afterDelivery(delivery, acknowledgment) {
+      if (drop) return null
+      if (!delivery.rows.some(({ revision }) => revision === newer.row.revision)) {
+        held.resolve(delivery)
+        await releaseOld.promise
+      }
+      return acknowledgment
+    },
+  })
+  const state = await seededState('race', jobs, [witness])
+  try {
+    const first = state.open()
+    const dropped = await first.run()
+    await first.close()
+    assert.equal(dropped.pendingDeliveries, jobs.length)
+    assert.equal(acknowledgments(state.file, witness).size, 0)
+    const [sent] = witness.deliveries
+    assert.equal(witness.deliveries.length, 1)
+    assert.equal(sent.witnessAccepted, jobs.length)
+    assert.equal(persistedBatch(state.file, witness), sent.wire)
+    assert.deepEqual(await witness.check(jobs), expectedWitnessRows(jobs))
+
+    drop = false
+    const reopened = state.open()
+    let run = reopened.run()
+    const replay = await bounded(Promise.race([held.promise, run.then(() => {
+      assert.fail('The reconciler returned before retrying the persisted batch.')
+    })]), 'The witness did not receive the retry.')
+    assert.equal(replay.wire, sent.wire)
+    assert.equal(replay.witnessAccepted, 0)
+
+    inspectState(state.file, (db) => {
+      db.exec('BEGIN IMMEDIATE')
+      replaceWork(db, newer)
+      db.prepare('DELETE FROM publication_acks WHERE source_id = ?').run(newer.sourceId)
+      db.exec('COMMIT')
+    })
+    releaseOld.resolve()
+    let newDelivery = await bounded(Promise.race([enteredNew.promise, run.then(() => undefined)]), 'The older acknowledgment stayed blocked.')
+    if (!newDelivery) {
+      run = reopened.run()
+      newDelivery = await bounded(Promise.race([enteredNew.promise, run.then(() => {
+        assert.fail('The reconciler returned before delivering the newer checkpoint.')
+      })]), 'The witness did not receive the newer checkpoint.')
+    }
+    assert.deepEqual(newDelivery.rows, [newer.row])
+    assert.deepEqual(acknowledgments(state.file, witness), new Map(unchanged.map(({ sourceId, key }) => [sourceId, key])))
+    assert.deepEqual(await witness.check([older]), expectedWitnessRows([older]))
+    releaseNew.resolve()
+    assert.equal((await run).pendingDeliveries, 0)
+    assert.deepEqual(acknowledgments(state.file, witness), new Map([newer, ...unchanged].map(({ sourceId, key }) => [sourceId, key])))
+    assert.deepEqual(await witness.check([newer, ...unchanged]), expectedWitnessRows([newer, ...unchanged]))
+    assert.equal(witness.deliveries.length, 3)
+    assert.deepEqual(witness.errors, [])
+    return { originalBatch: jobs.length, commitBeforeDroppedResponse: sent.witnessAccepted, identicalRetry: true,
+      retryAccepted: replay.witnessAccepted, acknowledgedUnchangedMembersBeforeNewResponse: unchanged.length,
+      oldAcknowledgmentCoveredNewMember: false, separateNewerRevision: newer.row.revision, newerAccepted: newDelivery.witnessAccepted }
+  } finally {
+    releaseOld.resolve()
+    releaseNew.resolve()
+  }
+}
+
+async function runExcessiveAck() {
+  const jobs = fixtureJobs('invalid-ack', 2)
+  let exaggerate = true
+  const witness = await openWitness('invalid-ack-witness', {
+    afterDelivery({ rows }, acknowledgment) { return exaggerate ? { accepted: rows.length + 1 } : acknowledgment },
+  })
+  const state = await seededState('invalid-ack', jobs, [witness])
+  const reconciler = state.open()
+  assert.equal((await reconciler.run()).pendingDeliveries, jobs.length)
+  assert.equal(acknowledgments(state.file, witness).size, 0)
+  assert.equal(witness.deliveries.length, 1)
+  exaggerate = false
+  assert.equal((await reconciler.run()).pendingDeliveries, 0)
+  assert.equal(witness.deliveries.length, 2)
+  assert.equal(witness.deliveries[0].wire, witness.deliveries[1].wire)
+  assert.equal(witness.deliveries[1].witnessAccepted, 0)
+  assert.deepEqual(await witness.check(jobs), expectedWitnessRows(jobs))
+  assert.deepEqual(witness.errors, [])
+  return { batchSize: jobs.length, excessiveAcceptedCount: jobs.length + 1, rejected: true, retryAccepted: 0 }
+}
+
+try {
+  const scaling = await runScaling()
+  const lostAcknowledgment = await runLostAckRace()
+  const invalidAcknowledgment = await runExcessiveAck()
+  const evidence = { passed: true, scope: 'Synthetic signed publication work and real loopback SQLite witnesses',
+    scaling, lostAcknowledgment, invalidAcknowledgment }
+  const file = join(directory, 'evidence.json')
+  await writeFile(file, JSON.stringify(evidence, null, 2) + '\n')
+  console.log(JSON.stringify({ evidence: file, ...evidence }))
+} finally {
+  for (const resource of resources.reverse()) await resource.close()
+}

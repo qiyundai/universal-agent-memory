@@ -3,13 +3,15 @@ import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { issuerFingerprint } from './portable-attestations.mjs'
-import { verifyRevisionCheckpoint } from './portable-revision-proof.mjs'
+import { signRevisionCheckpoint, verifyRevisionCheckpoint } from './portable-revision-proof.mjs'
 import { publishPortableNote } from './portable-signed-publisher.mjs'
 import { readWitnessAudit } from './portable-witness-audit.mjs'
 import { writeTransaction } from './portable-witness-state.mjs'
 
 const maxPages = 8
 const maxAuditRecords = 100
+const maxDeliveryRecords = 100
+const maxDeliveryBatches = 8
 const auditLeaseMs = 10_000
 const maxAcknowledgmentBytes = 4096
 const deliveryTimeout = 5_000
@@ -48,6 +50,13 @@ const schema = `
     witness_key TEXT PRIMARY KEY,
     audit_key TEXT NOT NULL
   ) STRICT, WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS publication_delivery_batches (
+    witness_key TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    members TEXT NOT NULL CHECK(json_valid(members))
+  ) STRICT, WITHOUT ROWID;
 `
 
 const enqueueRecords = `INSERT INTO publication_work (source_id, requested)
@@ -56,7 +65,7 @@ const enqueueRecords = `INSERT INTO publication_work (source_id, requested)
 const selectedRecords = 'source_id IN (SELECT value FROM json_each(?))'
 const pendingPublications = `SELECT source_id, requested FROM publication_work
   WHERE ${selectedRecords} AND requested > completed ORDER BY source_id`
-const pendingDeliveries = `SELECT source_id, checkpoint_key, payload, signature FROM publication_work
+const pendingDeliveries = `SELECT source_id, record_id, revision, checkpoint_key, payload, signature FROM publication_work
   WHERE ${selectedRecords} AND checkpoint_key IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM publication_acks a WHERE a.source_id = publication_work.source_id
       AND a.witness_key = ? AND a.checkpoint_key = publication_work.checkpoint_key
@@ -170,6 +179,11 @@ function openState(file, { binding, selected, selection, targets }) {
       db.prepare(`INSERT INTO publication_feed (singleton, binding, selection) VALUES (1, ?, ?)
         ON CONFLICT(singleton) DO UPDATE SET selection = excluded.selection, sequence = sequence + 1`).run(binding, selection)
       db.prepare(enqueueRecords).run(selected)
+      db.prepare(`DELETE FROM publication_delivery_batches WHERE EXISTS (
+        SELECT 1 FROM json_each(members) member WHERE NOT EXISTS (
+          SELECT 1 FROM json_each(?) chosen WHERE chosen.value = json_extract(member.value, '$.source_id')
+        )
+      )`).run(selected)
     })
     return db
   } catch (error) {
@@ -186,7 +200,7 @@ async function readPage(receiver, options) {
   }
 }
 
-async function readAcknowledgment(response) {
+async function readAcknowledgment(response, batchSize) {
   if (response.status !== 200 || response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json' ||
     Number(response.headers.get('content-length')) > maxAcknowledgmentBytes || !response.body) {
     await response.body?.cancel()
@@ -200,16 +214,17 @@ async function readAcknowledgment(response) {
     chunks.push(chunk)
   }
   const value = JSON.parse(utf8.decode(Buffer.concat(chunks, size)))
-  return value && Object.keys(value).length === 1 && (Object.is(value.accepted, 0) || value.accepted === 1)
+  return value && Object.keys(value).length === 1 && Number.isSafeInteger(value.accepted) &&
+    !Object.is(value.accepted, -0) && value.accepted >= 0 && value.accepted <= batchSize
 }
 
-async function deliverCheckpoint({ url, token }, { payload, signature }, signal) {
+async function deliverCheckpoint({ url, token }, { payload, signature, members }, signal) {
   try {
     const response = await fetch(url, { method: 'POST', redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(deliveryTimeout)]),
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ payload, signature }) })
-    return await readAcknowledgment(response)
+    return await readAcknowledgment(response, members.length)
   } catch {
     return false
   }
@@ -356,16 +371,63 @@ export function openPublicationReconciler({ file, source, receiver, signing, rec
       retentionLosses: completeAudit(target, reserved, signal.aborted ? undefined : proof) }
   }
 
-  function acknowledge(target, delivery) {
+  function signDelivery(rows) {
+    for (let size = rows.length; size > 1; size = Math.floor(size / 2)) {
+      const batch = rows.slice(0, size)
+      try {
+        const envelope = signRevisionCheckpoint({ issuer: issuing.issuer, records: batch.map(({ record }) => record) }, privateKey)
+        return { ...envelope, members: batch.map(({ member }) => member) }
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error
+      }
+    }
+    const [{ envelope, member }] = rows
+    return { ...envelope, members: [member] }
+  }
+
+  function reserveDelivery(target) {
     return writeTransaction(db, () => {
       scope()
+      const staged = db.prepare(`SELECT batch_id, payload, signature, members FROM publication_delivery_batches
+        WHERE witness_key = ?`).get(target.key)
+      if (staged) return { ...staged, members: JSON.parse(staged.members) }
+
+      const rows = []
+      const ids = new Set()
+      for (const entry of db.prepare(pendingDeliveries).iterate(selected, target.key)) {
+        const { source_id, record_id, revision, checkpoint_key, payload, signature } = entry
+        const envelope = { payload, signature }
+        const proof = verifyRevisionCheckpoint(envelope, publicKey)
+        const [record] = proof?.records ?? []
+        if (proof?.version !== 2 || proof.issuer !== issuing.issuer || proof.records.length !== 1 ||
+          record.record_id !== record_id || record.revision !== revision || !record.commitment || ids.has(record_id) ||
+          sha256(`${payload}.${signature}`) !== checkpoint_key) continue
+        rows.push({ envelope, record, member: { source_id, checkpoint_key } })
+        ids.add(record_id)
+        if (rows.length === maxDeliveryRecords) break
+      }
+      if (!rows.length) return undefined
+      const batch = { batch_id: randomUUID(), ...signDelivery(rows) }
+      db.prepare('INSERT INTO publication_delivery_batches VALUES (?, ?, ?, ?, ?)')
+        .run(target.key, batch.batch_id, batch.payload, batch.signature, JSON.stringify(batch.members))
+      return batch
+    })
+  }
+
+  function acknowledge(target, batch) {
+    return writeTransaction(db, () => {
+      scope()
+      const completed = db.prepare('DELETE FROM publication_delivery_batches WHERE witness_key = ? AND batch_id = ?')
+        .run(target.key, batch.batch_id)
+      if (!completed.changes) return 0
       const auditDue = hasAuditPin(target) ? Date.now() + witnessAuditIntervalMs : 0
-      return db.prepare(`INSERT INTO publication_acks (source_id, witness_key, checkpoint_key, audit_due)
+      const save = db.prepare(`INSERT INTO publication_acks (source_id, witness_key, checkpoint_key, audit_due)
         SELECT source_id, ?, checkpoint_key, ? FROM publication_work WHERE source_id = ? AND checkpoint_key = ?
         ON CONFLICT(source_id, witness_key) DO UPDATE SET checkpoint_key = excluded.checkpoint_key,
           audit_due = excluded.audit_due, audit_claim = NULL
         WHERE checkpoint_key <> excluded.checkpoint_key OR audit_claim IS NOT NULL`)
-        .run(target.key, auditDue, delivery.source_id, delivery.checkpoint_key).changes
+      return batch.members.reduce((count, { source_id, checkpoint_key }) =>
+        count + save.run(target.key, auditDue, source_id, checkpoint_key).changes, 0)
     })
   }
 
@@ -373,10 +435,10 @@ export function openPublicationReconciler({ file, source, receiver, signing, rec
     const counts = await Promise.allSettled(targets.map(async (target) => {
       const audited = await auditPending(target, signal)
       let acknowledged = 0
-      for (const delivery of db.prepare(pendingDeliveries).all(selected, target.key)) {
-        if (signal.aborted) break
-        scope()
-        if (await deliverCheckpoint(target, delivery, signal)) acknowledged += acknowledge(target, delivery)
+      for (let attempt = 0; attempt < maxDeliveryBatches && !signal.aborted; attempt++) {
+        const batch = reserveDelivery(target)
+        if (!batch || !await deliverCheckpoint(target, batch, signal)) break
+        acknowledged += acknowledge(target, batch)
       }
       return { ...audited, acknowledged }
     }))
