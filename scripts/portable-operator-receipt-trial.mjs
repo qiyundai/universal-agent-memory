@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 const execute = promisify(execFile)
 const python = process.platform === 'win32' ? 'python' : 'python3'
 
-export async function openOperatorReceiptTrial({ cwd, kit, tls, pins: sourcePins, services, bearerEnvironment,
+export async function openOperatorReceiptTrial({ cwd, kit, tls, pins: sourcePins, initial, services, bearerEnvironment,
   inheritedEnvironment, assertPublic }) {
   await mkdir(cwd)
   const root = kit ? pathToFileURL(kit + '/') : new URL('./portable-operator-receipt-kit/', import.meta.url)
@@ -21,11 +21,6 @@ export async function openOperatorReceiptTrial({ cwd, kit, tls, pins: sourcePins
   const pins = { ...sourcePins, operator: key.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url'),
     instance: randomBytes(16).toString('hex'), challenges: Array.from({ length: 3 }, () => randomBytes(16).toString('hex')) }
   assertPublic(JSON.stringify(pins))
-  await Promise.all([
-    writeFile(join(cwd, 'pins.json'), JSON.stringify(pins)),
-    writeFile(join(cwd, 'services.json'), JSON.stringify(services))
-  ])
-
   const packet = { fixture: 'Next.js corrected Markdown through HTTPS', receipts: [] }
   const remembered = []
   let initialObservation
@@ -61,6 +56,18 @@ export async function openOperatorReceiptTrial({ cwd, kit, tls, pins: sourcePins
     return run(args, { reject, env: { ...environment, ...Object.fromEntries(refused) } })
   }
 
+  const identity = { issuer: sourcePins.issuer, issuer_name: sourcePins.issuer_name, record_id: sourcePins.record_id,
+    revision: initial.revision }
+  await Promise.all([
+    writeFile(join(cwd, 'identity.json'), JSON.stringify(identity)),
+    writeFile(join(cwd, 'original.json'), JSON.stringify(initial.bundle))
+  ])
+  const inspected = await run(['receipt.py', '--openssl', tls.openssl, 'inspect', 'identity.json', 'original.json'])
+  assert.equal(inspected.record_id, identity.record_id)
+  assert.equal(inspected.revision, identity.revision)
+  assert.match(inspected.initial_commitment, /^[0-9a-f]{64}$/u)
+  pins.initial_commitment = inspected.initial_commitment
+  await writeFile(join(cwd, 'services.json'), JSON.stringify(services))
   await writeFile(privateFile, privateKey, { mode: 0o600 })
   return {
     async capture({ recall, staleRecall, applicability, bundle, sourceRevision, commitment }) {
@@ -74,6 +81,7 @@ export async function openOperatorReceiptTrial({ cwd, kit, tls, pins: sourcePins
         stale_recall: staleRecall, recall: index === 1 ? { ...recall, records: [projected] } : recall, applicability }
       if (index === 0) {
         initialObservation = observation
+        await writeFile(join(cwd, 'pins.json'), JSON.stringify(pins))
         await capture(observation, { trusted: false, reject: 'SSLCertVerificationError' })
         const badRecall = { ...recall, records: [{ ...current, markdown: current.markdown + '\nWrong recall.' }] }
         await capture({ ...observation, recall: badRecall }, { reject: 'recall does not match the issuer-signed record' })
@@ -103,7 +111,7 @@ export async function openOperatorReceiptTrial({ cwd, kit, tls, pins: sourcePins
       await run([...args, 'altered.json'], { reject: 'operator receipt does not bind these signed proofs' })
       await rm(join(cwd, 'observation.json'))
       await rm(join(cwd, 'altered.json'))
-      return { ...verified, extractedKit: true, rejectedUntrustedTls: true, rejectedIncorrectRecall: true,
+      return { ...verified, extractedKit: true, originalInspected: true, rejectedUntrustedTls: true, rejectedIncorrectRecall: true,
         rejectedFalseWithholding: true, rejectedInsufficientWitnesses: true, rejectedLateCapture: true,
         rejectedAlteredReceipt: true }
     },

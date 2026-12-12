@@ -135,6 +135,22 @@ def issuer_record(bundle):
     return record, source, sha(compact(committed))
 
 
+def inspect_original(identity, envelope, openssl):
+    identity = shape(identity, ("issuer", "issuer_name", "record_id", "revision"))
+    require(all(type(identity[field]) is str and identity[field] for field in ("issuer_name", "record_id")) and
+            is_revision(identity["revision"]), "invalid original identity")
+    bundle = verify(envelope, identity["issuer"], issuer_domain, openssl)
+    record, source, commitment = issuer_record(bundle)
+    require(bundle["issuer"] == identity["issuer_name"] and record["id"] == identity["record_id"],
+            "unexpected original issuer or copy")
+    require(record["revision"] == identity["revision"], "unexpected original revision")
+    require(all(type(source[field]) is str and source[field] for field in ("endpoint", "space_id", "record_id")),
+            "invalid original source identity")
+    return {"record_id": record["id"], "revision": record["revision"],
+            "source": {field: source[field] for field in ("space_id", "record_id", "revision")},
+            "initial_commitment": commitment, "markdown_sha256": sha(record["markdown"].encode("utf-8"))}
+
+
 def trusted(pins):
     required = ("issuer", "operator", "witnesses", "min_approval", "challenges",
                 "receiver_sha256", "instance", "issuer_name", "record_id", "initial_commitment")
@@ -263,8 +279,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--openssl", default="openssl")
     subparsers = parser.add_subparsers(dest="operation", required=True)
+    inspect_cli = subparsers.add_parser("inspect")
     verify_cli = subparsers.add_parser("verify")
     sign_cli = subparsers.add_parser("sign")
+    inspect_cli.add_argument("identity", type=Path)
+    inspect_cli.add_argument("bundle", type=Path)
     verify_cli.add_argument("pins", type=Path)
     verify_cli.add_argument("packet", type=Path)
     sign_cli.add_argument("pins", type=Path)
@@ -272,11 +291,13 @@ def main():
     sign_cli.add_argument("operator_key", type=Path)
     args = parser.parse_args()
     try:
-        pins = file_json(args.pins)
-        if args.operation == "verify":
-            print(json.dumps(validate(pins, file_json(args.packet), args.openssl), separators=(",", ":")))
+        if args.operation == "inspect":
+            result = inspect_original(file_json(args.identity), file_json(args.bundle), args.openssl)
+        elif args.operation == "verify":
+            result = validate(file_json(args.pins), file_json(args.packet), args.openssl)
         else:
-            print(json.dumps(sign_receipt(pins, file_json(args.captured_stage), args.operator_key, args.openssl), separators=(",", ":")))
+            result = sign_receipt(file_json(args.pins), file_json(args.captured_stage), args.operator_key, args.openssl)
+        print(json.dumps(result, separators=(",", ":")))
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, subprocess.SubprocessError) as error:
         print('{"accepted":false}')
         print(error if isinstance(error, ReceiptError) else type(error).__name__, file=sys.stderr)

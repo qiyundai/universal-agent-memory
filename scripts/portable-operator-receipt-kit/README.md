@@ -15,6 +15,14 @@ Use one test note with a single stable source. Import the original once. Edit th
 
 Prepare pins.json independently from the packet. Use the synthetic pins file as the schema. Accept the issuer key, receiver operator key and ordered witness keys through their existing trust channels. Set the minimum witness approvals to the agreed policy. Record the authorized copy ID, the original commitment you accepted during import, a stable opaque store identifier and the SHA-256 of its receiver build. Have the verifier issue one unique random 16-byte lowercase hexadecimal challenge before each observation. Public keys are unpadded Base64URL-encoded Ed25519 SPKI DER. Your receipt private key stays with you.
 
+### Check the original bundle
+
+Before the first import, get the issuer's public key, issuer name, authorized copy ID and expected first revision through your existing trust channel. Put them in `identity.json` as `issuer`, `issuer_name`, `record_id` and `revision`. Ask the issuer for the exact signed envelope containing `payload` and `signature` and save it as `original.json`.
+
+    python receipt.py inspect identity.json original.json
+
+Compare the reported source IDs and revision to the handoff. Use the exact envelope for the store's first live import. After the store admits it and checks the current source and witnesses, use the reported `initial_commitment` in `pins.json`. The command reads local files and prints a candidate commitment. The issuer's bundle endpoint serves the current revision, so collect the original before an edit supersedes it. The live import and capture still verify freshness with the configured authorities.
+
 ### Capture a live stage
 
 Configure `services.json` with the scoped issuer bundle endpoint and the fixed witness check endpoints in the order of their public keys in `pins.json`. Set the named environment variables to your read grants.

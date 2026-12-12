@@ -1,5 +1,6 @@
 import base64
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -18,12 +19,14 @@ def save(path, value):
     return path
 
 
-def invoke(*args, accepted=True):
+def invoke(*args, accepted=True, reason=None):
     result = subprocess.run([*tool, *args], capture_output=True, timeout=15)
     assert result.returncode == (0 if accepted else 1), result.stdout
     body = json.loads(result.stdout)
     if not accepted:
         assert body == {"accepted": False}
+    if reason is not None:
+        assert result.stderr.decode("utf-8").strip() == reason
     return body
 
 
@@ -39,6 +42,32 @@ assert [row["approvals"] for row in original["stages"]] == [4, 4, 4]
 controls = {}
 with TemporaryDirectory() as temporary:
     work = Path(temporary)
+    initial_bundle = packet["receipts"][0]["issuer_bundle"]
+    signed_original = decode(initial_bundle)
+    source = signed_original["receipts"][0]
+    identity = {key: pins[key] for key in ("issuer", "issuer_name", "record_id")} | {"revision": 4}
+    identity_file = save(work / "identity.json", identity)
+    original_file = save(work / "original.json", initial_bundle)
+    inspected = invoke("inspect", identity_file, original_file)
+    assert inspected == {"record_id": pins["record_id"], "revision": 4,
+                         "source": {key: source[key] for key in ("space_id", "record_id", "revision")},
+                         "initial_commitment": pins["initial_commitment"],
+                         "markdown_sha256": hashlib.sha256(signed_original["record"]["markdown"].encode("utf-8")).hexdigest()}
+
+    def refuse_original(name, reason, *, pin=identity, bundle=initial_bundle):
+        invoke("inspect", save(work / "candidate-identity.json", pin), save(work / "candidate-bundle.json", bundle),
+               accepted=False, reason=reason)
+        controls[name] = "rejected"
+
+    refuse_original("later_signed_revision_as_original", "unexpected original revision", bundle=packet["receipts"][1]["issuer_bundle"])
+    refuse_original("wrong_original_copy_id", "unexpected original issuer or copy", pin=identity | {"record_id": "other-copy"})
+    refuse_original("wrong_original_issuer_name", "unexpected original issuer or copy", pin=identity | {"issuer_name": "other-issuer"})
+    refuse_original("wrong_original_issuer_key", "OpenSSL operation failed", pin=identity | {"issuer": pins["operator"]})
+    signed_original["record"]["markdown"] += "\nChanged after signing."
+    altered_payload = json.dumps(signed_original, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    refuse_original("tampered_original_bundle", "OpenSSL operation failed",
+                    bundle=initial_bundle | {"payload": base64.urlsafe_b64encode(altered_payload).decode("ascii").rstrip("=")})
+
     private_key = work / "operator-private.pem"
     subprocess.run([openssl, "genpkey", "-algorithm", "Ed25519", "-out", private_key], check=True, capture_output=True, timeout=5)
     public_der = subprocess.check_output([openssl, "pkey", "-in", private_key, "-pubout", "-outform", "DER"], timeout=5)
@@ -92,5 +121,5 @@ with TemporaryDirectory() as temporary:
     missing_quorum["receipts"][2] = sign_stage(stale)
     denied("insufficient_witness_approvals_validly_signed_by_operator", missing_quorum)
 
-print(json.dumps({"verified": original["stages"], "operator_signing_and_verification": True,
+print(json.dumps({"verified": original["stages"], "independent_original_inspection": True, "operator_signing_and_verification": True,
                   "controls": controls}, separators=(",", ":")))

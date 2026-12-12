@@ -435,12 +435,11 @@ try {
       bearerEnvironment[bearer_env] = reader
       return { endpoint: endpoint + '/check', bearer_env }
     })
-    const bootstrap = verifyDerived(initial.bundle, signer.publicKey)
     const kit = values['operator-receipt-kit'] ? resolve(values['operator-receipt-kit']) : undefined
     receiptTrial = await openOperatorReceiptTrial({ cwd: join(directory, 'operator-receipts'), tls, assertPublic,
-      kit, inheritedEnvironment, bearerEnvironment, pins: { issuer: publicWire(signer.publicKey), issuer_name: issuer,
+      kit, initial: { bundle: initial.bundle, revision: 1 }, inheritedEnvironment, bearerEnvironment,
+      pins: { issuer: publicWire(signer.publicKey), issuer_name: issuer,
         witnesses: witnesses.map(({ keys }) => publicWire(keys.publicKey)), min_approval: 3, record_id: initial.record_id,
-        initial_commitment: derivedCommitment(bootstrap),
         receiver_sha256: createHash('sha256').update(await readFile(installation.script)).digest('hex') },
       services: { issuer: { endpoint: issuerEndpoint + '/bundle', bearer_env: 'UAM_RECEIPT_ISSUER' }, witnesses: members } })
     resources.push(receiptTrial)
