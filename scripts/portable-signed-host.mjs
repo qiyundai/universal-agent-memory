@@ -99,9 +99,9 @@ async function publicationWitness({ endpoint, tokenEnv, audit }, directory) {
   return { endpoint, token, audit: { endpoint: audit.endpoint, token: credential(audit.tokenEnv), publicKey } }
 }
 
-function sourceReceiver(config, directory) {
+function sourceReceiver(config, directory, { paceSource = false } = {}) {
   const { endpoint, spaceId, tokenEnv } = config.source
-  return new PortableReceiver({ file: resolve(directory, config.database), endpoint, spaceId, token: credential(tokenEnv) })
+  return new PortableReceiver({ file: resolve(directory, config.database), endpoint, spaceId, token: credential(tokenEnv), paceSource })
 }
 
 async function serveIssuer(config, directory) {
@@ -156,7 +156,7 @@ async function reconcile(config, directory, { follow }) {
   }
   const { stateFile, sourceRecordIds, pollIntervalMs, witnessAuditIntervalMs, witnesses } = config.publication
   const signing = { issuer: config.issuer, privateKey: await signingKey(resolve(directory, config.signingKeyFile)) }
-  const createPublicationReceiver = () => sourceReceiver(config, directory)
+  const createPublicationReceiver = () => sourceReceiver(config, directory, { paceSource: true })
   const reconciler = await openPublicationReconciler({
     file: resolve(directory, stateFile), source: config.source, receiver: createPublicationReceiver(),
     createPublicationReceiver, signing,

@@ -94,6 +94,8 @@ The follower can deliver up to 100 pending checkpoint rows to a witness in a sin
 
 When a checkpoint request gets HTTP 429 or 503, the follower stores the retry deadline for that writer endpoint. It accepts `Retry-After` as a delay in seconds or an HTTP date and keeps the deadline across restart. An absent or invalid value uses a five-second delay. A due or past deadline waits at least one second. Other witnesses continue delivery during the pause. [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after)
 
+The hosted follower applies the same retry rules to source HTTP 429 and 503 responses. Its feed reader and publication workers share one deadline in the issuer database, bound to the configured source endpoint and space. New source requests pause until that deadline across restart. Requests already in flight can finish, and ready checkpoints can still reach witnesses.
+
 Use `reconcile` in place of `follow` to run one cycle and print its progress as JSON. The source side reads up to eight feed pages before processing queued publications. The hosted signer can work on up to four separate notes at a time. Witness delivery can start with checkpoints already saved in SQLite while source reads are pending. Use `follow` for continued processing as source edits arrive.
 
 ## Install the standalone receiver
@@ -145,10 +147,14 @@ Use `npm run test:portable-signed-service-pull` to test two automatic correction
 
 Use `npm run test:portable-signed-service-follow` to test the source follower and the same receiver. The trial interrupts checkpoint delivery, restarts the publisher, and checks that the receiver picks up both corrections after the original import.
 
+Run `npm run test:portable-signed-service-follow -- --adapter-command node --adapter-arg /path/to/your-adapter.mjs` to exercise source-driven corrections through your own adapter. The runner supplies disposable credentials and uses the [signed receiver protocol](./portability.md#test-a-signed-receiver-across-two-issuers).
+
 Use `npm run test:portable-signed-service-repair` to replace two acknowledged witness stores at the same endpoints and verify that the quiet follower restores quorum on the same receiving store.
 
 Use `npm run test:portable-signed-batch-delivery` to restore 205 checkpoint rows and test interrupted acknowledgments, durable retry deadlines, and ready delivery during upstream stalls.
 
+Use `npm run test:portable-source-pacing` to check that a Worker rate limit survives a publisher restart, allows a ready checkpoint to deliver during the pause, and leaves pending publications available to resume.
+
 For a production pilot, preserve the independent store's original signed import and receipts from two later corrections. Each receipt should show the superseded revision withheld and a fresh recall returning the new commitment with its applicable version guidance. The [conformance guide](./portable-handoff-conformance.md) describes the test vectors and pilot evidence.
 
-Download `portable-operator-receipt-kit` from a successful Core CI run to sign captured observations and verify the receipt chain offline. The kit includes a synthetic packet, public pins, and capture instructions for a store of your choice. [GitHub artifact downloads](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
+Use the [operator receipt kit source](../scripts/portable-operator-receipt-kit/) or download `portable-operator-receipt-kit` from a successful Core CI run to sign captured observations and verify the receipt chain offline. The kit includes a synthetic packet, public pins, and capture instructions for a store of your choice. [GitHub artifact downloads](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)

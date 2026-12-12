@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { issuerFingerprint } from './portable-attestations.mjs'
 import { PortableDerivations } from './portable-derivations.mjs'
+import { retryDeadline } from './portable-retry-after.mjs'
 import { normalizeRevisionWitnesses } from './portable-witness-agreement.mjs'
 import { epochWitnessPolicy } from './portable-witness-epochs.mjs'
 
@@ -20,6 +21,10 @@ const receiverSchema = `
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     endpoint TEXT NOT NULL,
     space_id TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS receiver_source_pacing (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1) REFERENCES receiver_source(singleton),
+    retry_at INTEGER NOT NULL CHECK(retry_at BETWEEN 0 AND 9007199254740991)
   ) STRICT;
   CREATE TABLE IF NOT EXISTS receiver_records (
     id TEXT PRIMARY KEY NOT NULL,
@@ -219,10 +224,11 @@ export class PortableReceiver {
   #spaceId
   #token
   #fetch
+  #paceSource
   #derivations
   #queue = Promise.resolve()
 
-  constructor({ file, endpoint, spaceId, token, fetch: fetchImpl = globalThis.fetch, publishers = {}, issuers = {} }) {
+  constructor({ file, endpoint, spaceId, token, fetch: fetchImpl = globalThis.fetch, paceSource = false, publishers = {}, issuers = {} }) {
     const url = new URL(endpoint)
     const loopback = new Set(['localhost', '127.0.0.1', '[::1]'])
     if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback.has(url.hostname))) ||
@@ -237,6 +243,7 @@ export class PortableReceiver {
     this.#spaceId = spaceId
     this.#token = token
     this.#fetch = fetchImpl
+    this.#paceSource = paceSource
     const scopedPublisher = (receiver) => ({
       authority: JSON.stringify([receiver.#endpoint, receiver.#spaceId]),
       captureCopies: (ids) => receiver.#serial(() => receiver.#recall(ids, false, 'capture')),
@@ -380,7 +387,13 @@ export class PortableReceiver {
     }))
   }
 
+  sourceRetryAt() {
+    if (!this.#paceSource) return 0
+    return this.#database((db) => db.prepare('SELECT retry_at FROM receiver_source_pacing WHERE singleton = 1').get()?.retry_at ?? 0)
+  }
+
   async #call(name, args) {
+    if (this.sourceRetryAt() > Date.now()) return { reason: 'source_unavailable' }
     const id = randomUUID()
     let response
     let body
@@ -396,7 +409,22 @@ export class PortableReceiver {
           jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args },
         }),
       })
-      if (!response.ok) return { reason: 'source_unavailable', rejectedArguments: response.status === 400 }
+    } catch {
+      return { reason: 'source_unavailable' }
+    }
+    if (!response.ok) {
+      if (this.#paceSource && (response.status === 429 || response.status === 503)) {
+        const retryAt = retryDeadline(response.headers.get('retry-after'), Date.now())
+        this.#database((db) => db.prepare(`
+          INSERT INTO receiver_source_pacing (singleton, retry_at) VALUES (1, ?)
+          ON CONFLICT(singleton) DO UPDATE SET retry_at = excluded.retry_at
+          WHERE excluded.retry_at > receiver_source_pacing.retry_at
+        `).run(retryAt))
+        void response.body?.cancel().catch(() => {})
+      }
+      return { reason: 'source_unavailable', rejectedArguments: response.status === 400 }
+    }
+    try {
       body = await response.text()
     } catch {
       return { reason: 'source_unavailable' }

@@ -40,6 +40,8 @@ jobs:
         run: node scripts/portable-signed-service-trial.mjs --https --pull --follow --repair
       - name: Verify bounded publication and checkpoint delivery across stalls and restarts
         run: node scripts/portable-signed-batch-delivery-trial.mjs
+      - name: Verify source rate-limit pacing across publisher restart
+        run: node scripts/portable-source-pacing-trial.mjs
       - name: Verify the operator receipt kit outside the checkout
         shell: bash
         run: |
