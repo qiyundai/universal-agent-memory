@@ -66,7 +66,7 @@ To verify multiple saved receipts together, send `witnesses` with up to 100 curs
 
 ### Transfer a derived note with its receipts
 
-An issuer can call `exportDerived(id, { issuer, privateKey })` to sign an available, locally derived note. A destination configures trusted issuers by name through `issuers: { name: { publicKey, check } }` when creating its receiver. The host-provided `check(ids, { signal })` authenticates a metadata read to the issuer and returns the same array as `checkDerivedExports(ids)`. Each row has `record_id` and `status`. An available row also has `revision` and `digest`, the lowercase SHA-256 of the exact UTF-8 Markdown. The caller supplies the issuer trust configuration separately from the bundle.
+An issuer can call `exportDerived(id, { issuer, privateKey })` to sign an available, locally derived note. A destination configures trusted issuers by name through `issuers: { name: { publicKey, check } }` when creating its receiver. The host-provided `check(ids, { signal })` authenticates a metadata read to the issuer and returns the same array as `checkDerivedExports(ids)`. Each row has `record_id` and `status`. An available row also has `revision`, `digest` (the lowercase SHA-256 of the exact UTF-8 Markdown), and `commitment` (defined below). The caller supplies the issuer trust configuration separately from the bundle.
 
 Pass the signed bundle to `importDerived(bundle)`. The destination verifies the signature with its pinned Ed25519 key, checks the current origin and signed ancestor revisions, then verifies all source receipts using its own publisher connections. It needs publisher read grants without bringing over the issuer's credentials or the original Markdown source bodies. A newer signed revision of the same issuer artifact updates its destination ID. Subsequent recall checks both the issuer status and the publisher receipts again. Imported notes can be read through a managed renderer, which preserves their dependencies when it creates a descendant. To forward a copy, forward its signed bundle unchanged and configure trust separately at the next destination.
 
@@ -90,14 +90,17 @@ Before accepting a new copy, the destination enrolls its exact signed dependenci
 
 If a signed ancestor is itself a local import, an authorized watch enrolls its local ID and revision. Those notices stay within authenticated subscriptions that enrolled the ancestor. The forwarded bundle retains its original issuer and signature.
 
-The envelope has `payload` and `signature` fields. Both are unpadded base64url strings. The payload is compact UTF-8 JSON signed as the ASCII bytes of `uam-derived-v1.` followed by the encoded payload. The signature uses [Ed25519](https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7). Use these JSON field orders and preserve the order of array elements.
+The envelope has `payload` and `signature` fields. Both are unpadded base64url strings. The payload is compact UTF-8 JSON. The signature uses [Ed25519](https://www.rfc-editor.org/rfc/rfc8032#section-5.1.7) over the ASCII bytes of `uam-derived-v1.` or `uam-derived-v2.`, according to the payload version, followed by the encoded payload. Use these JSON field orders and preserve the order of array elements.
 
 | Object | Fields in order |
 |---|---|
-| Payload | `version` (1), `issuer`, `record`, `receipts`, `ancestors` |
+| Payload | `version` (1 or 2), `issuer`, `record`, `receipts`, `ancestors` |
 | Record | `id`, `space_id`, `path`, `title`, `markdown`, `revision`, `status` (`active`), `derived` (`true`) |
 | Receipt | `endpoint`, `space_id`, `record_id`, `revision`, `witness` |
-| Ancestor | `id`, `revision` |
+| Ancestor (v1) | `id`, `revision` |
+| Ancestor (v2) | `id`, `revision`, `commitment` |
+
+The `commitment` is the lowercase SHA-256 of compact UTF-8 JSON with fields `version`, `record`, `receipts`, and `ancestors`, using the exact structures and array order from the signed payload. Issuer key and name are pinned separately. A relay that imports a signed bundle commits to the exact forwarded payload under its own local ancestor ID and revision. A renderer records each ancestor commitment when it reads and saves that ancestor. Later checks compare it with the issuer's live commitment at the same revision. A legacy derived note with uncaptured ancestors needs to be rendered again to produce a witnessed v2 handoff. An existing v1 leaf has a computable commitment and can be witnessed without re-rendering.
 
 Connect to the issuer and publishers configured by the host. A URL or issuer label inside a bundle never creates a connection or assigns a grant. The origin status check and each publisher check establish their own point-in-time verification.
 
@@ -113,19 +116,21 @@ The trial also restores an earlier issuer journal and status view while the publ
 
 ### Require a revision witness
 
-To protect first-time receivers from issuer rollback, configure the receiver with a separately operated revision witness. After the issuer commits the root and signed ancestor revisions, call `exportDerivedRevisionCheckpoint(ids, { issuer, privateKey })` and deliver that signed checkpoint to the witness. The witness verifies it with the pinned issuer key and stores the highest observed revision for each exact issuer key and record ID. Replaying a lower checkpoint never reduces the stored revision. The witness holds revision metadata and keeps its own signing key separate from the issuer.
+To protect first-time receivers from issuer rollback, configure the receiver with a separately operated revision witness. After the issuer commits the root and signed ancestor revisions, call `exportDerivedRevisionCheckpoint(ids, { issuer, privateKey })` and deliver that signed checkpoint to the witness. The witness verifies it with the pinned issuer key and stores the highest observed revision and its content commitment for each exact issuer key and record ID. Different issuer-signed commitments for the same revision mark that revision conflicted. A replay or restart preserves the conflict. Only a higher revision can clear it. The witness holds revision metadata and keeps its own signing key separate from the issuer.
 
-Configure `issuers.name.revisionWitness` with the witness's `publicKey` and an authenticated `check(request, { signal })` callback. The request contains `issuer`, `issuer_key`, a fresh `nonce`, and exact `record_ids`. A valid response signs the same issuer, key, and nonce and returns one `{ record_id, revision }` row per requested ID. A `null` revision means the witness has no observation. With this option enabled, a copy's signed root and ancestor revisions have to match the witness before the receiver checks live issuer status and source grants. A higher witness revision supersedes the copy. If a needed revision is missing or the witness is behind or unreachable, the receiver withholds that copy. Keep the required witness configured when reopening the store.
+Configure `issuers.name.revisionWitness` with the witness's `publicKey` and an authenticated `check(request, { signal })` callback. The request contains `issuer`, `issuer_key`, a fresh `nonce`, and exact `record_ids`. A valid v2 response signs the same issuer, key, and nonce and returns one `{ record_id, revision, commitment, conflict }` row per requested ID. A `null` revision means the witness has no observation. With this option enabled, a copy's root and ancestor revisions and commitments have to match the witness before the receiver checks live issuer status and source grants. A higher witness revision supersedes the copy. A conflicting or different commitment withholds that copy. A missing commitment, a behind witness, or an unreachable witness also withholds the affected copy. Keep the required witness configured when reopening the store.
 
-Both checkpoint and witness envelopes have unpadded base64url `payload` and `signature` fields. Payloads are compact UTF-8 JSON in the field orders below. The `issuer_key` value is the unpadded base64url SHA-256 digest of the issuer's DER SPKI key, and the nonce is 32 lowercase hexadecimal characters. Checkpoint signatures cover `uam-revision-checkpoint-v1.` followed by the encoded payload. Witness signatures cover `uam-revision-witness-v1.` followed by their encoded payload, using the witness's own Ed25519 key.
+Both checkpoint and witness envelopes have unpadded base64url `payload` and `signature` fields. Payloads are compact UTF-8 JSON in the field orders below. The `issuer_key` value is the unpadded base64url SHA-256 digest of the issuer's DER SPKI key, and the nonce is 32 lowercase hexadecimal characters. Checkpoint signatures cover `uam-revision-checkpoint-v1.` or `uam-revision-checkpoint-v2.` followed by the encoded payload. Witness signatures cover `uam-revision-witness-v1.` or `uam-revision-witness-v2.` followed by their encoded payload, using the witness's own Ed25519 key. A v1 proof supplies a numeric lower bound and can reject older copies. Witnessed admission requires a matching v2 commitment. Upgrade processes sharing a witness database together so the migration and content merge rules apply to every writer.
 
 | Proof | Fields in order |
 |---|---|
-| Checkpoint | `version` (1), `issuer`, `issuer_key`, `records` |
-| Witness response | `version` (1), `issuer`, `issuer_key`, `nonce`, `records` |
-| Revision row | `record_id`, `revision` |
+| Checkpoint | `version` (1 or 2), `issuer`, `issuer_key`, `records` |
+| Witness response | `version` (1 or 2), `issuer`, `issuer_key`, `nonce`, `records` |
+| Revision row (v1) | `record_id`, `revision` |
+| Checkpoint row (v2) | `record_id`, `revision`, `commitment` |
+| Witness row (v2) | `record_id`, `revision`, `commitment`, `conflict` |
 
-Run `npm run test:portable-witness-interop` to compare fresh receivers against the same rolled-back issuer. This mode also exercises replay of an old witness response and witness outage and recovery. For a custom adapter, the input adds `revision_witness` with the authenticated `endpoint`, `bearer`, and `public_key` (unpadded base64url Ed25519 SPKI). Post the witness request as JSON to that endpoint. The test assumes the witness has received the newer checkpoint and still retains it. Independence and checkpoint delivery matter if the issuer rolls back before the new revision reaches the witness. The trial also makes the issuer sign different Markdown at the same revision on a restored branch. A fresh receiver can accept that fork while the revision witness still reports the same number. Distinguishing that conflict requires a witness that commits to the content or lineage as well as the revision.
+Run `npm run test:portable-witness-interop` to compare fresh receivers against the same rolled-back issuer and against different content signed at the same revision. This mode also exercises replay of an old witness response, outage and recovery, and conflict resolution at a higher revision. For a custom adapter, the input adds `revision_witness` with the authenticated `endpoint`, `bearer`, and `public_key` (unpadded base64url Ed25519 SPKI). Post the witness request as JSON to that endpoint. Checkpoint delivery matters if the issuer rolls back before the relevant revision reaches the witness. Separate witnesses can initially accept different commitments if each receives only one branch. In the trial, exchanging the two signed checkpoints lets both witnesses mark the conflict.
 
 ## Pilot configuration and recovery
 

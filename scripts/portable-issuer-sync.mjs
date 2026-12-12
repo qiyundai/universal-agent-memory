@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { verifyDerived } from './portable-attestations.mjs'
+import { initializeWitnessedRevisions, mergeWitnessedRevisions, readWitnessedRevisions } from './portable-revision-witness.mjs'
 
 const pageSize = 250
 const pagesPerSearch = 8
@@ -152,12 +153,19 @@ export class PortableIssuerSync {
 
   notSuperseded(db, inputs) {
     if (!inputs.length || !db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'receiver_issuer_observed_revisions'").get()) return true
-    const refs = inputs.flatMap(({ issuer, originId, revision, ancestors }) =>
-      [{ id: originId, revision }, ...ancestors].map((ref) => ({ ...ref, issuer, fingerprint: this.issuers.get(issuer).fingerprint })))
-    return !db.prepare(`SELECT 1 FROM json_each(?) input JOIN receiver_issuer_observed_revisions r
+    const refs = inputs.flatMap(({ issuer, originId, revision, commitment, ancestors }) =>
+      [{ id: originId, revision, commitment }, ...ancestors].map((ref) => ({ ...ref, issuer, fingerprint: this.issuers.get(issuer).fingerprint })))
+    const input = JSON.stringify(refs)
+    const superseded = db.prepare(`SELECT 1 FROM json_each(?) input JOIN receiver_issuer_observed_revisions r
       ON r.issuer = json_extract(input.value, '$.issuer') AND r.fingerprint = json_extract(input.value, '$.fingerprint')
       AND r.record_id = json_extract(input.value, '$.id') WHERE r.revision > json_extract(input.value, '$.revision') LIMIT 1`)
-      .get(JSON.stringify(refs))
+      .get(input)
+    if (superseded) return false
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'witnessed_revisions'").get()) return true
+    return !db.prepare(`SELECT 1 FROM json_each(?) input JOIN witnessed_revisions r
+      ON r.issuer = json_extract(input.value, '$.issuer') AND r.issuer_key = json_extract(input.value, '$.fingerprint')
+      AND r.record_id = json_extract(input.value, '$.id') AND r.revision = json_extract(input.value, '$.revision')
+      WHERE r.conflict = 1 OR (r.commitment IS NOT NULL AND r.commitment <> json_extract(input.value, '$.commitment')) LIMIT 1`).get(input)
   }
 
   witnessRequired(issuer, fingerprint) {
@@ -168,12 +176,17 @@ export class PortableIssuerSync {
   requireWitness(issuer, fingerprint) {
     this.write((db) => {
       db.exec(schema)
+      initializeWitnessedRevisions(db)
       db.prepare('INSERT OR IGNORE INTO receiver_required_revision_witnesses VALUES (?, ?)').run(issuer, fingerprint)
     })
   }
 
   rememberWitness(issuer, fingerprint, rows) {
-    this.write((db) => db.prepare(storeObserved).run(issuer, fingerprint, JSON.stringify(rows.filter(({ revision }) => revision !== null))))
+    return this.write((db) => {
+      db.prepare(storeObserved).run(issuer, fingerprint, JSON.stringify(rows.filter(({ revision }) => revision !== null)))
+      mergeWitnessedRevisions(db, issuer, fingerprint, rows)
+      return readWitnessedRevisions(db, issuer, fingerprint, rows.map(({ record_id }) => record_id))
+    })
   }
 
   witnessedScopes() {

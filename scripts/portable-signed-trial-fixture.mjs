@@ -19,7 +19,8 @@ const changesRequest = z.strictObject({
 })
 const checkResult = z.array(z.discriminatedUnion('status', [
   z.strictObject({ record_id: recordId, status: z.literal('unavailable') }),
-  z.strictObject({ record_id: recordId, status: z.literal('available'), revision, digest: z.string().regex(/^[a-f\d]{64}$/u) }),
+  z.strictObject({ record_id: recordId, status: z.literal('available'), revision, digest: z.string().regex(/^[a-f\d]{64}$/u),
+    commitment: z.string().regex(/^[a-f\d]{64}$/u).optional() }),
 ]))
 const resetResult = z.strictObject({ error: z.enum(['cursor_reset_required', 'subscription_not_found']) })
 const watchResult = z.union([resetResult, z.strictObject({

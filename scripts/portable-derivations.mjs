@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto'
-import { inspectDerived, markdownDigest, signDerived, verifyDerived } from './portable-attestations.mjs'
+import { derivedCommitment, inspectDerived, markdownDigest, signDerived, verifyDerived } from './portable-attestations.mjs'
 import { appendIssuerRevision, appendObservedIssuerRevision, issuerRevisionFloors, readIssuerChanges, watchIssuerChanges } from './portable-issuer-journal.mjs'
 import { excludeObservedIssuerRevisions, PortableIssuerSync, requestIssuer } from './portable-issuer-sync.mjs'
 import { signRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
@@ -74,6 +74,13 @@ const importSchema = `
     revision INTEGER NOT NULL CHECK(revision > 0),
     PRIMARY KEY (derived_id, record_id)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS receiver_derived_ancestor_commitments (
+    derived_id TEXT NOT NULL,
+    ancestor_id TEXT NOT NULL,
+    commitment TEXT NOT NULL,
+    PRIMARY KEY (derived_id, ancestor_id),
+    FOREIGN KEY (derived_id, ancestor_id) REFERENCES receiver_derived_ancestors(derived_id, ancestor_id) ON DELETE CASCADE
+  ) STRICT;
   CREATE VIRTUAL TABLE IF NOT EXISTS receiver_derived_import_search USING fts5(path, title, markdown, tokenize = 'unicode61');
   CREATE TRIGGER IF NOT EXISTS receiver_derived_import_update BEFORE UPDATE ON receiver_derived
     WHEN EXISTS (SELECT 1 FROM receiver_derived_imports WHERE derived_id = old.id) BEGIN
@@ -88,8 +95,9 @@ const loadSql = `
        FROM receiver_derived_sources WHERE derived_id = d.id) AS sources,
     (SELECT json_group_array(json_object('id', record_id, 'revision', revision, 'authority', authority, 'witness', witness))
        FROM receiver_derived_scoped_sources WHERE derived_id = d.id) AS scoped_sources,
-    (SELECT json_group_array(json_object('id', ancestor_id, 'revision', revision))
-       FROM receiver_derived_ancestors WHERE derived_id = d.id) AS ancestors,
+    (SELECT json_group_array(json_object('id', a.ancestor_id, 'revision', a.revision, 'commitment', c.commitment))
+       FROM receiver_derived_ancestors a LEFT JOIN receiver_derived_ancestor_commitments c USING (derived_id, ancestor_id)
+       WHERE a.derived_id = d.id) AS ancestors,
     NOT EXISTS (SELECT 1 FROM receiver_derived_ancestors a
       LEFT JOIN receiver_derived current ON current.id = a.ancestor_id
       WHERE a.derived_id = d.id AND current.revision IS NOT a.revision)
@@ -109,9 +117,9 @@ const loadSql = `
 function initializeScopedSchema(db) {
   const names = db.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table'
     AND name IN ('receiver_derived', 'receiver_derived_scoped_sources', 'receiver_derived_imports',
-      'receiver_derived_import_sources', 'receiver_derived_import_ancestors')`).all()
+      'receiver_derived_import_sources', 'receiver_derived_import_ancestors', 'receiver_derived_ancestor_commitments')`).all()
   if (!names.length) return false
-  if (names.length < 5) {
+  if (names.length < 6) {
     db.exec('SAVEPOINT initialize_scoped_receipts')
     try {
       db.exec(scopedSchema + importSchema)
@@ -131,15 +139,18 @@ function derivedEntries(rows, spaceId, primary) {
     issuer, origin_id, origin_revision, payload, signature }) => {
     const scoped = JSON.parse(scoped_sources)
     const receipts = scoped.length ? scoped : JSON.parse(sources).map((source) => ({ ...source, authority: primary, witness }))
+    const references = JSON.parse(ancestors).map(({ id, revision, commitment }) => commitment === null ? { id, revision } : { id, revision, commitment })
     return { record: { id, space_id: spaceId, path, title, markdown, revision, status: 'active', derived: true },
-      receipts, ancestors: JSON.parse(ancestors), locallyCurrent: Boolean(locally_current),
+      receipts, ancestors: references, locallyCurrent: Boolean(locally_current),
       imported: issuer === null ? undefined : { issuer, id: origin_id, revision: origin_revision, bundle: { payload, signature } } }
   })
 }
 
-function derivedRevisionsEqual(db, refs) {
-  const revision = db.prepare('SELECT revision FROM receiver_derived WHERE id = ?')
-  return refs.every(({ id, revision: expected }) => revision.get(id)?.revision === expected)
+function readEntries(db, ids, spaceId, primary, onlyImported = false) {
+  if (!ids.length || !initializeScopedSchema(db)) return []
+  return derivedEntries(db.prepare(`${loadSql}
+    WHERE d.id IN (SELECT value FROM json_each(?)) AND (? = 0 OR i.derived_id IS NOT NULL)`)
+    .all(JSON.stringify(ids), Number(onlyImported)), spaceId, primary)
 }
 
 function pin(dependencies, { id, revision }, target) {
@@ -154,6 +165,17 @@ function refList(dependencies) {
   return [...dependencies].map(([id, revision]) => ({ id, revision }))
 }
 
+function pinAncestor(ancestors, reference, target) {
+  const { id, revision, commitment } = reference
+  const existing = ancestors.get(id)
+  if (id === target || (existing && (existing.revision !== revision ||
+    (existing.commitment && commitment && existing.commitment !== commitment)))) {
+    throw new Error('A derivation cannot use itself or conflicting versions of one input.')
+  }
+  ancestors.set(id, existing && !existing.commitment ? { id, revision } : { id, revision, ...(commitment ? { commitment } : {}) })
+  if (ancestors.size > maxDependencies) throw new RangeError(`Use at most ${maxDependencies} dependencies per derivation.`)
+}
+
 function copiesNotNewer(copies, refs) {
   return refs.every(({ id, revision }) => !copies.has(id) || copies.get(id) <= revision)
 }
@@ -166,6 +188,7 @@ function statusRows(ids, rows) {
     if (!row || !requested.has(row.record_id) || statuses.has(row.record_id)) return undefined
     if (row.status === 'available') {
       if (!Number.isSafeInteger(row.revision) || row.revision < 1 || typeof row.digest !== 'string' || !/^[a-f0-9]{64}$/u.test(row.digest)) return undefined
+      if (row.commitment !== undefined && (typeof row.commitment !== 'string' || !/^[a-f0-9]{64}$/u.test(row.commitment))) return undefined
     } else if (row.status !== 'unavailable') return undefined
     statuses.set(row.record_id, row)
   }
@@ -211,6 +234,34 @@ function ordered(items, key) {
   })
 }
 
+function attestationPayload(entry, issuer) {
+  const receipts = ordered(entry.receipts, ({ authority, id }) => JSON.stringify([authority, id]))
+    .map(({ authority, id: record_id, revision, witness }) => {
+      const [endpoint, space_id] = JSON.parse(authority)
+      return { endpoint, space_id, record_id, revision, witness }
+    })
+  const ancestors = ordered(entry.ancestors, ({ id }) => id)
+  const version = ancestors.length && ancestors.every(({ commitment }) => commitment) ? 2 : 1
+  return { version, issuer, record: entry.record, receipts,
+    ancestors: version === 2 ? ancestors : ancestors.map(({ id, revision }) => ({ id, revision })) }
+}
+
+function entryCommitment(entry) {
+  if (!entry) return undefined
+  const payload = entry.imported ? inspectDerived(entry.imported.bundle) : attestationPayload(entry, 'local')
+  return payload && derivedCommitment(payload)
+}
+
+function localVersionsEqual(db, refs, spaceId, primary) {
+  if (!refs.some(({ commitment }) => commitment)) {
+    const revision = db.prepare('SELECT revision FROM receiver_derived WHERE id = ?')
+    return refs.every(({ id, revision: expected }) => revision.get(id)?.revision === expected)
+  }
+  const entries = new Map(readEntries(db, refs.map(({ id }) => id), spaceId, primary).map((entry) => [entry.record.id, entry]))
+  return refs.every(({ id, revision, commitment }) => entries.get(id)?.record.revision === revision &&
+    (!commitment || entryCommitment(entries.get(id)) === commitment))
+}
+
 function supersededReceipts(entries, revisions) {
   return entries.flatMap(({ sources }) => sources.filter(({ id, revision }) => {
     const current = revisions.get(id)
@@ -240,9 +291,7 @@ export class PortableDerivations {
 
   #load(ids, onlyImported = false) {
     if (!ids.length) return []
-    return this.database((db) => initializeScopedSchema(db) ? derivedEntries(db.prepare(`${loadSql}
-      WHERE d.id IN (SELECT value FROM json_each(?)) AND (? = 0 OR i.derived_id IS NOT NULL)`)
-      .all(JSON.stringify(ids), Number(onlyImported)), this.spaceId, this.primary) : [])
+    return this.database((db) => readEntries(db, ids, this.spaceId, this.primary, onlyImported))
   }
 
   #importProof(entry) {
@@ -254,7 +303,8 @@ export class PortableDerivations {
       payload.record.revision !== stored.revision || payload.record.markdown !== entry.record.markdown ||
       payload.record.title !== entry.record.title || payload.record.path !== entry.record.path) return undefined
     return { id: entry.record.id, issuer: payload.issuer, originId: payload.record.id, revision: payload.record.revision,
-      digest: markdownDigest(payload.record.markdown), receipts: qualifiedReceipts(payload), ancestors: payload.ancestors }
+      digest: markdownDigest(payload.record.markdown), commitment: derivedCommitment(payload), contentBound: payload.version === 2,
+      receipts: qualifiedReceipts(payload), ancestors: payload.ancestors }
   }
 
   async #witnessFloors(issuer, configuration, ids) {
@@ -269,20 +319,23 @@ export class PortableDerivations {
       const requested = new Set(record_ids)
       if (!proof || proof.issuer !== issuer || proof.issuer_key !== fingerprint || proof.nonce !== nonce ||
         proof.records.length !== requested.size || proof.records.some(({ record_id }) => !requested.has(record_id))) return undefined
-      this.issuerSync.rememberWitness(issuer, fingerprint, proof.records)
-      for (const { record_id, revision } of proof.records) floors.set(record_id, revision)
+      const retained = new Map(this.issuerSync.rememberWitness(issuer, fingerprint, proof.records).map((row) => [row.record_id, row]))
+      for (const row of proof.records) floors.set(row.record_id, { retained: retained.get(row.record_id), live: row })
     }
     return floors
   }
 
   async #verifyOrigins(entries) {
     const ids = [...new Set(entries.flatMap(({ ancestors }) => ancestors.map(({ id }) => id)))]
-    const parents = new Map(this.#load(ids, true).map((entry) => [entry.record.id, entry]))
+    const hasCommitments = entries.some(({ ancestors }) => ancestors.some(({ commitment }) => commitment))
+    const parents = new Map(this.#load(ids, !hasCommitments).map((entry) => [entry.record.id, entry]))
+    const parentCommitments = hasCommitments ? new Map([...parents].map(([id, entry]) => [id, entryCommitment(entry)])) : new Map()
     const imports = new Map([...entries, ...parents.values()].filter(({ imported }) => imported)
       .map((entry) => [entry.record.id, this.#importProof(entry)]))
     const candidates = entries.filter(({ record, ancestors }) =>
-      (!imports.has(record.id) || imports.get(record.id)) && ancestors.every(({ id, revision }) =>
-        !imports.has(id) || (parents.get(id)?.record.revision === revision && imports.get(id))))
+      (!imports.has(record.id) || imports.get(record.id)) && ancestors.every(({ id, revision, commitment }) =>
+        (!commitment || parentCommitments.get(id) === commitment) &&
+        (!imports.has(id) || (parents.get(id)?.record.revision === revision && imports.get(id)))))
     const needed = new Set(candidates.flatMap(({ record, ancestors }) => [record.id, ...ancestors.map(({ id }) => id)]))
     const groups = Map.groupBy([...imports.values()].filter((item) => item && needed.has(item.id)), ({ issuer }) => issuer)
     const confirmed = new Set()
@@ -300,16 +353,24 @@ export class PortableDerivations {
           complete = false
           return
         }
-        eligible = group.filter(({ id, originId, revision, ancestors }) => {
-          const changed = ancestors.filter((ancestor) => floors.get(ancestor.id) > ancestor.revision)
-          if (floors.get(originId) > revision || changed.length) {
+        eligible = group.filter(({ id, originId, revision, commitment, ancestors }) => {
+          const refs = [{ id: originId, revision, commitment }, ...ancestors]
+          const newer = ({ id, revision }) => floors.get(id)?.retained?.revision > revision
+          const conflicts = ({ id, revision, commitment }) => {
+            const retained = floors.get(id)?.retained
+            return retained?.revision === revision && (retained.conflict || (commitment && retained.commitment && retained.commitment !== commitment))
+          }
+          if (refs.some(newer) || refs.some(conflicts)) {
             outdated.add(id)
             checked.add(id)
-            witnessedSupersession = true
-            for (const ancestor of changed) supersededAncestors.push({ ...ancestor, issuer: name })
+            if (refs.some(newer)) witnessedSupersession = true
+            for (const ancestor of ancestors.filter(newer)) supersededAncestors.push({ ...ancestor, issuer: name })
             return false
           }
-          if (floors.get(originId) === revision && ancestors.every((ancestor) => floors.get(ancestor.id) === ancestor.revision)) return true
+          if (refs.every(({ id, revision, commitment }) => {
+            const live = floors.get(id)?.live
+            return commitment && live?.revision === revision && live.commitment === commitment && live.conflict === false
+          })) return true
           complete = false
           return false
         })
@@ -328,7 +389,7 @@ export class PortableDerivations {
         }
         for (const [id, status] of statuses) current.set(id, status)
       }
-      for (const { id, originId, revision, digest, ancestors } of eligible) {
+      for (const { id, originId, revision, digest, commitment, contentBound, ancestors } of eligible) {
         checked.add(id)
         const status = current.get(originId)
         for (const ancestor of ancestors) {
@@ -338,9 +399,12 @@ export class PortableDerivations {
             supersededAncestors.push({ ...ancestor, issuer: name })
           }
         }
-        if (status?.status === 'available' && status.revision === revision && status.digest === digest && ancestors.every((ancestor) => {
+        const exactContent = issuer.revisionWitness || contentBound
+        if (status?.status === 'available' && status.revision === revision && status.digest === digest &&
+          (!exactContent || status.commitment === commitment) && ancestors.every((ancestor) => {
           const currentAncestor = current.get(ancestor.id)
-          return currentAncestor?.status === 'available' && currentAncestor.revision === ancestor.revision
+          return currentAncestor?.status === 'available' && currentAncestor.revision === ancestor.revision &&
+            (!ancestor.commitment || currentAncestor.commitment === ancestor.commitment)
         })) confirmed.add(id)
       }
     }))
@@ -464,10 +528,12 @@ export class PortableDerivations {
     const current = verified.length ? this.write((db) => {
       const refs = verified.flatMap(({ receipts }) => receipts.filter(({ authority }) => authority === this.primary))
       const copies = this.localRevisions(db, [...new Set(refs.map(({ id }) => id))])
-      return verified.filter(({ record, ancestors, receipts, originInputs }) =>
-        (pendingImport || derivedRevisionsEqual(db, [record, ...ancestors])) &&
-        copiesNotNewer(copies, receipts.filter(({ authority }) => authority === this.primary)) &&
-        this.issuerSync.notSuperseded(db, originInputs))
+      return verified.filter((entry) => {
+        const { record, ancestors, receipts, originInputs } = entry
+        return (pendingImport || localVersionsEqual(db, [{ ...record, commitment: entryCommitment(entry) }, ...ancestors], this.spaceId, this.primary)) &&
+          copiesNotNewer(copies, receipts.filter(({ authority }) => authority === this.primary)) &&
+          this.issuerSync.notSuperseded(db, originInputs)
+      })
     }) : []
     return { records: current, complete: origins.complete && [...proofs.values()].every(Boolean),
       primaryComplete: !excludePrimary && (!proofs.has(this.primary) || Boolean(proofs.get(this.primary))),
@@ -554,21 +620,16 @@ export class PortableDerivations {
   async exportDerived(id, { issuer, privateKey } = {}) {
     const { records: [entry] } = await this.#admit(this.#load([id]).filter(({ imported }) => !imported))
     if (!entry) throw new Error('The derived record is unavailable for export.')
-    const receipts = ordered(entry.receipts, ({ authority, id }) => JSON.stringify([authority, id]))
-      .map(({ authority, id: record_id, revision, witness }) => {
-      const [endpoint, space_id] = JSON.parse(authority)
-      return { endpoint, space_id, record_id, revision, witness }
-    })
-    return signDerived({ version: 1, issuer, record: entry.record, receipts,
-      ancestors: ordered(entry.ancestors, ({ id }) => id) }, privateKey)
+    return signDerived(attestationPayload(entry, issuer), privateKey)
   }
 
   async checkExports(ids) {
     const { records } = await this.#admit(this.#load(ids))
-    const current = new Map(records.map(({ record }) => [record.id, record]))
+    const current = new Map(records.map((entry) => [entry.record.id, entry]))
     return ids.map((record_id) => {
-      const record = current.get(record_id)
-      return record ? { record_id, status: 'available', revision: record.revision, digest: markdownDigest(record.markdown) } :
+      const entry = current.get(record_id)
+      return entry ? { record_id, status: 'available', revision: entry.record.revision, digest: markdownDigest(entry.record.markdown),
+        commitment: entryCommitment(entry) } :
         { record_id, status: 'unavailable' }
     })
   }
@@ -582,7 +643,15 @@ export class PortableDerivations {
   }
 
   exportRevisionCheckpoint(ids, { issuer, privateKey } = {}) {
-    return signRevisionCheckpoint({ issuer, records: this.write((db) => issuerRevisionFloors(db, ids)) }, privateKey)
+    const records = this.write((db) => {
+      const floors = issuerRevisionFloors(db, ids)
+      const entries = new Map(readEntries(db, ids, this.spaceId, this.primary).map((entry) => [entry.record.id, entry]))
+      return floors.map((row) => {
+        const entry = entries.get(row.record_id)
+        return { ...row, commitment: entry?.record.revision === row.revision ? entryCommitment(entry) ?? null : null }
+      })
+    })
+    return signRevisionCheckpoint({ issuer, records }, privateKey)
   }
 
   async importDerived(input) {
@@ -711,8 +780,8 @@ export class PortableDerivations {
     const readDerivedNote = read(async (inputId) => {
       const { records: [input] } = await this.#admit(this.#load([inputId]))
       if (!input) throw new Error('A derived input is unavailable.')
-      pin(ancestors, input.record, id)
-      for (const ancestor of input.ancestors) pin(ancestors, ancestor, id)
+      pinAncestor(ancestors, { ...input.record, commitment: entryCommitment(input) }, id)
+      for (const ancestor of input.ancestors) pinAncestor(ancestors, ancestor, id)
       for (const source of input.receipts) capture(source.authority, source, input.heads.get(source.authority))
       return input.record
     })
@@ -726,7 +795,7 @@ export class PortableDerivations {
     }
     artifactText(markdown, 'Markdown', 24_000)
     if (failed || !sourceCount) throw new Error('A derivation needs available managed inputs.')
-    const parents = refList(ancestors)
+    const parents = [...ancestors.values()]
     const importedParents = this.#load(parents.map(({ id }) => id), true)
     const origin = await this.#verifyOrigins(importedParents)
     if (origin.records.length !== importedParents.length) throw new Error('An imported input changed during derivation.')
@@ -748,7 +817,7 @@ export class PortableDerivations {
       db.exec(schema)
       initializeScopedSchema(db)
       const current = db.prepare('SELECT revision FROM receiver_derived WHERE id = ?').get(id)?.revision
-      if (current !== previous || !derivedRevisionsEqual(db, parents) ||
+      if (current !== previous || !localVersionsEqual(db, parents, this.spaceId, this.primary) ||
         (local && !copiesNotNewer(this.localRevisions(db, local.refs.map(({ id }) => id)), local.refs)) ||
         origin.records.some(({ originInputs }) => !this.issuerSync.notSuperseded(db, originInputs)) ||
         db.prepare('SELECT 1 FROM receiver_records WHERE id = ?').get(id)) throw new Error('An input or output changed during derivation.')
@@ -777,7 +846,9 @@ export class PortableDerivations {
         for (const source of local.refs) addSource.run(id, source.id, source.revision)
       }
       const addParent = db.prepare('INSERT INTO receiver_derived_ancestors VALUES (?, ?, ?)')
+      const commitParent = db.prepare('INSERT INTO receiver_derived_ancestor_commitments VALUES (?, ?, ?)')
       for (const parent of parents) addParent.run(id, parent.id, parent.revision)
+      for (const parent of parents) if (parent.commitment) commitParent.run(id, parent.id, parent.commitment)
       return { id, space_id: this.spaceId, path, title, markdown, revision, status: 'active', derived: true }
     })
   }

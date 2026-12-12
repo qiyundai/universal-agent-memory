@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
-import { generateKeyPairSync } from 'node:crypto'
+import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { copyFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { makeFixture } from './fixture.mjs'
-import { inspectDerived, issuerFingerprint } from './portable-attestations.mjs'
+import { derivedCommitment, inspectDerived, issuerFingerprint } from './portable-attestations.mjs'
 import { portableAgentClients, runPortableAgent } from './portable-live-clients.mjs'
 import { PortableReceiver } from './portable-receiver.mjs'
+import { verifyRevisionWitness } from './portable-revision-proof.mjs'
 import { PortableRevisionWitness } from './portable-revision-witness.mjs'
 import { openRevisionWitnessEndpoint, openSignedIssuerEndpoint, openSignedReceiptRelay } from './portable-signed-trial-fixture.mjs'
 import { runTrialAdapter } from './portable-trial-adapter.mjs'
@@ -198,7 +199,8 @@ try {
     }
     bundle = await middle.exportDerived(target, signB)
     const signed = inspectDerived(bundle)
-    exact(signed.ancestors, [{ id: importedAncestor, revision: index + 1 }], 'The handoff lost its imported ancestry.')
+    const parentCommitment = derivedCommitment(inspectDerived(await origin.exportDerived(upstream.id, signA)))
+    exact(signed.ancestors, [{ id: importedAncestor, revision: index + 1, commitment: parentCommitment }], 'The handoff lost its imported ancestry or content commitment.')
     exact(signed.receipts.map(({ endpoint, space_id, record_id, revision }) => ({ endpoint, space_id, record_id, revision }))
       .sort((a, b) => a.endpoint.localeCompare(b.endpoint)),
     publishers.map(({ relay }, slot) => ({ endpoint: relay.endpoint, space_id: spaceId, record_id: source.id,
@@ -359,9 +361,6 @@ try {
     witnessed.down = false
     expectCopy(await invoke('recall', undefined, 'witness-fresh.sqlite', witnessed.descriptor), replacementRecord,
       'Independent recall after witness recovery')
-    const witnessedAgent = values['live-agent'] ? await observeAgent(values['live-agent'], directory, replacementRecord,
-      phases.at(-1).answer, () => invoke('recall', undefined, 'witness-fresh.sqlite', witnessed.descriptor), sessions) : undefined
-
     const forkFile = join(directory, 'relay-equal-revision-fork.sqlite')
     await copyFile(snapshot, forkFile)
     const fork = new PortableReceiver({ ...middleOptions, file: forkFile })
@@ -377,14 +376,71 @@ try {
     visibleIssuer = fork
     const existingAtFork = await invoke('import', competingBundle, 'witness-fresh.sqlite', witnessed.descriptor)
     exact(existingAtFork.records, [], 'A receiver overwrote its existing copy with conflicting same-revision Markdown.')
-    await assert.rejects(witnessed.reference().importDerived(competingBundle), /conflict/iu)
-    const freshAtFork = await invoke('import', competingBundle, 'witness-equal-revision-fork.sqlite', witnessed.descriptor)
-    if (!values['adapter-command'] || freshAtFork.records?.length) {
-      expectCopy(freshAtFork, competingRecord, 'Fresh receiver at an equal-revision fork')
-    } else exact(freshAtFork.unavailable, [target], 'The fresh adapter did not account for the competing handoff.')
+    await assert.rejects(witnessed.reference().importDerived(competingBundle), /unavailable/iu)
+    expectWithheld(await invoke('import', competingBundle, 'witness-equal-revision-fork.sqlite', witnessed.descriptor), target,
+      'Fresh witnessed receiver at an equal-revision fork')
+    await assert.rejects(witnessed.reference(true, 'reference-equal-revision-fork.sqlite').importDerived(competingBundle), /unavailable/iu)
+    const unwitnessedFork = await invoke('import', competingBundle, 'unwitnessed-equal-revision-fork.sqlite')
+    if (!values['adapter-command'] || unwitnessedFork.records?.length) {
+      expectCopy(unwitnessedFork, competingRecord, 'Comparison receiver without a content witness')
+    } else exact(unwitnessedFork.unavailable, [target], 'The comparison adapter did not account for the competing handoff.')
+
+    const conflictingCheckpoint = fork.exportDerivedRevisionCheckpoint(checkpointIds, signB)
+    const otherKey = signer('separate-revision-witness')
+    const otherWitness = new PortableRevisionWitness({ file: join(directory, 'separate-witness.sqlite'),
+      issuers: { [signB.issuer]: signB.publicKey }, privateKey: otherKey.privateKey })
+    assert.equal(otherWitness.accept(conflictingCheckpoint), 2, 'The separate witness did not record its first publication.')
+    const otherService = await acquire(openRevisionWitnessEndpoint((request) => otherWitness.check(request)))
+    fixtureSecrets.push(otherService.token)
+    const otherDescriptor = { endpoint: otherService.endpoint, bearer: otherService.token,
+      public_key: otherKey.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url') }
+    const separateView = await invoke('import', competingBundle, 'separate-witness-view.sqlite', otherDescriptor)
+    if (!values['adapter-command'] || separateView.records?.length) {
+      expectCopy(separateView, competingRecord, 'Fresh receiver trusting the separate first-seen witness')
+    } else exact(separateView.unavailable, [target], 'The separate-view adapter did not account for the competing handoff.')
+
+    const beforeConflict = join(directory, 'witness-before-conflict.sqlite')
+    await copyFile(witnessed.options.file, beforeConflict)
+    assert.equal(witnessed.holder.accept(conflictingCheckpoint), 1, 'The witness did not record a same-revision conflict.')
+    witnessed.holder = new PortableRevisionWitness(witnessed.options)
+    visibleIssuer = middle
+    const originalCheckpoint = middle.exportDerivedRevisionCheckpoint(checkpointIds, signB)
+    assert.equal(witnessed.holder.accept(originalCheckpoint), 0,
+      'Replaying the original checkpoint cleared a same-revision conflict.')
+    assert.equal(otherWitness.accept(originalCheckpoint), 1, 'The separate witness did not record the competing publication.')
+    const challenge = { issuer: signB.issuer, issuer_key: issuerFingerprint(signB.publicKey), nonce: randomBytes(16).toString('hex'), record_ids: [target] }
+    const otherObserved = verifyRevisionWitness(otherWitness.check(challenge), otherKey.publicKey)
+    exact(otherObserved?.records, [{ record_id: target, revision: replacementRecord.revision, commitment: null, conflict: true }],
+      'Exchanging the signed checkpoint did not reconcile the witnesses to a conflict.')
+    expectWithheld(await invoke('recall', undefined, 'witness-fresh.sqlite', witnessed.descriptor), target,
+      'Previously admitted copy after the witness observed both versions')
+    expectWithheld(await invoke('import', replacementBundle, 'witness-conflict.sqlite', witnessed.descriptor), target,
+      'Fresh receiver after the witness observed both versions')
+    exact((await witnessed.reference().recall([local.id])).records, [], 'Reference recall exposed a witnessed conflict.')
+    witnessed.holder = new PortableRevisionWitness({ ...witnessed.options, file: beforeConflict })
+    expectWithheld(await invoke('recall', undefined, 'witness-fresh.sqlite', witnessed.descriptor), target,
+      'Recall after the witness itself rolled back before the conflict')
+    exact((await witnessed.reference().recall([local.id])).records, [], 'Reference recall forgot its observed conflict after witness rollback.')
+    witnessed.holder = new PortableRevisionWitness(witnessed.options)
+
+    const recovered = await renderMiddle(target, importedAncestor)
+    assert.equal(recovered.revision, replacementRecord.revision + 1, 'The issuer did not advance beyond the conflict.')
+    const recoveredBundle = await middle.exportDerived(recovered.id, signB)
+    const recoveredRecord = inspectDerived(recoveredBundle).record
+    assert.equal(witnessed.holder.accept(middle.exportDerivedRevisionCheckpoint(checkpointIds, signB)), 1,
+      'The witness did not accept a newer content checkpoint after the conflict.')
+    expectCopy(await invoke('import', recoveredBundle, 'witness-fresh.sqlite', witnessed.descriptor), recoveredRecord,
+      'Witnessed recovery above the conflicting revision')
+    const recoveredLocal = await witnessed.reference().importDerived(recoveredBundle)
+    assert.equal(recoveredLocal.markdown, recovered.markdown, 'Reference recovery did not admit the newly witnessed content.')
+    const witnessedAgent = values['live-agent'] ? await observeAgent(values['live-agent'], directory, recoveredRecord,
+      phases.at(-1).answer, () => invoke('recall', undefined, 'witness-fresh.sqlite', witnessed.descriptor), sessions) : undefined
     evidence.revisionWitness = { freshReceiverWithheld: true, nativeReceiverWithheld: true, replayRejected: true,
       validAfterPublication: replacementRecord.revision, outageWithheld: true, existingReceiverRejectedEqualRevisionFork: true,
-      freshReceiverAcceptedEqualRevisionFork: freshAtFork.records.length === 1, agent: witnessedAgent, wire: witnessed.traffic }
+      witnessedFreshReceiverRejectedEqualRevisionFork: true, unwitnessedFreshReceiverAcceptedEqualRevisionFork: unwitnessedFork.records.length === 1,
+      separateWitnessAcceptedItsFirstCheckpoint: separateView.records.length === 1, bothWitnessesRecordedConflict: otherObserved.records[0].conflict,
+      witnessedConflictRetained: true, conflictSurvivedWitnessRollback: true, recoveredRevision: recovered.revision,
+      agent: witnessedAgent, wire: witnessed.traffic }
   }
   evidence.passed = true
 } catch (error) {

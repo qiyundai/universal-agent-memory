@@ -95,9 +95,34 @@ function receiverOptions(publisher, file, client, clientAddress, proofs) {
   }
 }
 
-function statusFor(record) {
+function readManifest(bundle) {
+  return JSON.parse(Buffer.from(bundle.payload, 'base64url').toString('utf8'))
+}
+
+function manifestCommitment({ version, record, receipts, ancestors }) {
+  return createHash('sha256').update(JSON.stringify({ version, record, receipts, ancestors }), 'utf8').digest('hex')
+}
+
+function statusFor(bundle) {
+  const manifest = readManifest(bundle)
+  const { record } = manifest
   return { record_id: record.id, status: 'available', revision: record.revision,
-    digest: createHash('sha256').update(record.markdown, 'utf8').digest('hex') }
+    digest: createHash('sha256').update(record.markdown, 'utf8').digest('hex'), commitment: manifestCommitment(manifest) }
+}
+
+function withOriginId(manifest, id) {
+  return { ...manifest, record: { ...manifest.record, id } }
+}
+
+function clonedStatus(proof, id, manifest) {
+  return { ...proof, record_id: id, ...(proof.status === 'available' && proof.record_id !== id ?
+    { commitment: manifestCommitment(withOriginId(manifest, id)) } : {}) }
+}
+
+async function snapshotStatuses(origin, records) {
+  const statuses = await origin.checkDerivedExports(records.map(({ id }) => id))
+  assert.ok(statuses.every(({ status }) => status === 'available'))
+  return new Map(statuses.map((status) => [status.record_id, status]))
 }
 
 function artifact(path, id) {
@@ -115,7 +140,7 @@ async function expectUnavailable(receiver, ...records) {
 }
 
 function crowdImportedIndex(file, template, signed, privateKey, origins) {
-  const manifest = JSON.parse(Buffer.from(signed.payload, 'base64url').toString('utf8'))
+  const manifest = readManifest(signed)
   const db = new DatabaseSync(file)
   try {
     db.exec('BEGIN IMMEDIATE')
@@ -130,7 +155,7 @@ function crowdImportedIndex(file, template, signed, privateKey, origins) {
     const cloneSearch = db.prepare('INSERT INTO receiver_derived_import_search(rowid, path, title, markdown) VALUES (?, ?, ?, ?)')
     for (const [index, originId] of origins.entries()) {
       const localId = `derived:!stale-import-${index}`
-      const { payload, signature } = signDerived({ ...manifest, record: { ...manifest.record, id: originId } }, privateKey)
+      const { payload, signature } = signDerived(withOriginId(manifest, originId), privateKey)
       const { rowid } = cloneRecord.get(localId, template.id)
       cloneImport.run(localId, originId, payload, signature, template.id)
       cloneSources.run(localId, template.id)
@@ -189,7 +214,7 @@ async function transferFixture(t) {
 test('imports signed Markdown with both scoped receipts and rejects unsigned changes or missing trust', async (t) => {
   const { id, directory, origin, first, signed, issuers, observations, openDestination, destinationOptions, destinationPolicyOptions } =
     await transferFixture(t)
-  const manifest = JSON.parse(Buffer.from(signed.payload, 'base64url').toString('utf8'))
+  const manifest = readManifest(signed)
   assert.equal(manifest.version, 1)
   assert.equal(manifest.issuer, 'trial')
   assert.equal(manifest.record.id, first.id)
@@ -202,7 +227,7 @@ test('imports signed Markdown with both scoped receipts and rejects unsigned cha
   assert.ok(manifest.receipts.every(({ witness }) => typeof witness === 'string' && witness.length > 0))
   assert.notEqual(manifest.receipts[0].witness, manifest.receipts[1].witness)
   const absent = `derived:${randomUUID()}`
-  assert.deepEqual(await origin.checkDerivedExports([first.id, absent]), [statusFor(first), { record_id: absent, status: 'unavailable' }])
+  assert.deepEqual(await origin.checkDerivedExports([first.id, absent]), [statusFor(signed), { record_id: absent, status: 'unavailable' }])
 
   const destination = openDestination()
   const changed = { ...manifest, record: { ...manifest.record, markdown: 'Untrustedrender with altered instructions.' } }
@@ -255,13 +280,14 @@ test('withholds imported artifacts and descendants when issuer status or the des
 
   const rerendered = await origin.derive(artifact('handoff', first.id), render('\nLayout updated without changing the source notes.'))
   assert.equal(rerendered.revision, first.revision + 1)
-  assert.deepEqual(await origin.checkDerivedExports([first.id]), [statusFor(rerendered)])
+  const refreshedBundle = await origin.exportDerived(first.id, signing)
+  const refreshedStatus = statusFor(refreshedBundle)
+  assert.deepEqual(await origin.checkDerivedExports([first.id]), [refreshedStatus])
   const reopened = openDestination()
   await expectUnavailable(reopened, imported, child)
   assert.deepEqual((await reopened.searchCopiedNotes('transitiveattestation')).records, [])
   await assert.rejects(() => reopened.importDerived(signed))
 
-  const refreshedBundle = await origin.exportDerived(first.id, signing)
   const refreshed = await reopened.importDerived(refreshedBundle)
   assert.equal(refreshed.id, imported.id)
   assert.equal(refreshed.revision, imported.revision + 1)
@@ -273,7 +299,7 @@ test('withholds imported artifacts and descendants when issuer status or the des
   const destinationGrant = policy.fixture.clients.codex.id
   await policy.database.prepare('UPDATE connections SET revoked_at = ? WHERE id = ?').bind(policy.fixture.now, destinationGrant).run()
   try {
-    assert.deepEqual(await origin.checkDerivedExports([first.id]), [statusFor(rerendered)])
+    assert.deepEqual(await origin.checkDerivedExports([first.id]), [refreshedStatus])
     await expectUnavailable(reopened, refreshed, refreshedChild)
     assert.deepEqual((await reopened.searchCopiedNotes('attestedhandoffmarker')).records, [])
     await assert.rejects(() => reopened.importDerived(refreshedBundle))
@@ -290,30 +316,47 @@ test('withholds imported artifacts and descendants when issuer status or the des
 })
 
 test('checks a signed origin ancestor even when the issuer still reports the child as current', async (t) => {
-  const { origin, first, signing, render, issuers, destinationOptions, destinationPolicyOptions } = await transferFixture(t)
+  const { origin, first, signed, signing, render, issuers, destinationOptions, destinationPolicyOptions } = await transferFixture(t)
   const child = await origin.derive(artifact('origin-child'), async ({ readDerivedNote }) =>
     `Originchildmarker ${(await readDerivedNote(first.id)).markdown}`)
   const attestation = await origin.exportDerived(child.id, signing)
-  const manifest = JSON.parse(Buffer.from(attestation.payload, 'base64url').toString('utf8'))
-  assert.deepEqual(manifest.ancestors, [{ id: first.id, revision: first.revision }])
+  const manifest = readManifest(attestation)
+  const originalParentStatus = statusFor(signed)
+  assert.equal(manifest.version, 2)
+  assert.deepEqual(manifest.ancestors, [{ id: first.id, revision: first.revision, commitment: originalParentStatus.commitment }])
   const [cached] = await origin.checkDerivedExports([child.id])
-  assert.deepEqual(cached, statusFor(child))
+  assert.deepEqual(cached, statusFor(attestation))
 
   const statusRequests = []
+  let ancestorOverride
   const destination = new PortableReceiver({ ...destinationOptions,
     publishers: { localPolicyName: new PortableReceiver(destinationPolicyOptions) },
     issuers: { trial: { publicKey: issuers.trial.publicKey, check: async (ids) => {
       statusRequests.push(...ids)
-      return (await origin.checkDerivedExports(ids)).map((status) => status.record_id === child.id ? cached : status)
+      return (await origin.checkDerivedExports(ids)).map((status) => status.record_id === child.id ? cached : ancestorOverride ?? status)
     } } },
   })
   const imported = await destination.importDerived(attestation)
   assert.deepEqual(await destination.recall([imported.id]), { records: [imported], unavailable: [] })
 
+  const parentManifest = readManifest(signed)
+  const competing = signDerived({ ...parentManifest, record: { ...parentManifest.record, title: 'Competing parent title' } }, signing.privateKey)
+  ancestorOverride = statusFor(competing)
+  assert.notEqual(ancestorOverride.commitment, originalParentStatus.commitment)
+  assert.deepEqual({ ...ancestorOverride, commitment: originalParentStatus.commitment }, originalParentStatus)
+  statusRequests.length = 0
+  await expectUnavailable(destination, imported)
+  assert.deepEqual(new Set(statusRequests), new Set([child.id, first.id]))
+  assert.deepEqual(await destination.searchCopiedNotes('originchildmarker'), { records: [], complete: true })
+  await assert.rejects(() => destination.importDerived(attestation))
+  ancestorOverride = undefined
+  assert.deepEqual(await destination.recall([imported.id]), { records: [imported], unavailable: [] })
+
   const parent = await origin.derive(artifact('handoff', first.id), render('\nThe parent layout changed.'))
   assert.equal(parent.revision, first.revision + 1)
+  const parentStatus = statusFor(await origin.exportDerived(parent.id, signing))
   assert.deepEqual(await origin.checkDerivedExports([child.id, first.id]), [
-    { record_id: child.id, status: 'unavailable' }, statusFor(parent),
+    { record_id: child.id, status: 'unavailable' }, parentStatus,
   ])
   statusRequests.length = 0
   await expectUnavailable(destination, imported)
@@ -324,6 +367,7 @@ test('checks a signed origin ancestor even when the issuer still reports the chi
 
 test('finds an independent import behind a full signed cohort sharing a corrected input', async (t) => {
   const { id, origin, originPolicy, first, signed, signing, issuers, destinationOptions, destinationPolicyOptions } = await transferFixture(t)
+  const manifest = readManifest(signed)
   const independentId = randomUUID()
   await insertNote(policy, independentId, first.markdown)
   assert.deepEqual((await originPolicy.importRecords([independentId])).unavailable, [])
@@ -339,11 +383,12 @@ test('finds an independent import behind a full signed cohort sharing a correcte
     issuers: { trial: { publicKey: issuers.trial.publicKey, check: async (ids) => {
       const proofs = await origin.checkDerivedExports([...new Set(ids.map(sourceId))])
       const byId = new Map(proofs.map((proof) => [proof.record_id, proof]))
-      return ids.map((originId) => ({ ...byId.get(sourceId(originId)), record_id: originId }))
+      return ids.map((originId) => clonedStatus(byId.get(sourceId(originId)), originId, manifest))
     } } },
   })
   const mixed = await destination.importDerived(signed)
-  const valid = await destination.importDerived(await origin.exportDerived(independent.id, signing))
+  const independentBundle = await origin.exportDerived(independent.id, signing)
+  const valid = await destination.importDerived(independentBundle)
   crowdImportedIndex(destinationOptions.file, mixed, signed, signing.privateKey, origins)
   const before = await destination.searchCopiedNotes('attestedhandoffmarker')
   assert.equal(before.complete, true)
@@ -353,14 +398,14 @@ test('finds an independent import behind a full signed cohort sharing a correcte
   const correction = await updateNote(policy, id, 'The escort must now sign the revised checklist Ω.')
   assert.equal(correction.revision, 2)
   assert.deepEqual(await origin.checkDerivedExports([first.id, independent.id]), [
-    { record_id: first.id, status: 'unavailable' }, statusFor(independent),
+    { record_id: first.id, status: 'unavailable' }, statusFor(independentBundle),
   ])
   assert.deepEqual(await destination.searchCopiedNotes('attestedhandoffmarker'), { records: [valid], complete: true })
   await expectUnavailable(destination, mixed)
 })
 
 test('reranks a changed signed ancestor cohort without excluding the same ancestor at another issuer', async (t) => {
-  const { id, directory, origin, originOptions, originPolicy, first, signing, issuers, render,
+  const { id, directory, origin, originOptions, originPolicy, first, signed, signing, issuers, render,
     destinationOptions, destinationPolicyOptions } = await transferFixture(t)
   const child = await origin.derive(artifact('handbook-child'), async ({ readDerivedNote }) =>
     (await readDerivedNote(first.id)).markdown)
@@ -371,10 +416,10 @@ test('reranks a changed signed ancestor cohort without excluding the same ancest
   const independentOrigin = new PortableReceiver({ ...originOptions, file: independentFile, publishers: { policy: originPolicy } })
   const independentKey = generateKeyPairSync('ed25519')
   const independentSigned = await independentOrigin.exportDerived(child.id, { issuer: 'independent', privateKey: independentKey.privateKey })
-  const manifest = JSON.parse(Buffer.from(signedChild.payload, 'base64url').toString('utf8'))
-  const independentManifest = JSON.parse(Buffer.from(independentSigned.payload, 'base64url').toString('utf8'))
+  const manifest = readManifest(signedChild)
+  const independentManifest = readManifest(independentSigned)
   assert.deepEqual(independentManifest.record, manifest.record)
-  assert.deepEqual(independentManifest.ancestors, [{ id: first.id, revision: first.revision }])
+  assert.deepEqual(independentManifest.ancestors, [{ id: first.id, revision: first.revision, commitment: statusFor(signed).commitment }])
 
   const origins = Array.from({ length: 256 }, (_, index) => `derived:ancestor-cohort-origin-${index}`)
   const cohort = new Set(origins)
@@ -387,7 +432,7 @@ test('reranks a changed signed ancestor cohort without excluding the same ancest
         for (const originId of ids) if (cohort.has(originId)) checkedCohort.add(originId)
         const proofs = await origin.checkDerivedExports([...new Set(ids.map(sourceId))])
         const byId = new Map(proofs.map((proof) => [proof.record_id, proof]))
-        return ids.map((originId) => ({ ...byId.get(sourceId(originId)), record_id: originId }))
+        return ids.map((originId) => clonedStatus(byId.get(sourceId(originId)), originId, manifest))
       } },
       independent: { publicKey: independentKey.publicKey, check: (ids) => independentOrigin.checkDerivedExports(ids) },
     },
@@ -414,9 +459,9 @@ test('reranks a changed signed ancestor cohort without excluding the same ancest
   assert.equal((await origin.recall([id])).records[0].revision, 1)
   assert.equal((await originPolicy.recall([id])).records[0].revision, 1)
   assert.deepEqual(await origin.checkDerivedExports([child.id, first.id]), [
-    { record_id: child.id, status: 'unavailable' }, statusFor(parent),
+    { record_id: child.id, status: 'unavailable' }, statusFor(await origin.exportDerived(parent.id, signing)),
   ])
-  assert.deepEqual(await independentOrigin.checkDerivedExports([child.id, first.id]), [statusFor(child), statusFor(first)])
+  assert.deepEqual(await independentOrigin.checkDerivedExports([child.id, first.id]), [statusFor(independentSigned), statusFor(signed)])
   checkedCohort.clear()
   assert.deepEqual(await destination.searchCopiedNotes('attestedhandoffmarker'), { records: [independent], complete: true })
   assert.equal(checkedCohort.size, 128)
@@ -434,7 +479,7 @@ test('resumes an interrupted issuer window and retains revision fences across is
   await copyFile(originOptions.file, rollbackFile)
   const rollback = new PortableReceiver({ ...originOptions, file: rollbackFile, publishers: { policy: originPolicy } })
 
-  const cached = new Map([first, child, late].map((record) => [record.id, statusFor(record)]))
+  const cached = await snapshotStatuses(origin, [first, child, late])
   const requests = []
   let journal = origin
   let interruptNext = false
@@ -473,8 +518,10 @@ test('resumes an interrupted issuer window and retains revision fences across is
   assert.deepEqual(await reopened.searchCopiedNotes('originjournalchild'), { records: [], complete: true })
   assert.deepEqual(requests[0], { after: interrupted.cursor, through: interrupted.through, limit: 250 })
   await assert.rejects(() => reopened.importDerived(signedLate), /unavailable/i)
-  cached.set(late.id, statusFor(lateUpdate))
-  const current = await reopened.importDerived(await origin.exportDerived(late.id, signing))
+  const updatedBundle = await origin.exportDerived(late.id, signing)
+  const updatedStatus = statusFor(updatedBundle)
+  cached.set(late.id, updatedStatus)
+  const current = await reopened.importDerived(updatedBundle)
   assert.equal(current.markdown, lateUpdate.markdown)
 
   journal = rollback
@@ -492,7 +539,7 @@ test('resumes an interrupted issuer window and retains revision fences across is
   const destinationGrant = policy.fixture.clients.codex.id
   await policy.database.prepare('UPDATE connections SET revoked_at = ? WHERE id = ?').bind(policy.fixture.now, destinationGrant).run()
   try {
-    assert.deepEqual(await origin.checkDerivedExports([late.id]), [statusFor(lateUpdate)])
+    assert.deepEqual(await origin.checkDerivedExports([late.id]), [updatedStatus])
     await expectUnavailable(openDestination(trusted), current)
     assert.deepEqual((await reopened.searchCopiedNotes('latejournalartifact')).records, [])
   } finally {
@@ -569,7 +616,7 @@ test('enrollment fences a stale import and recovers a restored membership at the
   const racing = await origin.derive(artifact('racing-origin'), render())
   const oldChild = await origin.exportDerived(child.id, signing)
   const signedRacing = await origin.exportDerived(racing.id, signing)
-  const cached = new Map([first, child, late, racing].map((record) => [record.id, statusFor(record)]))
+  const cached = await snapshotStatuses(origin, [first, child, late, racing])
   const principal = { principal: 'destination-fixture' }
   let activeJournal = origin
   let reviseDuringEnrollment = true
@@ -612,9 +659,10 @@ test('enrollment fences a stale import and recovers a restored membership at the
   assert.deepEqual(await destination.searchCopiedNotes('scopeenrollmentmarker'), { records: [], complete: true })
 
   const corrected = await origin.derive(artifact('scoped-child', child.id), renderChild)
-  cached.set(first.id, statusFor(parent))
-  cached.set(child.id, statusFor(corrected))
-  const accepted = await destination.importDerived(await origin.exportDerived(child.id, signing))
+  const correctedBundle = await origin.exportDerived(corrected.id, signing)
+  cached.set(first.id, statusFor(await origin.exportDerived(parent.id, signing)))
+  cached.set(child.id, statusFor(correctedBundle))
+  const accepted = await destination.importDerived(correctedBundle)
   assert.deepEqual(await destination.searchCopiedNotes('scopeenrollmentmarker'), { records: [accepted], complete: true })
   const rejected = assert.rejects(destination.importDerived(signedRacing), /unavailable/i)
   try {
@@ -653,13 +701,13 @@ test('enrollment fences a stale import and recovers a restored membership at the
   assert.notEqual(pages.at(-1).reply.cursor, pages.at(-1).request.after)
 
   const temporarilyUnknown = await origin.derive(artifact('unknown-to-restored-scope'), render())
-  cached.set(temporarilyUnknown.id, statusFor(temporarilyUnknown))
   const signedUnknown = await origin.exportDerived(temporarilyUnknown.id, signing)
+  cached.set(temporarilyUnknown.id, statusFor(signedUnknown))
   await assert.rejects(() => reopened.importDerived(signedUnknown), /enrollment.*unavailable/i)
 
   const duringRevocation = await restored.derive(artifact('revoked-during-scope-enrollment'), render())
-  cached.set(duringRevocation.id, statusFor(duringRevocation))
   const signedRevoked = await restored.exportDerived(duringRevocation.id, signing)
+  cached.set(duringRevocation.id, statusFor(signedRevoked))
   revokeDuringEnrollment = true
   try {
     await assert.rejects(() => reopened.importDerived(signedRevoked), /source.*unavailable/i)

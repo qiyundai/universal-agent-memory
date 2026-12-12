@@ -11,20 +11,37 @@ const payloadFields = ['version', 'issuer', 'record', 'receipts', 'ancestors']
 const recordFields = ['id', 'space_id', 'path', 'title', 'markdown', 'revision', 'status', 'derived']
 const receiptFields = ['endpoint', 'space_id', 'record_id', 'revision', 'witness']
 const ancestorFields = ['id', 'revision']
+const committedAncestorFields = [...ancestorFields, 'commitment']
 const witnessFields = ['version', 'issuer', 'issuer_key', 'nonce', 'records']
 const witnessRecordFields = ['record_id', 'revision']
+const committedWitnessRecordFields = [...witnessRecordFields, 'commitment', 'conflict']
 
 const schema = `
   CREATE TABLE IF NOT EXISTS authority (slot INTEGER PRIMARY KEY, binding TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS witness_authority (slot INTEGER PRIMARY KEY, binding TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS copies (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL, signature TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS observed (id TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT;
-  CREATE TABLE IF NOT EXISTS witness_observed (id TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS witness_observed (
+    id TEXT PRIMARY KEY, revision INTEGER NOT NULL, commitment TEXT, conflict INTEGER NOT NULL DEFAULT 0 CHECK(conflict IN (0, 1))
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS targets (id TEXT PRIMARY KEY, subscription TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS scope (
     slot INTEGER PRIMARY KEY, subscription TEXT NOT NULL, membership TEXT, cursor TEXT, through TEXT, pending INTEGER NOT NULL
   ) STRICT;
 `
+
+const conflictingCommitments = `witness_observed.conflict OR excluded.conflict OR
+  (witness_observed.commitment IS NOT NULL AND excluded.commitment IS NOT NULL AND witness_observed.commitment <> excluded.commitment)`
+const mergeWitnessRevisions = `INSERT INTO witness_observed (id, revision, commitment, conflict) VALUES (?, ?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
+    commitment = CASE
+      WHEN excluded.revision > witness_observed.revision THEN excluded.commitment
+      WHEN ${conflictingCommitments} THEN NULL
+      ELSE coalesce(witness_observed.commitment, excluded.commitment) END,
+    conflict = CASE
+      WHEN excluded.revision > witness_observed.revision THEN excluded.conflict
+      ELSE (${conflictingCommitments}) END
+  WHERE excluded.revision >= witness_observed.revision`
 
 class ResetScope extends Error {}
 
@@ -46,6 +63,10 @@ function avoidsSecrets(value, secrets) {
 
 function revision(value) {
   return Number.isSafeInteger(value) && value > 0
+}
+
+function isCommitment(value) {
+  return typeof value === 'string' && value.length === 64 && /^[a-f0-9]{64}$/u.test(value)
 }
 
 function fields(value, names) {
@@ -111,14 +132,22 @@ function configuredPublishers(values) {
   return publishers
 }
 
-function signedRecord(value, issuer, secrets) {
+function signedPayload(value, key, domain, limit) {
   const bundle = fields(value, ['payload', 'signature'])
-  const bytes = canonicalBase64(bundle.payload, 1024 * 1024)
+  const bytes = canonicalBase64(bundle.payload, limit)
   const signature = canonicalBase64(bundle.signature, 86)
-  requireValue(signature.length === 64 && verify(null, Buffer.from('uam-derived-v1.' + bundle.payload, 'ascii'), issuer.key, signature))
   const json = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
-  const payload = fields(JSON.parse(json), payloadFields)
-  requireValue(payload.version === 1 && payload.issuer === issuer.name)
+  const decoded = JSON.parse(json)
+  requireValue(object(decoded) && (decoded.version === 1 || decoded.version === 2) && signature.length === 64 &&
+    verify(null, Buffer.from(`${domain}-v${decoded.version}.${bundle.payload}`, 'ascii'), key, signature))
+  return { bundle, decoded, json }
+}
+
+function signedRecord(value, issuer, secrets) {
+  const { bundle, decoded, json } = signedPayload(value, issuer.key, 'uam-derived', 1024 * 1024)
+  const payload = fields(decoded, payloadFields)
+  const { version } = payload
+  requireValue(payload.issuer === issuer.name)
   const record = fields(payload.record, recordFields)
   const lengths = { id: 128, space_id: 128, path: 512, title: 256, markdown: 24_000 }
   requireValue(Object.entries(lengths).every(([key, maximum]) => text(record[key], maximum)) &&
@@ -126,7 +155,7 @@ function signedRecord(value, issuer, secrets) {
   requireValue(Array.isArray(payload.receipts) && payload.receipts.length > 0 && payload.receipts.length <= 100 &&
     Array.isArray(payload.ancestors) && payload.ancestors.length <= 100)
   const receipts = payload.receipts.map((receipt) => fields(receipt, receiptFields))
-  const ancestors = payload.ancestors.map((ancestor) => fields(ancestor, ancestorFields))
+  const ancestors = payload.ancestors.map((ancestor) => fields(ancestor, version === 2 ? committedAncestorFields : ancestorFields))
   const receiptIds = new Set()
   const witnesses = new Map()
   for (const receipt of receipts) {
@@ -140,13 +169,15 @@ function signedRecord(value, issuer, secrets) {
   }
   const ids = new Set([record.id])
   for (const ancestor of ancestors) {
-    requireValue(text(ancestor.id, 128) && revision(ancestor.revision) && !ids.has(ancestor.id))
+    requireValue(text(ancestor.id, 128) && revision(ancestor.revision) && !ids.has(ancestor.id) &&
+      (version === 1 || isCommitment(ancestor.commitment)))
     ids.add(ancestor.id)
   }
   requireValue(JSON.stringify({ ...payload, record, receipts, ancestors }) === json)
   const values = [payload.issuer, ...Object.values(record), ...receipts.flatMap(Object.values), ...ancestors.flatMap(Object.values)]
   requireValue(values.every((value) => avoidsSecrets(value, secrets)))
-  return { bundle, record, receipts, origins: [{ id: record.id, revision: record.revision }, ...ancestors] }
+  const commitment = createHash('sha256').update(JSON.stringify({ version, record, receipts, ancestors }), 'utf8').digest('hex')
+  return { bundle, version, record, receipts, origins: [{ id: record.id, revision: record.revision, commitment }, ...ancestors] }
 }
 
 function eventMessage(block) {
@@ -224,49 +255,64 @@ function batches(ids, size) {
   return groups
 }
 
-function remember(db, rows, table = 'observed') {
-  const write = db.prepare(`INSERT INTO ${table} VALUES (?, ?)
+function remember(db, rows) {
+  const write = db.prepare(`INSERT INTO observed VALUES (?, ?)
     ON CONFLICT(id) DO UPDATE SET revision = max(revision, excluded.revision)`)
   for (const row of rows) if (row.revision !== null) write.run(row.record_id, row.revision)
 }
 
-function knownCurrent(db, candidate, table = 'observed') {
-  const observed = db.prepare(`SELECT revision FROM ${table} WHERE id = ?`)
+function knownCurrent(db, candidate) {
+  const observed = db.prepare('SELECT revision FROM observed WHERE id = ?')
   return candidate.origins.every(({ id, revision: expected }) => (observed.get(id)?.revision ?? 0) <= expected)
 }
 
-async function witnessRevisions({ witness, issuer, signal }, ids) {
+function knownWitnessCurrent(db, candidate) {
+  const observed = db.prepare('SELECT revision, commitment, conflict FROM witness_observed WHERE id = ?')
+  return candidate.origins.every(({ id, revision: expected, commitment }) => {
+    const floor = observed.get(id)
+    return !floor || floor.revision < expected || (floor.revision === expected && !floor.conflict &&
+      (!commitment || !floor.commitment || floor.commitment === commitment))
+  })
+}
+
+async function witnessRevisions({ witness, issuer, signal, secrets }, ids) {
   const nonce = randomBytes(16).toString('hex')
   const request = { issuer: issuer.name, issuer_key: issuer.fingerprint, nonce, record_ids: ids }
-  const bundle = fields(await post(witness, witness.url, request, signal), ['payload', 'signature'])
-  const bytes = canonicalBase64(bundle.payload, maxReply)
-  const signature = canonicalBase64(bundle.signature, 86)
-  requireValue(signature.length === 64 &&
-    verify(null, Buffer.from('uam-revision-witness-v1.' + bundle.payload, 'ascii'), witness.key, signature))
-  const json = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
-  const payload = fields(JSON.parse(json), witnessFields)
-  requireValue(payload.version === 1 && payload.issuer === request.issuer && payload.issuer_key === request.issuer_key &&
+  const { decoded, json } = signedPayload(await post(witness, witness.url, request, signal), witness.key, 'uam-revision-witness', maxReply)
+  const payload = fields(decoded, witnessFields)
+  requireValue(payload.issuer === request.issuer && payload.issuer_key === request.issuer_key &&
     payload.nonce === nonce)
-  const records = [...byId(payload.records, ids).values()].map((row) => fields(row, witnessRecordFields))
+  const committed = payload.version === 2
+  const records = [...byId(payload.records, ids).values()].map((row) => fields(row, committed ? committedWitnessRecordFields : witnessRecordFields))
   requireValue(records.every((row) => row.revision === null || revision(row.revision)) &&
     JSON.stringify({ ...payload, records }) === json)
+  if (!committed) return records.map((row) => ({ ...row, commitment: null, conflict: false }))
+  requireValue(records.every((row) => typeof row.conflict === 'boolean' &&
+    (row.revision === null ? row.commitment === null && !row.conflict :
+      row.commitment === null || (!row.conflict && isCommitment(row.commitment) && avoidsSecrets(row.commitment, secrets)))))
   return records
 }
 
 async function witnessedCandidates(db, config, candidates) {
-  const current = (candidate) => knownCurrent(db, candidate) && knownCurrent(db, candidate, 'witness_observed')
+  const current = (candidate) => knownCurrent(db, candidate) && knownWitnessCurrent(db, candidate)
   let eligible = candidates.filter(current)
   if (!eligible.length) return []
+  const rememberWitness = db.prepare(mergeWitnessRevisions)
   const ids = [...new Set(eligible.flatMap((candidate) => candidate.origins.map(({ id }) => id)))]
   const verified = new Map()
   for (const group of batches(ids, 100)) {
     const records = await witnessRevisions(config, group)
-    remember(db, records, 'witness_observed')
-    for (const { record_id, revision } of records) verified.set(record_id, revision)
+    for (const row of records) {
+      verified.set(row.record_id, row)
+      if (row.revision !== null) rememberWitness.run(row.record_id, row.revision, row.commitment, Number(row.conflict))
+    }
     eligible = eligible.filter(current)
     if (!eligible.length) return []
   }
-  requireValue(eligible.every((candidate) => candidate.origins.every(({ id, revision }) => verified.get(id) === revision)))
+  requireValue(eligible.every((candidate) => candidate.origins.every(({ id, revision, commitment }) => {
+    const proof = verified.get(id)
+    return isCommitment(commitment) && proof?.revision === revision && !proof.conflict && proof.commitment === commitment
+  })))
   return eligible
 }
 
@@ -327,21 +373,22 @@ async function drain(db, issuer, signal) {
   return false
 }
 
-async function liveOrigin(db, issuer, candidate, signal) {
+async function liveOrigin(db, { issuer, signal, witness }, candidate) {
+  const requiresCommitment = candidate.version === 2 || Boolean(witness)
   const statuses = new Map()
   for (const group of batches(candidate.origins.map(({ id }) => id), 100)) {
     const rows = byId(await issuerCall(issuer, 'check', { record_ids: group }, signal), group)
     for (const [id, row] of rows) {
       requireValue(row.status === 'unavailable' || (row.status === 'available' && revision(row.revision) &&
-        typeof row.digest === 'string' && row.digest.length === 64 && /^[a-f0-9]{64}$/u.test(row.digest)))
+        isCommitment(row.digest) && (!requiresCommitment || isCommitment(row.commitment))))
       statuses.set(id, row)
     }
   }
   remember(db, [...statuses.values()].filter((row) => row.status === 'available'))
   const expectedDigest = createHash('sha256').update(candidate.record.markdown, 'utf8').digest('hex')
-  return statuses.get(candidate.record.id).digest === expectedDigest && candidate.origins.every(({ id, revision }) => {
+  return statuses.get(candidate.record.id).digest === expectedDigest && candidate.origins.every(({ id, revision, commitment }) => {
     const row = statuses.get(id)
-    return row.status === 'available' && row.revision === revision
+    return row.status === 'available' && row.revision === revision && (!requiresCommitment || row.commitment === commitment)
   })
 }
 
@@ -374,7 +421,7 @@ async function livePublishers({ publishers, publisherHeads, signal }, candidate)
 }
 
 async function verifyLive(db, config, candidate) {
-  return knownCurrent(db, candidate) && await liveOrigin(db, config.issuer, candidate, config.signal) &&
+  return knownCurrent(db, candidate) && await liveOrigin(db, config, candidate) &&
     await livePublishers(config, candidate)
 }
 
@@ -470,6 +517,10 @@ async function execute(input, ids, secrets) {
       requireValue(db.prepare('SELECT binding FROM authority WHERE slot = 1').get().binding === issuer.binding)
       if (witness) db.prepare('INSERT OR IGNORE INTO witness_authority VALUES (1, ?)').run(witness.binding)
       requireValue(db.prepare('SELECT binding FROM witness_authority WHERE slot = 1').get()?.binding === witness?.binding)
+      if (witness && !db.prepare("SELECT 1 FROM pragma_table_info('witness_observed') WHERE name = 'commitment'").get()) {
+        db.exec(`ALTER TABLE witness_observed ADD COLUMN commitment TEXT;
+          ALTER TABLE witness_observed ADD COLUMN conflict INTEGER NOT NULL DEFAULT 0 CHECK(conflict IN (0, 1))`)
+      }
       db.prepare('INSERT OR IGNORE INTO scope VALUES (1, ?, NULL, NULL, NULL, 0)').run(randomUUID())
       const result = await scopedOperation(db, config)
       db.exec('COMMIT')

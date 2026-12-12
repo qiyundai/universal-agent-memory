@@ -1,6 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, KeyObject, sign, verify } from 'node:crypto'
 
-const domain = 'uam-derived-v1.'
+const domains = { 1: 'uam-derived-v1.', 2: 'uam-derived-v2.' }
 const maxDependencies = 100
 const maxEncodedPayload = 1024 * 1024
 const signatureBytes = 64
@@ -13,6 +13,7 @@ const payloadFields = ['version', 'issuer', 'record', 'receipts', 'ancestors']
 const recordFields = ['id', 'space_id', 'path', 'title', 'markdown', 'revision', 'status', 'derived']
 const receiptFields = ['endpoint', 'space_id', 'record_id', 'revision', 'witness']
 const ancestorFields = ['id', 'revision']
+const committedAncestorFields = [...ancestorFields, 'commitment']
 
 function orderedFields(value, names) {
   if (!value || typeof value !== 'object') return undefined
@@ -57,7 +58,7 @@ function validEndpoint(value) {
 
 function canonicalPayload(value) {
   const payload = orderedFields(value, payloadFields)
-  if (!payload || payload.version !== 1 || !validText(payload.issuer, 256)) return undefined
+  if (!payload || (payload.version !== 1 && payload.version !== 2) || !validText(payload.issuer, 256)) return undefined
   const record = orderedFields(payload.record, recordFields)
   if (!record || !validText(record.id, 128) || !validText(record.space_id, 128) || !validText(record.path, 512) ||
     !validText(record.title, 256) || !validText(record.markdown, 24_000) || !validRevision(record.revision) ||
@@ -85,9 +86,11 @@ function canonicalPayload(value) {
 
   const ancestors = []
   const ancestorIds = new Set([record.id])
+  const committed = payload.version === 2
   for (const value of ancestorValues) {
-    const ancestor = orderedFields(value, ancestorFields)
-    if (!ancestor || !validText(ancestor.id, 128) || !validRevision(ancestor.revision) || ancestorIds.has(ancestor.id)) return undefined
+    const ancestor = orderedFields(value, committed ? committedAncestorFields : ancestorFields)
+    if (!ancestor || !validText(ancestor.id, 128) || !validRevision(ancestor.revision) || ancestorIds.has(ancestor.id) ||
+      (committed && (typeof ancestor.commitment !== 'string' || !/^[a-f0-9]{64}$/u.test(ancestor.commitment)))) return undefined
     ancestorIds.add(ancestor.id)
     ancestors.push(ancestor)
   }
@@ -130,7 +133,7 @@ export function signDerived(payload, privateKey) {
   if (!canonical) throw new TypeError('Provide a valid derived attestation payload.')
   const wire = Buffer.from(JSON.stringify(canonical), 'utf8').toString('base64url')
   if (wire.length > maxEncodedPayload) throw new RangeError('The derived attestation payload is too large.')
-  const signature = sign(null, Buffer.from(domain + wire, 'ascii'), ed25519Key(privateKey, 'private')).toString('base64url')
+  const signature = sign(null, Buffer.from(domains[canonical.version] + wire, 'ascii'), ed25519Key(privateKey, 'private')).toString('base64url')
   return { payload: wire, signature }
 }
 
@@ -145,7 +148,7 @@ export function inspectDerived(envelope) {
 export function verifyDerived(envelope, publicKey) {
   try {
     const parsed = readEnvelope(envelope)
-    if (parsed && verify(null, Buffer.from(domain + parsed.wire, 'ascii'), ed25519Key(publicKey, 'public'), parsed.signature)) {
+    if (parsed && verify(null, Buffer.from(domains[parsed.payload.version] + parsed.wire, 'ascii'), ed25519Key(publicKey, 'public'), parsed.signature)) {
       return parsed.payload
     }
   } catch {
@@ -166,4 +169,11 @@ export function issuerFingerprint(publicKey) {
 export function markdownDigest(markdown) {
   if (typeof markdown !== 'string' || !markdown.isWellFormed()) throw new TypeError('Provide valid UTF-8 Markdown text.')
   return createHash('sha256').update(markdown, 'utf8').digest('hex')
+}
+
+export function derivedCommitment(payload) {
+  const canonical = canonicalPayload(payload)
+  if (!canonical) return undefined
+  const { version, record, receipts, ancestors } = canonical
+  return createHash('sha256').update(JSON.stringify({ version, record, receipts, ancestors }), 'utf8').digest('hex')
 }
