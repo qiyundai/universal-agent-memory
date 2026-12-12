@@ -210,6 +210,16 @@ export function appendObservedIssuerRevision(db, id, revision) {
   })
 }
 
+export function issuerRevisionFloors(db, ids) {
+  return savepoint(db, () => {
+    journalAnchor(db)
+    observeRequestedRevisions(db, JSON.stringify(ids))
+    return db.prepare(`SELECT requested.value AS record_id,
+      (SELECT revision FROM receiver_issuer_revisions WHERE record_id = requested.value ORDER BY revision DESC LIMIT 1) AS revision
+      FROM json_each(?) requested ORDER BY requested.key`).all(JSON.stringify(ids)).filter(({ revision }) => revision !== null)
+  })
+}
+
 export function watchIssuerChanges(db, { subscription, record_ids, membership } = {}, { principal } = {}) {
   if (!validSubscription(subscription) || !validText(principal) || !Array.isArray(record_ids) ||
     record_ids.length < 1 || record_ids.length > maxPageSize) throw new TypeError('Provide an issuer subscription, principal, and 1 to 250 record IDs.')

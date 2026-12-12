@@ -1,4 +1,4 @@
-import { createHash, createPublicKey, randomUUID, verify } from 'node:crypto'
+import { createHash, createPublicKey, randomBytes, randomUUID, verify } from 'node:crypto'
 import { lstat, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -11,11 +11,15 @@ const payloadFields = ['version', 'issuer', 'record', 'receipts', 'ancestors']
 const recordFields = ['id', 'space_id', 'path', 'title', 'markdown', 'revision', 'status', 'derived']
 const receiptFields = ['endpoint', 'space_id', 'record_id', 'revision', 'witness']
 const ancestorFields = ['id', 'revision']
+const witnessFields = ['version', 'issuer', 'issuer_key', 'nonce', 'records']
+const witnessRecordFields = ['record_id', 'revision']
 
 const schema = `
   CREATE TABLE IF NOT EXISTS authority (slot INTEGER PRIMARY KEY, binding TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS witness_authority (slot INTEGER PRIMARY KEY, binding TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS copies (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL, signature TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS observed (id TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS witness_observed (id TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS targets (id TEXT PRIMARY KEY, subscription TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS scope (
     slot INTEGER PRIMARY KEY, subscription TEXT NOT NULL, membership TEXT, cursor TEXT, through TEXT, pending INTEGER NOT NULL
@@ -73,13 +77,25 @@ function authorityKey(url, space) {
   return JSON.stringify([url, space])
 }
 
-function configuredIssuer(value) {
-  requireValue(object(value) && text(value.name, 256))
+function signingAuthority(value) {
+  requireValue(object(value))
   const url = endpoint(value.endpoint, true)
   const bytes = canonicalBase64(value.public_key, 128)
   const key = createPublicKey({ key: bytes, format: 'der', type: 'spki' })
   requireValue(key.asymmetricKeyType === 'ed25519' && key.export({ format: 'der', type: 'spki' }).equals(bytes))
-  return { name: value.name, url, key, bearer: credential(value.bearer), binding: JSON.stringify([value.name, url.href, value.public_key]) }
+  return { url, key, bearer: credential(value.bearer) }
+}
+
+function configuredIssuer(value) {
+  const authority = signingAuthority(value)
+  requireValue(text(value.name, 256))
+  const fingerprint = createHash('sha256').update(authority.key.export({ format: 'der', type: 'spki' })).digest('base64url')
+  return { ...authority, name: value.name, fingerprint, binding: JSON.stringify([value.name, authority.url.href, value.public_key]) }
+}
+
+function configuredWitness(value) {
+  const authority = signingAuthority(value)
+  return { ...authority, binding: JSON.stringify([authority.url.href, value.public_key]) }
 }
 
 function configuredPublishers(values) {
@@ -208,15 +224,50 @@ function batches(ids, size) {
   return groups
 }
 
-function remember(db, rows) {
-  const write = db.prepare(`INSERT INTO observed VALUES (?, ?)
+function remember(db, rows, table = 'observed') {
+  const write = db.prepare(`INSERT INTO ${table} VALUES (?, ?)
     ON CONFLICT(id) DO UPDATE SET revision = max(revision, excluded.revision)`)
   for (const row of rows) if (row.revision !== null) write.run(row.record_id, row.revision)
 }
 
-function knownCurrent(db, candidate) {
-  const observed = db.prepare('SELECT revision FROM observed WHERE id = ?')
+function knownCurrent(db, candidate, table = 'observed') {
+  const observed = db.prepare(`SELECT revision FROM ${table} WHERE id = ?`)
   return candidate.origins.every(({ id, revision: expected }) => (observed.get(id)?.revision ?? 0) <= expected)
+}
+
+async function witnessRevisions({ witness, issuer, signal }, ids) {
+  const nonce = randomBytes(16).toString('hex')
+  const request = { issuer: issuer.name, issuer_key: issuer.fingerprint, nonce, record_ids: ids }
+  const bundle = fields(await post(witness, witness.url, request, signal), ['payload', 'signature'])
+  const bytes = canonicalBase64(bundle.payload, maxReply)
+  const signature = canonicalBase64(bundle.signature, 86)
+  requireValue(signature.length === 64 &&
+    verify(null, Buffer.from('uam-revision-witness-v1.' + bundle.payload, 'ascii'), witness.key, signature))
+  const json = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+  const payload = fields(JSON.parse(json), witnessFields)
+  requireValue(payload.version === 1 && payload.issuer === request.issuer && payload.issuer_key === request.issuer_key &&
+    payload.nonce === nonce)
+  const records = [...byId(payload.records, ids).values()].map((row) => fields(row, witnessRecordFields))
+  requireValue(records.every((row) => row.revision === null || revision(row.revision)) &&
+    JSON.stringify({ ...payload, records }) === json)
+  return records
+}
+
+async function witnessedCandidates(db, config, candidates) {
+  const current = (candidate) => knownCurrent(db, candidate) && knownCurrent(db, candidate, 'witness_observed')
+  let eligible = candidates.filter(current)
+  if (!eligible.length) return []
+  const ids = [...new Set(eligible.flatMap((candidate) => candidate.origins.map(({ id }) => id)))]
+  const verified = new Map()
+  for (const group of batches(ids, 100)) {
+    const records = await witnessRevisions(config, group)
+    remember(db, records, 'witness_observed')
+    for (const { record_id, revision } of records) verified.set(record_id, revision)
+    eligible = eligible.filter(current)
+    if (!eligible.length) return []
+  }
+  requireValue(eligible.every((candidate) => candidate.origins.every(({ id, revision }) => verified.get(id) === revision)))
+  return eligible
 }
 
 function currentScope(db) {
@@ -327,8 +378,19 @@ async function verifyLive(db, config, candidate) {
     await livePublishers(config, candidate)
 }
 
+function* savedCopies(db, { ids, issuer, secrets }) {
+  const read = db.prepare('SELECT payload, signature FROM copies WHERE id = ?')
+  for (const id of ids) {
+    const saved = read.get(id)
+    if (!saved) continue
+    const copy = signedRecord(saved, issuer, secrets)
+    requireValue(copy.record.id === id)
+    yield copy
+  }
+}
+
 async function scopedOperation(db, config) {
-  const { issuer, signal, ids, importing, input, secrets } = config
+  const { issuer, signal, ids, importing, input, secrets, witness } = config
   const empty = { records: [], complete: false }
   let candidate
   if (importing) {
@@ -340,6 +402,11 @@ async function scopedOperation(db, config) {
     }
   }
   try {
+    let witnessed
+    if (witness) {
+      witnessed = await witnessedCandidates(db, config, importing ? [candidate] : [...savedCopies(db, config)])
+      if (!witnessed.length) return { records: [], complete: true }
+    }
     if (!await enrollPending(db, issuer, signal)) return empty
     if (importing) {
       const { id, revision } = candidate.record
@@ -356,12 +423,7 @@ async function scopedOperation(db, config) {
     }
     if (!await drain(db, issuer, signal)) return empty
     const records = []
-    const read = db.prepare('SELECT payload, signature FROM copies WHERE id = ?')
-    for (const id of ids) {
-      const saved = read.get(id)
-      if (!saved) continue
-      const copy = signedRecord(saved, issuer, secrets)
-      requireValue(copy.record.id === id)
+    for (const copy of witnessed ?? savedCopies(db, config)) {
       if (await verifyLive(db, config, copy)) records.push(copy.record)
     }
     return { records, complete: true }
@@ -392,10 +454,12 @@ async function execute(input, ids, secrets) {
   requireValue(process.env.NODE_USE_ENV_PROXY !== '1' && !process.execArgv.includes('--use-env-proxy') &&
     !/(?:^|[\s"])--use-env-proxy(?:[\s"=]|$)/u.test(process.env.NODE_OPTIONS ?? ''))
   const issuer = { ...configuredIssuer(input.issuer), secrets }
-  requireValue(avoidsSecrets(issuer.binding, secrets))
+  const witness = input.revision_witness === undefined ? undefined : configuredWitness(input.revision_witness)
+  requireValue(!witness || !witness.key.export({ format: 'der', type: 'spki' }).equals(issuer.key.export({ format: 'der', type: 'spki' })))
+  requireValue(avoidsSecrets(issuer.binding, secrets) && avoidsSecrets(witness?.binding, secrets))
   const publishers = configuredPublishers(input.publishers)
   const file = await scratchFile(input.file)
-  const config = { input, issuer, publishers, ids, secrets, publisherHeads: new Map(),
+  const config = { input, issuer, witness, publishers, ids, secrets, publisherHeads: new Map(),
     importing: input.operation === 'import', signal: AbortSignal.timeout(20_000) }
   const db = new DatabaseSync(file)
   try {
@@ -404,6 +468,8 @@ async function execute(input, ids, secrets) {
       db.exec(schema)
       db.prepare('INSERT OR IGNORE INTO authority VALUES (1, ?)').run(issuer.binding)
       requireValue(db.prepare('SELECT binding FROM authority WHERE slot = 1').get().binding === issuer.binding)
+      if (witness) db.prepare('INSERT OR IGNORE INTO witness_authority VALUES (1, ?)').run(witness.binding)
+      requireValue(db.prepare('SELECT binding FROM witness_authority WHERE slot = 1').get()?.binding === witness?.binding)
       db.prepare('INSERT OR IGNORE INTO scope VALUES (1, ?, NULL, NULL, NULL, 0)').run(randomUUID())
       const result = await scopedOperation(db, config)
       db.exec('COMMIT')
@@ -435,7 +501,8 @@ try {
   const input = await inputCommand()
   requireValue(object(input))
   const configs = Array.isArray(input.publishers) ? input.publishers : []
-  secrets = [input.issuer, ...configs].map((entry) => entry?.bearer).filter((value) => typeof value === 'string' && value.length)
+  secrets = [input.issuer, input.revision_witness, ...configs].map((entry) => entry?.bearer)
+    .filter((value) => typeof value === 'string' && value.length)
   requireValue(Array.isArray(input.record_ids) && input.record_ids.length <= 100 && input.record_ids.every((id) => text(id, 128)))
   ids = [...new Set(input.record_ids)].filter((id) => !secrets.some((secret) => id.includes(secret)))
   outcome = await execute(input, ids, secrets)

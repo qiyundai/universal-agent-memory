@@ -29,6 +29,8 @@ const changesResult = z.union([resetResult, z.strictObject({
   changes: z.array(z.strictObject({ record_id: recordId, revision })).max(250),
   cursor, through: cursor, has_more: z.boolean(),
 })])
+const revisionWitnessRequest = z.strictObject({ issuer: text(256), issuer_key: z.string().regex(/^[A-Za-z0-9_-]{43}$/u),
+  nonce: z.string().regex(/^[0-9a-f]{32}$/u), record_ids: recordIds(100) })
 
 class InvalidRequest extends Error {
   constructor(status, code) {
@@ -127,6 +129,29 @@ export async function openSignedIssuerEndpoint(receiver, { observe } = {}) {
     jsonResponse(outgoing, status, result)
   })
   return { ...endpoint, token }
+}
+
+export async function openRevisionWitnessEndpoint(check, { observe } = {}) {
+  const token = randomBytes(32).toString('base64url')
+  const bearer = Buffer.from(`Bearer ${token}`, 'utf8')
+  const server = await openLoopback(async (incoming, outgoing) => {
+    if (incoming.url !== '/check') return jsonResponse(outgoing, 404, { error: 'not_found' })
+    let status = 200
+    let body
+    let result
+    try {
+      if (!matchesBearer(incoming.headers.authorization, bearer)) throw new InvalidRequest(401, 'unauthorized')
+      if (incoming.method !== 'POST') throw new InvalidRequest(405, 'method_not_allowed')
+      body = await jsonInput(incoming, revisionWitnessRequest)
+      result = await check(body)
+    } catch (error) {
+      status = error instanceof InvalidRequest ? error.status : 503
+      result = { error: error instanceof InvalidRequest ? error.message : 'witness_unavailable' }
+    }
+    if (observe) await observe(safeObservation({ request: body, status }, [token]))
+    jsonResponse(outgoing, status, result)
+  })
+  return { ...server, endpoint: `${server.endpoint}/check`, token }
 }
 
 const witnessRequest = z.strictObject({

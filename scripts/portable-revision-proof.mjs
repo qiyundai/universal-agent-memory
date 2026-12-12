@@ -1,0 +1,143 @@
+import { createPrivateKey, createPublicKey, KeyObject, sign, verify } from 'node:crypto'
+import { issuerFingerprint } from './portable-attestations.mjs'
+
+const checkpoint = {
+  domain: 'uam-revision-checkpoint-v1.',
+  input: ['issuer', 'records'],
+  payload: ['version', 'issuer', 'issuer_key', 'records'],
+  hasNonce: false,
+}
+const witness = {
+  domain: 'uam-revision-witness-v1.',
+  input: ['issuer', 'issuer_key', 'nonce', 'records'],
+  payload: ['version', 'issuer', 'issuer_key', 'nonce', 'records'],
+  hasNonce: true,
+}
+const envelopeFields = ['payload', 'signature']
+const rowFields = ['record_id', 'revision']
+const maxRecords = 100
+const maxEncodedPayload = 128 * 1024
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
+function exactFields(value, names) {
+  if (!value || typeof value !== 'object') return undefined
+  const prototype = Object.getPrototypeOf(value)
+  if ((prototype !== Object.prototype && prototype !== null) || Reflect.ownKeys(value).length !== names.length) return undefined
+  const result = {}
+  for (const name of names) {
+    const field = Object.getOwnPropertyDescriptor(value, name)
+    if (!field?.enumerable || !Object.hasOwn(field, 'value')) return undefined
+    result[name] = field.value
+  }
+  return result
+}
+
+function decodeBase64url(value, limit) {
+  if (typeof value !== 'string' || value.length > limit || !/^[a-zA-Z0-9_-]+$/u.test(value)) return undefined
+  const bytes = Buffer.from(value, 'base64url')
+  return bytes.toString('base64url') === value ? bytes : undefined
+}
+
+function validText(value, limit) {
+  return typeof value === 'string' && value.length <= limit && value.trim().length > 0 && !value.includes('\0') && value.isWellFormed()
+}
+
+function canonicalPayload(value, kind) {
+  const payload = exactFields(value, kind.payload)
+  if (!payload || payload.version !== 1 || !validText(payload.issuer, 256) || decodeBase64url(payload.issuer_key, 43)?.length !== 32) {
+    return undefined
+  }
+  if (kind.hasNonce && (typeof payload.nonce !== 'string' || payload.nonce.length !== 32 || /[^0-9a-f]/u.test(payload.nonce))) {
+    return undefined
+  }
+  const { records } = payload
+  if (!Array.isArray(records) || records.length < 1 || records.length > maxRecords || Reflect.ownKeys(records).length !== records.length + 1) {
+    return undefined
+  }
+  const result = []
+  const ids = new Set()
+  for (let index = 0; index < records.length; index++) {
+    const item = Object.getOwnPropertyDescriptor(records, String(index))
+    if (!item?.enumerable || !Object.hasOwn(item, 'value')) return undefined
+    const row = exactFields(item.value, rowFields)
+    if (!row || !validText(row.record_id, 128) || ids.has(row.record_id)) return undefined
+    if (!(kind.hasNonce && row.revision === null) && (!Number.isSafeInteger(row.revision) || row.revision < 1)) return undefined
+    ids.add(row.record_id)
+    result.push(row)
+  }
+  return { ...payload, records: result }
+}
+
+function privateEd25519(value) {
+  let key = value
+  if (!(key instanceof KeyObject)) {
+    const pem = Buffer.isBuffer(key) ? key.toString('utf8') : key
+    if (typeof pem !== 'string' || !pem.trimStart().startsWith('-----BEGIN PRIVATE KEY-----')) {
+      throw new TypeError('Provide an Ed25519 private key.')
+    }
+    key = createPrivateKey(pem)
+  }
+  if (key.type !== 'private' || key.asymmetricKeyType !== 'ed25519') throw new TypeError('Provide an Ed25519 private key.')
+  return key
+}
+
+function signProof(value, privateKey, kind) {
+  const input = exactFields(value, kind.input)
+  if (!input) throw new TypeError('Provide a revision proof payload.')
+  const key = privateEd25519(privateKey)
+  const issuerKey = kind.hasNonce ? input.issuer_key : issuerFingerprint(createPublicKey(key))
+  const payload = canonicalPayload({ version: 1, ...input, issuer_key: issuerKey }, kind)
+  if (!payload) throw new TypeError('Provide a valid revision proof payload.')
+  const wire = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')
+  if (wire.length > maxEncodedPayload) throw new RangeError('The revision proof is too large.')
+  return { payload: wire, signature: sign(null, Buffer.from(kind.domain + wire, 'ascii'), key).toString('base64url') }
+}
+
+function readEnvelope(envelope, kind) {
+  try {
+    const value = exactFields(envelope, envelopeFields)
+    if (!value) return undefined
+    const payloadBytes = decodeBase64url(value.payload, maxEncodedPayload)
+    const signature = decodeBase64url(value.signature, 86)
+    if (!payloadBytes || signature?.length !== 64) return undefined
+    const json = utf8.decode(payloadBytes)
+    const payload = canonicalPayload(JSON.parse(json), kind)
+    if (!payload || JSON.stringify(payload) !== json) return undefined
+    return { payload, wire: value.payload, signature }
+  } catch {
+    return undefined
+  }
+}
+
+function verifyProof(envelope, publicKey, kind) {
+  try {
+    const proof = readEnvelope(envelope, kind)
+    if (!proof) return undefined
+    const key = Buffer.isBuffer(publicKey) ? publicKey.toString('utf8') : publicKey
+    const fingerprint = issuerFingerprint(key)
+    if (!fingerprint || (!kind.hasNonce && fingerprint !== proof.payload.issuer_key)) return undefined
+    return verify(null, Buffer.from(kind.domain + proof.wire, 'ascii'), key, proof.signature) ? proof.payload : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function signRevisionCheckpoint(payload, privateKey) {
+  return signProof(payload, privateKey, checkpoint)
+}
+
+export function inspectRevisionCheckpoint(envelope) {
+  return readEnvelope(envelope, checkpoint)?.payload
+}
+
+export function verifyRevisionCheckpoint(envelope, publicKey) {
+  return verifyProof(envelope, publicKey, checkpoint)
+}
+
+export function signRevisionWitness(payload, privateKey) {
+  return signProof(payload, privateKey, witness)
+}
+
+export function verifyRevisionWitness(envelope, publicKey) {
+  return verifyProof(envelope, publicKey, witness)
+}

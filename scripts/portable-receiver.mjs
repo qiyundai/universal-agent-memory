@@ -270,8 +270,16 @@ export class PortableReceiver {
       if (issuer.watch !== undefined && (typeof issuer.watch !== 'function' || !issuer.changes)) {
         throw new TypeError('Scoped issuer enrollment needs an authenticated enrollment and journal reader.')
       }
+      const revisionWitness = issuer.revisionWitness
+      if (revisionWitness !== undefined) {
+        const witnessKey = issuerFingerprint(revisionWitness?.publicKey)
+        if (!fingerprint || !witnessKey || witnessKey === fingerprint || typeof revisionWitness.check !== 'function') {
+          throw new TypeError('A revision witness needs its own pinned Ed25519 key and an authenticated reader.')
+        }
+      }
       return [name, { publicKey: issuer.publicKey, fingerprint, check: issuer.check.bind(issuer), changes: issuer.changes?.bind(issuer),
-        watch: issuer.watch?.bind(issuer) }]
+        watch: issuer.watch?.bind(issuer), revisionWitness: revisionWitness &&
+          { publicKey: revisionWitness.publicKey, check: revisionWitness.check.bind(revisionWitness) } }]
     }))
     this.#derivations = new PortableDerivations({
       database: (action) => this.#database(action),
@@ -826,6 +834,10 @@ export class PortableReceiver {
 
   watchDerivedExportChanges(options, authorization) {
     return this.#derivations.watchExportChanges(options, authorization)
+  }
+
+  exportDerivedRevisionCheckpoint(recordIds, options) {
+    return this.#derivations.exportRevisionCheckpoint(recordIdsForRequest(recordIds), options)
   }
 
   importDerived(attestation) {

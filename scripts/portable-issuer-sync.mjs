@@ -20,6 +20,11 @@ const schema = `
     revision INTEGER NOT NULL CHECK(revision > 0),
     PRIMARY KEY (issuer, fingerprint, record_id)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS receiver_required_revision_witnesses (
+    issuer TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY (issuer, fingerprint)
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS receiver_issuer_follow_streams (
     issuer TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
@@ -96,7 +101,7 @@ function checkedEnrollment(raw, subscription, ids) {
   return { membership: raw.membership, revisions }
 }
 
-async function requestIssuer(read, request) {
+export async function requestIssuer(read, request) {
   const abort = new AbortController()
   let timer
   try {
@@ -153,6 +158,28 @@ export class PortableIssuerSync {
       ON r.issuer = json_extract(input.value, '$.issuer') AND r.fingerprint = json_extract(input.value, '$.fingerprint')
       AND r.record_id = json_extract(input.value, '$.id') WHERE r.revision > json_extract(input.value, '$.revision') LIMIT 1`)
       .get(JSON.stringify(refs))
+  }
+
+  witnessRequired(issuer, fingerprint) {
+    return this.database((db) => Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'receiver_required_revision_witnesses'").get() &&
+      db.prepare('SELECT 1 FROM receiver_required_revision_witnesses WHERE issuer = ? AND fingerprint = ?').get(issuer, fingerprint)))
+  }
+
+  requireWitness(issuer, fingerprint) {
+    this.write((db) => {
+      db.exec(schema)
+      db.prepare('INSERT OR IGNORE INTO receiver_required_revision_witnesses VALUES (?, ?)').run(issuer, fingerprint)
+    })
+  }
+
+  rememberWitness(issuer, fingerprint, rows) {
+    this.write((db) => db.prepare(storeObserved).run(issuer, fingerprint, JSON.stringify(rows.filter(({ revision }) => revision !== null))))
+  }
+
+  witnessedScopes() {
+    return this.database((db) => db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'receiver_required_revision_witnesses'").get() ?
+      db.prepare('SELECT issuer, fingerprint FROM receiver_required_revision_witnesses').all()
+        .filter(({ issuer, fingerprint }) => this.issuers.get(issuer)?.fingerprint === fingerprint) : [])
   }
 
   #scope(issuer, fingerprint) {

@@ -111,6 +111,22 @@ On `import`, the input includes one origin ID and its `bundle`. Verify the signa
 
 The trial also restores an earlier issuer journal and status view while the publisher receipts remain current. A receiver that already observed the newer ancestor must keep the old handoff unavailable during and after re-enrollment. A new receiver with no earlier observation can accept the old handoff if every authority it checks presents the restored state as current. The evidence records both outcomes. Pass `--live-agent claude` to exercise the independent receiver through fresh Claude Code sessions, or `--live-agent codex --codex-home /path/to/clean-authenticated-codex-profile` for Codex.
 
+### Require a revision witness
+
+To protect first-time receivers from issuer rollback, configure the receiver with a separately operated revision witness. After the issuer commits the root and signed ancestor revisions, call `exportDerivedRevisionCheckpoint(ids, { issuer, privateKey })` and deliver that signed checkpoint to the witness. The witness verifies it with the pinned issuer key and stores the highest observed revision for each exact issuer key and record ID. Replaying a lower checkpoint never reduces the stored revision. The witness holds revision metadata and keeps its own signing key separate from the issuer.
+
+Configure `issuers.name.revisionWitness` with the witness's `publicKey` and an authenticated `check(request, { signal })` callback. The request contains `issuer`, `issuer_key`, a fresh `nonce`, and exact `record_ids`. A valid response signs the same issuer, key, and nonce and returns one `{ record_id, revision }` row per requested ID. A `null` revision means the witness has no observation. With this option enabled, a copy's signed root and ancestor revisions have to match the witness before the receiver checks live issuer status and source grants. A higher witness revision supersedes the copy. If a needed revision is missing or the witness is behind or unreachable, the receiver withholds that copy. Keep the required witness configured when reopening the store.
+
+Both checkpoint and witness envelopes have unpadded base64url `payload` and `signature` fields. Payloads are compact UTF-8 JSON in the field orders below. The `issuer_key` value is the unpadded base64url SHA-256 digest of the issuer's DER SPKI key, and the nonce is 32 lowercase hexadecimal characters. Checkpoint signatures cover `uam-revision-checkpoint-v1.` followed by the encoded payload. Witness signatures cover `uam-revision-witness-v1.` followed by their encoded payload, using the witness's own Ed25519 key.
+
+| Proof | Fields in order |
+|---|---|
+| Checkpoint | `version` (1), `issuer`, `issuer_key`, `records` |
+| Witness response | `version` (1), `issuer`, `issuer_key`, `nonce`, `records` |
+| Revision row | `record_id`, `revision` |
+
+Run `npm run test:portable-witness-interop` to compare fresh receivers against the same rolled-back issuer. This mode also exercises replay of an old witness response and witness outage and recovery. For a custom adapter, the input adds `revision_witness` with the authenticated `endpoint`, `bearer`, and `public_key` (unpadded base64url Ed25519 SPKI). Post the witness request as JSON to that endpoint. The test assumes the witness has received the newer checkpoint and still retains it. Independence and checkpoint delivery matter if the issuer rolls back before the new revision reaches the witness. The trial also makes the issuer sign different Markdown at the same revision on a restored branch. A fresh receiver can accept that fork while the revision witness still reports the same number. Distinguishing that conflict requires a witness that commits to the content or lineage as well as the revision.
+
 ## Pilot configuration and recovery
 
 Bind a private Cloudflare R2 bucket as `PORTABILITY_BUCKET` on each environment that enables archive import and export. Keep the bucket private. Archive uploads in hosted environments are restricted to vaults or organizations in `UAM_PILOT_VAULTS`. Users download through the authenticated vault route, and a space manager can remove attachments under **Import memories → Manage attachments**. Configure a periodic Worker cleanup invocation for expired previews and unpublished objects. The application also cleans up when imports are staged or discarded.

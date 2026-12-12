@@ -1,7 +1,8 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { inspectDerived, markdownDigest, signDerived, verifyDerived } from './portable-attestations.mjs'
-import { appendIssuerRevision, appendObservedIssuerRevision, readIssuerChanges, watchIssuerChanges } from './portable-issuer-journal.mjs'
-import { excludeObservedIssuerRevisions, PortableIssuerSync } from './portable-issuer-sync.mjs'
+import { appendIssuerRevision, appendObservedIssuerRevision, issuerRevisionFloors, readIssuerChanges, watchIssuerChanges } from './portable-issuer-journal.mjs'
+import { excludeObservedIssuerRevisions, PortableIssuerSync, requestIssuer } from './portable-issuer-sync.mjs'
+import { signRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
 
 const maxDependencies = 100
 const maxResults = 20
@@ -171,23 +172,8 @@ function statusRows(ids, rows) {
   return statuses
 }
 
-async function checkIssuer(issuer, ids) {
-  const abort = new AbortController()
-  let timer
-  try {
-    const deadline = new Promise((resolve) => {
-      timer = setTimeout(() => {
-        abort.abort()
-        resolve(undefined)
-      }, 5000)
-    })
-    const rows = await Promise.race([issuer.check(ids, { signal: abort.signal }), deadline])
-    return statusRows(ids, rows)
-  } catch {
-    return undefined
-  } finally {
-    clearTimeout(timer)
-  }
+function originIds(entries) {
+  return [...new Set(entries.flatMap(({ originId, ancestors }) => [originId, ...ancestors.map(({ id }) => id)]))]
 }
 
 function qualifiedReceipts(payload) {
@@ -271,6 +257,24 @@ export class PortableDerivations {
       digest: markdownDigest(payload.record.markdown), receipts: qualifiedReceipts(payload), ancestors: payload.ancestors }
   }
 
+  async #witnessFloors(issuer, configuration, ids) {
+    const { fingerprint, revisionWitness } = configuration
+    this.issuerSync.requireWitness(issuer, fingerprint)
+    const floors = new Map()
+    for (let offset = 0; offset < ids.length; offset += maxDependencies) {
+      const record_ids = ids.slice(offset, offset + maxDependencies)
+      const nonce = randomBytes(16).toString('hex')
+      const response = await requestIssuer(revisionWitness.check, { issuer, issuer_key: fingerprint, nonce, record_ids })
+      const proof = verifyRevisionWitness(response, revisionWitness.publicKey)
+      const requested = new Set(record_ids)
+      if (!proof || proof.issuer !== issuer || proof.issuer_key !== fingerprint || proof.nonce !== nonce ||
+        proof.records.length !== requested.size || proof.records.some(({ record_id }) => !requested.has(record_id))) return undefined
+      this.issuerSync.rememberWitness(issuer, fingerprint, proof.records)
+      for (const { record_id, revision } of proof.records) floors.set(record_id, revision)
+    }
+    return floors
+  }
+
   async #verifyOrigins(entries) {
     const ids = [...new Set(entries.flatMap(({ ancestors }) => ancestors.map(({ id }) => id)))]
     const parents = new Map(this.#load(ids, true).map((entry) => [entry.record.id, entry]))
@@ -286,18 +290,45 @@ export class PortableDerivations {
     const outdated = new Set()
     const supersededAncestors = []
     let complete = true
+    let witnessedSupersession = false
     await Promise.all([...groups].map(async ([name, group]) => {
-      const originIds = [...new Set(group.flatMap(({ originId, ancestors }) => [originId, ...ancestors.map(({ id }) => id)]))]
+      const issuer = this.issuers.get(name)
+      let eligible = group
+      if (issuer.revisionWitness) {
+        const floors = await this.#witnessFloors(name, issuer, originIds(group))
+        if (!floors) {
+          complete = false
+          return
+        }
+        eligible = group.filter(({ id, originId, revision, ancestors }) => {
+          const changed = ancestors.filter((ancestor) => floors.get(ancestor.id) > ancestor.revision)
+          if (floors.get(originId) > revision || changed.length) {
+            outdated.add(id)
+            checked.add(id)
+            witnessedSupersession = true
+            for (const ancestor of changed) supersededAncestors.push({ ...ancestor, issuer: name })
+            return false
+          }
+          if (floors.get(originId) === revision && ancestors.every((ancestor) => floors.get(ancestor.id) === ancestor.revision)) return true
+          complete = false
+          return false
+        })
+      } else if (this.issuerSync.witnessRequired(name, issuer.fingerprint)) {
+        complete = false
+        return
+      }
+      const idsToCheck = originIds(eligible)
       const current = new Map()
-      for (let offset = 0; offset < originIds.length; offset += maxDependencies) {
-        const statuses = await checkIssuer(this.issuers.get(name), originIds.slice(offset, offset + maxDependencies))
+      for (let offset = 0; offset < idsToCheck.length; offset += maxDependencies) {
+        const batch = idsToCheck.slice(offset, offset + maxDependencies)
+        const statuses = statusRows(batch, await requestIssuer(issuer.check, batch))
         if (!statuses) {
           complete = false
           return
         }
         for (const [id, status] of statuses) current.set(id, status)
       }
-      for (const { id, originId, revision, digest, ancestors } of group) {
+      for (const { id, originId, revision, digest, ancestors } of eligible) {
         checked.add(id)
         const status = current.get(originId)
         for (const ancestor of ancestors) {
@@ -327,7 +358,7 @@ export class PortableDerivations {
       const originInputs = inputs.flatMap(({ id }) => imports.get(id) ?? [])
       return [{ ...entry, receipts: proof?.receipts ?? entry.receipts, originInputs }]
     })
-    return { records, rejected, complete, supersededAncestors }
+    return { records, rejected, complete, supersededAncestors, witnessedSupersession }
   }
 
   async #verifyTogether(publisher, ids, witnesses, expectedHead) {
@@ -441,6 +472,7 @@ export class PortableDerivations {
     return { records: current, complete: origins.complete && [...proofs.values()].every(Boolean),
       primaryComplete: !excludePrimary && (!proofs.has(this.primary) || Boolean(proofs.get(this.primary))),
       supersededAncestors: origins.supersededAncestors,
+      witnessedSupersession: origins.witnessedSupersession,
       superseded: [...proofs.values()].flatMap((proof) => proof?.superseded ?? []) }
   }
 
@@ -499,7 +531,8 @@ export class PortableDerivations {
     let complete = issuerChanges.complete
     let primaryComplete = !excludePrimary
     for (let pass = 0; pass < maxSearchPasses; pass++) {
-      const { entries, atLimit } = this.#searchCandidates(match, excludePrimary, excluded, excludedAncestors, issuerChanges.proofs)
+      const issuerProofs = [...issuerChanges.proofs, ...this.issuerSync.witnessedScopes()]
+      const { entries, atLimit } = this.#searchCandidates(match, excludePrimary, excluded, excludedAncestors, issuerProofs)
       const admitted = await this.#admit(entries, expectedHead, excludePrimary, { rankOverflow: atLimit })
       complete &&= admitted.complete
       primaryComplete &&= admitted.primaryComplete
@@ -513,7 +546,7 @@ export class PortableDerivations {
       for (const ancestor of admitted.supersededAncestors) {
         excludedAncestors.set(JSON.stringify([ancestor.issuer, ancestor.id, ancestor.revision]), ancestor)
       }
-      if (before === excluded.size + excludedAncestors.size) break
+      if (before === excluded.size + excludedAncestors.size && !admitted.witnessedSupersession) break
     }
     return { records, complete: false, primaryComplete }
   }
@@ -546,6 +579,10 @@ export class PortableDerivations {
 
   watchExportChanges(options, authorization) {
     return this.write((db) => watchIssuerChanges(db, options, authorization))
+  }
+
+  exportRevisionCheckpoint(ids, { issuer, privateKey } = {}) {
+    return signRevisionCheckpoint({ issuer, records: this.write((db) => issuerRevisionFloors(db, ids)) }, privateKey)
   }
 
   async importDerived(input) {

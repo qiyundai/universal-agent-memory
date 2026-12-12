@@ -20,6 +20,7 @@
     "test": "npm run build && npm run build:site && node --test test/*.test.mjs",
     "test:portable-interop": "npm run build && node scripts/portable-interop-trial.mjs",
     "test:portable-signed-interop": "npm run build && node scripts/portable-signed-interop-trial.mjs",
+    "test:portable-witness-interop": "npm run build && node scripts/portable-signed-interop-trial.mjs --revision-witness",
     "test:ui": "playwright test",
     "check": "npm run typecheck && npm run lint:css && npm test && npm run test:ui"
   },
