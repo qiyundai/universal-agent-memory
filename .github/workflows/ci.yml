@@ -52,6 +52,8 @@ jobs:
         run: node scripts/portable-publication-priority-trial.mjs
       - name: Verify selected change discovery and legacy source fallback
         run: node scripts/portable-selected-feed-trial.mjs
+      - name: Verify quiet selected polling preserves quota for a correction
+        run: node scripts/portable-quiet-feed-trial.mjs
       - name: Verify the operator receipt kit outside the checkout
         shell: bash
         run: |

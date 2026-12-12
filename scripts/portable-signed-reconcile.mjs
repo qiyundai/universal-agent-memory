@@ -375,6 +375,7 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
   const ids = JSON.parse(selected)
   const chosenIds = new Set(ids)
   const groups = publicationGroups(ids)
+  const groupKeys = new Set(groups)
   const db = openState(file, config, groups, filterSourceChanges)
   const closingSignal = new AbortController()
   let filterUnsupported = false
@@ -429,7 +430,12 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
     return { pages, sourceComplete: false }
   }
 
-  function applyGroupPage(group, ids, page, generation) {
+  function groupsShareHead(rows, cursor) {
+    return groups.length > 1 && validText(cursor, 128) && rows.length === groups.length &&
+      rows.every((row) => groupKeys.has(row.record_ids) && row.initialized === 1 && row.through === null && row.cursor === cursor)
+  }
+
+  function applyGroupPage(group, ids, page, generation, probe) {
     const echoed = Array.isArray(page?.record_ids) && page.record_ids.length === ids.length &&
       ids.every((id, index) => page.record_ids[index] === id)
     const allowed = new Set(ids)
@@ -452,11 +458,13 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
         db.prepare('UPDATE publication_feed_groups SET visited = ? WHERE record_ids = ?').run(next, group.record_ids)
         return { failed: true }
       }
+      const sharedHead = probe && !page.changes.length && !page.has_more && page.cursor === group.cursor && page.through === group.cursor &&
+        groupsShareHead(db.prepare('SELECT record_ids, initialized, cursor, through FROM publication_feed_groups').all(), group.cursor)
       db.prepare('UPDATE publication_feed_groups SET initialized = 1, cursor = ?, through = ?, visited = ? WHERE record_ids = ?')
         .run(page.cursor, page.has_more ? page.through : null, next, group.record_ids)
       const noticed = group.initialized ? JSON.stringify([...new Set(page.changes.map(({ record_id }) => record_id))]) : group.record_ids
       enqueuePublications(db, noticed, Boolean(group.initialized) && page.cursor !== group.cursor)
-      return { complete: !page.has_more && (!group.initialized || group.through === null) }
+      return { complete: !page.has_more && (!group.initialized || group.through === null), sharedHead }
     })
   }
 
@@ -472,18 +480,21 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
         complete = 0
         generation = current
       }
-      const group = db.prepare('SELECT * FROM publication_feed_groups ORDER BY visited, record_ids').all()
-        .find(({ record_ids }) => !stopped.has(record_ids))
+      const snapshots = db.prepare('SELECT * FROM publication_feed_groups ORDER BY visited, record_ids').all()
+      const group = snapshots.find(({ record_ids }) => !stopped.has(record_ids))
       if (!group) break
       const recordIds = JSON.parse(group.record_ids)
-      const options = group.initialized ? { after: group.cursor, through: group.through ?? undefined, recordIds } : { recordIds }
+      const options = group.initialized
+        ? { after: group.cursor, ...(group.through === null ? {} : { through: group.through }), recordIds } : { recordIds }
+      const probe = budget.remaining === maxPages && groupsShareHead(snapshots, group.cursor)
       budget.remaining--
       const page = await readPage(receiver, options)
       if (signal.aborted) break
-      const applied = applyGroupPage(group, recordIds, page, generation)
+      const applied = applyGroupPage(group, recordIds, page, generation, probe)
       if (!applied || applied.reset) continue
       if (applied.unsupported) return { pages, unsupported: true }
       if (!applied.failed) pages++
+      if (applied.sharedHead) return { pages, sourceComplete: true }
       if (applied.complete) complete++
       if (applied.complete || applied.failed) stopped.add(group.record_ids)
     }

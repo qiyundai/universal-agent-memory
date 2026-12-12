@@ -76,6 +76,8 @@ The follower queues configured records at startup and then consumes revision not
 
 The follower requests selected change notices in groups of up to 256 record IDs and keeps each group's cursor in the publication database. It advances a scoped cursor only after the source confirms the exact selection. Sources with the older response format use the separate space-wide cursor. Both paths keep the existing per-note verification before signing.
 
+When every group has finished reading through the same checkpoint, one confirmed empty reply at that checkpoint completes the quiet poll. If the source head moves or a group has an unfinished page range, the follower continues reading individual groups within its usual request budget.
+
 The follower records delivery acknowledgments by witness URL and checkpoint and reuses them after restart. To check that a witness still has those checkpoints, add an `audit` entry to its publication destination with the full `/check` URL, reader token environment variable, and pinned Ed25519 public key file.
 
 ```json
@@ -168,6 +170,8 @@ Use `npm run test:portable-publication-fairness` to verify delivery past an unav
 Use `npm run test:portable-publication-priority` to check that ongoing source edits and pending retries both receive dispatches under a constrained source budget.
 
 Use `npm run test:portable-selected-feed` to verify scoped pagination and discovery of a selected edit after unrelated changes. The trial also checks compatibility with unfiltered sources.
+
+Use `npm run test:portable-quiet-feed` to verify that quiet polling leaves request capacity for the next edit and that a moved source head resumes per-group reads.
 
 For a production pilot, preserve the independent store's original signed import and receipts from two later corrections. Each receipt should show the superseded revision withheld and a fresh recall returning the new commitment with its applicable version guidance. The [conformance guide](./portable-handoff-conformance.md) describes the test vectors and pilot evidence.
 
