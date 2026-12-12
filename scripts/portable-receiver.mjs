@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -147,6 +147,10 @@ function readRecord(value, id, spaceId) {
   return { id, space_id, path, title, markdown, revision, status }
 }
 
+function publicationBodyDigest({ id, space_id, path, title, markdown, revision, status }) {
+  return createHash('sha256').update(JSON.stringify([id, space_id, path, title, markdown, revision, status])).digest('base64url')
+}
+
 function responseEnvelope(body, contentType, id) {
   if (!contentType.includes('text/event-stream')) return JSON.parse(body)
   for (const event of body.split(/\r?\n\r?\n/gu)) {
@@ -246,6 +250,7 @@ export class PortableReceiver {
   #fetch
   #paceSource
   #plainSourceGroups = false
+  #plainPublicationBodies = false
   #derivations
   #queue = Promise.resolve()
 
@@ -463,12 +468,14 @@ export class PortableReceiver {
         const rejectedArguments = envelope.error?.code === -32602
         const toolNotFound = rejectedArguments && envelope.error.message === `Tool ${name} not found`
         const content = envelope.result?.content
-        const latestArgumentRejected = name === 'read_memory_change_groups' && !envelope.error &&
-          envelope.result?.isError === true && envelope.result.structuredContent === undefined &&
+        const option = name === 'read_memory_change_groups' ? 'latest_per_record'
+          : name === 'check_memory_revisions' ? 'include_body_digests' : undefined
+        const strictArgumentRejected = option && !envelope.error && envelope.result?.isError === true &&
+          envelope.result.structuredContent === undefined &&
           Array.isArray(content) && content.length === 1 && content[0]?.type === 'text' &&
-          content[0].text === `Input validation error: Invalid arguments for tool ${name}: Unrecognized key: "latest_per_record"`
+          content[0].text === `Input validation error: Invalid arguments for tool ${name}: Unrecognized key: "${option}"`
         return { reason: 'source_unavailable', rejectedArguments, rpcInvalidParams: rejectedArguments,
-          cursorResetRequired, toolNotFound, latestArgumentRejected }
+          cursorResetRequired, toolNotFound, strictArgumentRejected }
       }
       if (!envelope.result?.structuredContent) return { reason: 'invalid_source_response' }
       return { payload: envelope.result.structuredContent }
@@ -496,7 +503,24 @@ export class PortableReceiver {
     return { revisions, witness: payload.cursor, verified }
   }
 
-  async #recall(recordIds, importMissing, evidence, { reportPayloadLimit = false } = {}) {
+  async #verifyPublicationBodies(records, witness, digests) {
+    const ids = records.map(({ id }) => id)
+    const { payload } = await this.#call('check_memory_revisions', {
+      space_id: this.#spaceId, record_ids: ids, include_cursor: true, witness, include_body_digests: true,
+    })
+    const checks = checkedRevisions(payload, ids)
+    if (!checks || payload.includes_body_digests !== true || !payload.cursor ||
+      !validRevisionWitness(checks, payload.cursor, witness)) return undefined
+    const revisions = new Map()
+    for (const { id, revision } of records) {
+      const row = checks.get(id)
+      if (row.status === 'available' && row.record === undefined && row.revision === revision &&
+        row.body_digest === digests.get(id)) revisions.set(id, revision)
+    }
+    return { revisions, witness: payload.cursor }
+  }
+
+  async #recall(recordIds, importMissing, evidence, { reportPayloadLimit = false, publicationDigests = false } = {}) {
     const ids = recordIdsForRequest(recordIds)
     const records = []
     const unavailable = []
@@ -514,11 +538,20 @@ export class PortableReceiver {
     const knownRevisions = importMissing || capture ? [] : eligible.filter((id) => !unverified.has(id))
       .map((id) => ({ record_id: id, revision: local.get(id).revision }))
     const includeCursor = following || evidence
-    const status = await this.#call('check_memory_revisions', { space_id: this.#spaceId, record_ids: eligible,
-      known_revisions: knownRevisions, ...(includeCursor ? { include_cursor: true, witness: following?.witness ?? undefined } : {}) })
-    const revisions = checkedRevisions(status.payload, eligible)
-    const witness = status.payload?.cursor
-    if (!revisions || (includeCursor && !validRevisionWitness(revisions, witness, following?.witness))) {
+    const args = { space_id: this.#spaceId, record_ids: eligible, known_revisions: knownRevisions,
+      ...(includeCursor ? { include_cursor: true, witness: following?.witness ?? undefined } : {}) }
+    const requestDigests = publicationDigests && !this.#plainPublicationBodies
+    let status = await this.#call('check_memory_revisions', requestDigests ? { ...args, include_body_digests: true } : args)
+    const retryPlain = requestDigests && !status.toolNotFound && (status.rpcInvalidParams || status.strictArgumentRejected)
+    if (retryPlain) status = await this.#call('check_memory_revisions', args)
+    const { payload } = status
+    const revisions = checkedRevisions(payload, eligible)
+    const witness = payload?.cursor
+    const echoedDigests = publicationDigests && payload && Object.hasOwn(payload, 'includes_body_digests')
+    const digests = echoedDigests && requestDigests && !retryPlain && payload.includes_body_digests === true ? new Map() : undefined
+    if (!revisions || (includeCursor && !validRevisionWitness(revisions, witness, following?.witness)) ||
+      (echoedDigests && !digests) || (publicationDigests && !digests &&
+        [...revisions.values()].some((row) => Object.hasOwn(row, 'body_digest')))) {
       for (const id of eligible) unavailable.push({ record_id: id, reason: status.reason ?? 'invalid_source_response' })
       return { records, unavailable, ...(reportPayloadLimit && status.payloadTooLarge ? { payloadTooLarge: true } : {}) }
     }
@@ -529,7 +562,8 @@ export class PortableReceiver {
       const current = revisions.get(id)
       const copy = local.get(id)
       if (current.status === 'unavailable') {
-        unavailable.push({ record_id: id, reason: 'source_unavailable' })
+        const reason = publicationDigests && current.record !== undefined ? 'invalid_source_response' : 'source_unavailable'
+        unavailable.push({ record_id: id, reason })
       } else if (copy && copy.revision > current.revision) {
         unavailable.push({ record_id: id, reason: 'source_rollback' })
       } else {
@@ -537,10 +571,12 @@ export class PortableReceiver {
         const metadataOnly = sameRevision && !importMissing && !capture && !unverified.has(id)
         const record = metadataOnly ? copy : readRecord(current.record, id, this.#spaceId)
         if ((metadataOnly && current.record !== undefined) || !record || record.revision !== current.revision ||
-          (sameRevision && !isDeepStrictEqual(copy, record))) {
+          (sameRevision && !isDeepStrictEqual(copy, record)) ||
+          (digests && current.body_digest !== publicationBodyDigest(record))) {
           unavailable.push({ record_id: id, reason: 'invalid_source_response' })
           continue
         }
+        digests?.set(id, current.body_digest)
         if (!sameRevision) changed.push(record)
         candidates.push(record)
       }
@@ -555,7 +591,10 @@ export class PortableReceiver {
         unavailable.push({ record_id: candidate.id, reason })
       }
     }
-    return { records, unavailable, ...(evidence ? { witness } : {}) }
+    if (retryPlain && records.length && unavailable.every(({ reason }) => reason === 'source_unavailable')) {
+      this.#plainPublicationBodies = true
+    }
+    return { records, unavailable, ...(evidence ? { witness } : {}), ...(digests ? { digests } : {}) }
   }
 
   async #beginFollowing() {
@@ -884,7 +923,7 @@ export class PortableReceiver {
     const requestedLatest = latestPerRecord && !this.#plainSourceGroups
     let response = await this.#call('read_memory_change_groups', requestedLatest ? { ...args, latest_per_record: true } : args)
     if (response.toolNotFound) return { batchUnsupported: true }
-    const retryPlain = requestedLatest && (response.rpcInvalidParams || response.latestArgumentRejected)
+    const retryPlain = requestedLatest && (response.rpcInvalidParams || response.strictArgumentRejected)
     if (retryPlain) response = await this.#call('read_memory_change_groups', args)
     if (response.toolNotFound) return { batchUnsupported: true }
     const { payload } = response
@@ -947,7 +986,9 @@ export class PortableReceiver {
   }
 
   async #capturePublicationBatch(sourceIds) {
-    const imported = await this.#recall(sourceIds, true, undefined, { reportPayloadLimit: true })
+    const imported = await this.#recall(sourceIds, true, 'capture', { reportPayloadLimit: true, publicationDigests: true })
+    if (imported.digests) return this.#derivations.copyPublishedMarkdownBatch(imported.records, imported,
+      (records, witness) => this.#verifyPublicationBodies(records, witness, imported.digests))
     const captured = imported.payloadTooLarge ? imported : await this.#recall(imported.records.map(({ id }) => id),
       false, 'capture', { reportPayloadLimit: true })
     if (!captured.payloadTooLarge) return this.#derivations.copyPublishedMarkdownBatch(imported.records, captured)

@@ -92,8 +92,10 @@ async function openTrial(bundle, name, requestLimit, { ordinaryFeed = false } = 
       const reply = Buffer.from(await remote.arrayBuffer())
       const contentType = remote.headers.get('content-type')
       const retryAfter = remote.headers.get('retry-after')
+      const digestCheck = tool === 'check_memory_revisions' && args.include_body_digests === true && !Object.hasOwn(args, 'known_revisions')
       trace.push({ tool, status: remote.status, ids: args.record_ids, groups: args.groups, after: args.after,
-        page: isFeedRequest({ tool }) && remote.ok ? feedResult(reply, contentType) : undefined })
+        page: isFeedRequest({ tool }) && remote.ok ? feedResult(reply, contentType) : undefined,
+        digestVerified: digestCheck && remote.ok && feedResult(reply, contentType)?.includes_body_digests === true })
       if (contentType) response.setHeader('content-type', contentType)
       if (retryAfter) response.setHeader('retry-after', retryAfter)
       response.writeHead(remote.status).end(reply)
@@ -185,12 +187,13 @@ async function openTrial(bundle, name, requestLimit, { ordinaryFeed = false } = 
 function summary(trace, selectedId) {
   const feed = trace.filter(isFeedRequest)
   const logicalPages = feedPages(feed)
+  const selectedChecks = trace.filter(({ tool, ids }) => tool === 'check_memory_revisions' && ids?.includes(selectedId))
   return { requests: trace.length, feedRequests: feed.length, logicalFeedPages: logicalPages.length,
     groupedFeedRequests: feed.filter(({ tool }) => tool === 'read_memory_change_groups').length,
     filteredReplies: logicalPages.filter(({ page }) => Array.isArray(page.record_ids)).length,
     returnedNotices: logicalPages.reduce((count, { page }) => count + page.changes.length, 0),
     selectedNotices: logicalPages.flatMap(({ page }) => page.changes).filter(({ record_id }) => record_id === selectedId).length,
-    selectedChecks: trace.filter(({ tool, ids }) => tool === 'check_memory_revisions' && ids?.includes(selectedId)).length,
+    selectedChecks: selectedChecks.length, selectedDigestChecks: selectedChecks.filter(({ digestVerified }) => digestVerified).length,
     rateLimited: trace.filter(({ status }) => status === 429).length }
 }
 
@@ -242,7 +245,8 @@ async function noisyCorrection(bundle, legacy) {
       assert.equal(first.result.acknowledged, 1)
       assert.equal(first.result.pendingPublications, 160)
       assert.equal(firstWire.returnedNotices, 1)
-      assert.equal(firstWire.selectedChecks, 4)
+      assert.ok(firstWire.selectedDigestChecks <= 1)
+      assert.equal(firstWire.selectedChecks, 4 - firstWire.selectedDigestChecks)
       assert.equal(await trial.verify(changed, 2), originId)
       return { first: { result: first.result, wire: firstWire, witnessedRevision: 2 }, unfilteredEchoOmitted: false }
     }

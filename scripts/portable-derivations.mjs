@@ -916,7 +916,7 @@ export class PortableDerivations {
     return id
   }
 
-  async copyPublishedMarkdownBatch(imported, captured) {
+  async copyPublishedMarkdownBatch(imported, captured, verifyBodies) {
     const sourceByOutput = new Map(imported.map((source) => [publishedRecordId(this.primary, source.id), source]))
     const existing = new Map(this.#load([...sourceByOutput.keys()]).map((entry) => [entry.record.id, entry]))
     const capturedSources = new Map((captured?.records ?? []).map((source) => [source.id, source]))
@@ -937,10 +937,11 @@ export class PortableDerivations {
       } catch {}
     }
     if (!pending.length) return copies
-    const publisher = this.byAuthority.get(this.primary)
+    const sources = pending.map(({ source }) => source)
     let proof
     try {
-      proof = await publisher.check(pending.map(({ source }) => source.id), captured.witness)
+      proof = verifyBodies ? await verifyBodies(sources, captured.witness)
+        : await this.byAuthority.get(this.primary).check(sources.map(({ id }) => id), captured.witness)
     } catch {
       return copies
     }

@@ -70,9 +70,12 @@ function createReceiver() {
       const response = emulateUnsupported && tool === 'read_memory_change_groups'
         ? await unsupportedSource.fetch(new Request(url, { ...options, headers }))
         : await publisher.worker.fetch(url, { ...options, headers })
-      const envelope = tool.startsWith('read_memory_change') && response.ok ? await readEnvelope(response) : undefined
+      const feed = tool.startsWith('read_memory_change')
+      const digestCheck = tool === 'check_memory_revisions' && args.include_body_digests === true && !Object.hasOwn(args, 'known_revisions')
+      const envelope = (feed || digestCheck) && response.ok ? await readEnvelope(response) : undefined
       requests.push({ tool, status: response.status, ids: args.record_ids, groups: args.groups,
-        page: envelope?.result?.structuredContent, error: envelope?.error })
+        page: feed ? envelope?.result?.structuredContent : undefined, error: envelope?.error,
+        digestVerified: digestCheck && envelope?.result?.structuredContent?.includes_body_digests === true })
       return response
     } })
 }
@@ -278,11 +281,13 @@ async function measureChurn() {
     assert.equal(result.acknowledged, 1)
     assert.equal(result.pendingPublications, 0)
     const noteChecks = requests.filter(({ tool }) => tool === 'check_memory_revisions')
-    assert.equal(noteChecks.length, 4)
+    const digestChecks = noteChecks.filter(({ digestVerified }) => digestVerified).length
+    assert.ok(digestChecks <= 1)
+    assert.equal(noteChecks.length, 4 - digestChecks)
     assert.ok(noteChecks.every(({ ids, status }) => status === 200 && ids.length === 1 && ids[0] === target.id))
     assert.ok(requests.every(({ status }) => status === 200))
     assert.equal(await verifyPublication(correction, 2), originId)
-    edit = { result, applicationRequests: requests.length, feedRequests: 1, noteChecks: noteChecks.length, witnessedRevision: 2 }
+    edit = { result, applicationRequests: requests.length, feedRequests: 1, noteChecks: noteChecks.length, digestChecks, witnessedRevision: 2 }
   }
   await reconciler.close()
   return { selected: selected.length, isolatedEnrollmentRows, quiet, churn, churnRequests, rateLimited, noteChecksDuringChurn: 0, edit }

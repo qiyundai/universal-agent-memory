@@ -204,8 +204,8 @@ async function latestTrial() {
   assert.ok(wire.feed[0].groups.every(({ after, through }) => after === before.head && through === undefined))
   assert.equal(wire.feed[0].latest, true)
   assert.equal(await verifyPublication(changedHot, 2), hotOrigin)
-  assert.ok(wire.metrics.hotRevisionChecks > 0 && wire.metrics.hotRevisionChecks <= 4)
-  assert.equal(wire.metrics.hotBodies, 2)
+  assert.equal(wire.metrics.hotRevisionChecks, legacy ? 4 : 3)
+  assert.equal(wire.metrics.hotBodies, legacy ? 2 : 1)
 
   if (!legacy) {
     assert.equal(first.pages, 2)
@@ -222,8 +222,8 @@ async function latestTrial() {
       { record_ids: before.ids[1], changes: [{ record_id: hot.id, revision: changedHot.revision }, { record_id: target.id, revision: 2 }],
         cursor: through, through, has_more: false },
     ])
-    assert.ok(wire.metrics.targetRevisionChecks > 0 && wire.metrics.targetRevisionChecks <= 4)
-    assert.equal(wire.metrics.targetBodies, 2)
+    assert.equal(wire.metrics.targetRevisionChecks, 3)
+    assert.equal(wire.metrics.targetBodies, 1)
     assert.equal(await verifyPublication(changedTarget, 2), targetOrigin)
     assert.equal(configuredGroups(hot, target).head, through)
     return { isolatedEnrollmentRows, first: { result: first, applicationRequests: wire.requests, ...wire.metrics,
@@ -250,6 +250,7 @@ async function latestTrial() {
   assert.equal(recovered.acknowledged, 1)
   assert.equal(recovered.pendingPublications, 0)
   assert.equal(resumed.metrics.targetNotices, 1)
+  assert.equal(resumed.metrics.targetRevisionChecks, 4)
   assert.equal(resumed.metrics.targetBodies, 2)
   assert.equal(await verifyPublication(changedTarget, 2), targetOrigin)
   assert.equal(await verifyPublication(changedHot, 2), hotOrigin)

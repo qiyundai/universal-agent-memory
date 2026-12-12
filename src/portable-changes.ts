@@ -66,7 +66,18 @@ export type MemoryChangePosition = {
 
 export type MemoryRevisionCheckRow = { id: string; revision: number; changed: string | null; deferred?: number }
 type MemoryRevisionCheck = { record_id: string; status: 'unavailable' } |
-  { record_id: string; status: 'available'; revision: number; record?: unknown }
+  { record_id: string; status: 'available'; revision: number; record?: unknown; body_digest?: string }
+
+export type MemoryRevisionBodyRow = {
+  id: string
+  space_id: string
+  path: string
+  title: string
+  markdown: string
+  revision: number
+  status: 'active' | 'approved'
+  include_body: number
+}
 
 const cursorPattern = /^[a-f0-9]{32}$/
 
@@ -111,19 +122,26 @@ export function checkedMemoryChangeCursor(position: MemoryChangePosition | undef
   return position.cursor
 }
 
+const requestedActiveRevisions = `FROM json_each(?1) requested JOIN records r ON r.id = requested.value
+  WHERE r.space_id = ?2 AND r.status IN ('active', 'approved')`
+const includeRevisionBody = `?3 AND r.revision > COALESCE(json_extract(?4, '$."' || r.id || '"'), 0)`
+
+function revisionCheckBindings(spaceId: string, ids: string[], knownRevisions?: { record_id: string; revision: number }[]) {
+  const known = Object.fromEntries((knownRevisions ?? []).map(({ record_id, revision }) => [record_id, revision]))
+  return [JSON.stringify(ids), spaceId, Number(knownRevisions !== undefined), JSON.stringify(known)]
+}
+
 export function prepareMemoryRevisionChecks(db: D1Database, spaceId: string, ids: string[],
   knownRevisions?: { record_id: string; revision: number }[], limitBodies = false) {
-  const known = Object.fromEntries((knownRevisions ?? []).map(({ record_id, revision }) => [record_id, revision]))
   const revisions = `
     SELECT r.id, r.revision, requested.key AS ordinal,
-      CASE WHEN ?3 AND r.revision > COALESCE(json_extract(?4, '$."' || r.id || '"'), 0) THEN
+      CASE WHEN ${includeRevisionBody} THEN
         json_object('id', r.id, 'space_id', r.space_id, 'path', r.path, 'title', r.title,
                     'markdown', r.markdown, 'revision', r.revision, 'status', r.status)
       END AS changed
-    FROM json_each(?1) requested JOIN records r ON r.id = requested.value
-    WHERE r.space_id = ?2 AND r.status IN ('active', 'approved')
+    ${requestedActiveRevisions}
   `
-  const args = [JSON.stringify(ids), spaceId, Number(knownRevisions !== undefined), JSON.stringify(known)]
+  const args = revisionCheckBindings(spaceId, ids, knownRevisions)
   if (!limitBodies) return db.prepare(revisions).bind(...args)
 
   return db.prepare(`
@@ -136,6 +154,35 @@ export function prepareMemoryRevisionChecks(db: D1Database, spaceId: string, ids
       (changed IS NOT NULL AND body_bytes > ?5) AS deferred
     FROM sized
   `).bind(...args, pipelineBodyBytes)
+}
+
+export function prepareMemoryRevisionBodyChecks(db: D1Database, spaceId: string, ids: string[],
+  knownRevisions?: { record_id: string; revision: number }[]) {
+  return db.prepare(`
+    SELECT r.id, r.space_id, r.path, r.title, r.markdown, r.revision, r.status,
+      (${includeRevisionBody}) AS include_body
+    ${requestedActiveRevisions}
+  `).bind(...revisionCheckBindings(spaceId, ids, knownRevisions))
+}
+
+export async function formatMemoryRevisionBodyChecks(ids: string[], rows: MemoryRevisionBodyRow[]) {
+  const selected = new Map(rows.map((row) => [row.id, row]))
+  const text = new TextEncoder()
+  const records: MemoryRevisionCheck[] = []
+  for (const record_id of ids) {
+    const current = selected.get(record_id)
+    if (!current) {
+      records.push({ record_id, status: 'unavailable' })
+      continue
+    }
+    const { id, space_id, path, title, markdown, revision, status, include_body } = current
+    const bytes = text.encode(JSON.stringify([id, space_id, path, title, markdown, revision, status]))
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+    const body_digest = btoa(String.fromCharCode(...digest)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
+    records.push({ record_id, status: 'available', revision, body_digest,
+      ...(include_body ? { record: { id, space_id, path, title, markdown, revision, status } } : {}) })
+  }
+  return records
 }
 
 export function formatMemoryRevisionChecks(ids: string[], rows: MemoryRevisionCheckRow[]) {
