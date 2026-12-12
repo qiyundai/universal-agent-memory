@@ -44,6 +44,10 @@ jobs:
         run: node scripts/portable-source-pacing-trial.mjs
       - name: Verify batched corrections and source edits during publication
         run: node scripts/portable-publication-batch-trial.mjs
+      - name: Verify ready notes progress past unavailable notes after restart
+        run: node scripts/portable-publication-fairness-trial.mjs
+      - name: Verify concurrent publication reservations and stale result rejection
+        run: node scripts/portable-publication-claim-trial.mjs
       - name: Verify the operator receipt kit outside the checkout
         shell: bash
         run: |

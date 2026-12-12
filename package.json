@@ -33,6 +33,7 @@
     "test:portable-signed-batch-delivery": "node scripts/portable-signed-batch-delivery-trial.mjs",
     "test:portable-source-pacing": "npm run build && node scripts/portable-source-pacing-trial.mjs",
     "test:portable-publication-batch": "npm run build && node scripts/portable-publication-batch-trial.mjs",
+    "test:portable-publication-fairness": "npm run build && node scripts/portable-publication-fairness-trial.mjs && node scripts/portable-publication-claim-trial.mjs",
     "test:ui": "playwright test",
     "check": "npm run typecheck && npm run lint:css && npm test && npm run test:ui"
   },

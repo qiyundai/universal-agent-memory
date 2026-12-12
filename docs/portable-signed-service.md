@@ -96,6 +96,8 @@ When a checkpoint request gets HTTP 429 or 503, the follower stores the retry de
 
 The hosted follower applies the same retry rules to source HTTP 429 and 503 responses. Its feed reader and publication workers share one deadline in the issuer database, bound to the configured source endpoint and space. New source requests pause until that deadline across restart. Requests already in flight can finish, and ready checkpoints can still reach witnesses.
 
+The follower records dispatch order in its publication database. Attempted notes move behind waiting notes, and an unavailable note stays pending. A new edit to a pending note preserves its place and invalidates any reservation for the earlier generation. Processes using the same publication state share those reservations. If one process disappears, another can reclaim its work after the two-minute lease. Only a result for the currently reserved generation can complete publication.
+
 Use `reconcile` in place of `follow` to run one cycle and print its progress as JSON. The source side reads up to eight feed pages before processing queued publications. Up to four workers verify batches of up to four notes each. Each note retains its own source receipt, revision, and checkpoint. Witness delivery starts with any checkpoints already saved in SQLite while source reads are pending. While new checkpoints arrive, the writer can wait up to 40 ms to group them before sending. Use `follow` for continued processing as source edits arrive.
 
 ## Install the standalone receiver
@@ -156,6 +158,8 @@ Use `npm run test:portable-signed-batch-delivery` to restore 205 checkpoint rows
 Use `npm run test:portable-source-pacing` to check that a Worker rate limit survives a publisher restart, allows a ready checkpoint to deliver during the pause, and leaves pending publications available to resume.
 
 Use `npm run test:portable-publication-batch` to verify one cycle of 64 corrections and an edit that arrives during publication. The trial counts source requests, checks signed witness commitments, and verifies that the affected note stays pending until it can be published at its current revision.
+
+Use `npm run test:portable-publication-fairness` to verify delivery past an unavailable queue prefix and check reservation expiry and stale results across concurrent runs.
 
 For a production pilot, preserve the independent store's original signed import and receipts from two later corrections. Each receipt should show the superseded revision withheld and a fresh recall returning the new commitment with its applicable version guidance. The [conformance guide](./portable-handoff-conformance.md) describes the test vectors and pilot evidence.
 

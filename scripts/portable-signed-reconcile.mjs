@@ -14,6 +14,7 @@ const maxPages = 8
 const maxAuditRecords = 100
 const maxPublicationWorkers = 4
 const maxPublicationRecords = 4
+const publicationLeaseMs = 120_000
 const maxDeliveryRecords = 100
 const maxDeliveryBatches = 8
 const deliveryWindowMs = 40
@@ -31,6 +32,7 @@ const schema = `
     binding TEXT NOT NULL,
     selection TEXT NOT NULL,
     sequence INTEGER NOT NULL DEFAULT 0,
+    dispatch_sequence INTEGER NOT NULL DEFAULT 0,
     initialized INTEGER NOT NULL DEFAULT 0 CHECK(initialized IN (0, 1)),
     cursor TEXT,
     through TEXT
@@ -43,7 +45,10 @@ const schema = `
     revision INTEGER,
     checkpoint_key TEXT,
     payload TEXT,
-    signature TEXT
+    signature TEXT,
+    dispatch_order INTEGER NOT NULL DEFAULT 0,
+    dispatch_claim TEXT,
+    dispatch_lease_until INTEGER NOT NULL DEFAULT 0
   ) STRICT, WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS publication_acks (
     source_id TEXT NOT NULL REFERENCES publication_work(source_id),
@@ -72,12 +77,15 @@ const schema = `
   ) STRICT, WITHOUT ROWID;
 `
 
-const enqueueRecords = `INSERT INTO publication_work (source_id, requested)
-  SELECT value, 1 FROM json_each(?) WHERE true
-  ON CONFLICT(source_id) DO UPDATE SET requested = requested + 1`
+const enqueueRecords = `INSERT INTO publication_work (source_id, requested, dispatch_order)
+  SELECT value, 1, ? FROM json_each(?) WHERE true
+  ON CONFLICT(source_id) DO UPDATE SET requested = requested + 1,
+    dispatch_order = CASE WHEN requested = completed THEN excluded.dispatch_order ELSE dispatch_order END,
+    dispatch_claim = NULL, dispatch_lease_until = 0`
 const selectedRecords = 'source_id IN (SELECT value FROM json_each(?))'
-const pendingPublications = `SELECT source_id, requested FROM publication_work
-  WHERE ${selectedRecords} AND requested > completed ORDER BY source_id`
+const pendingPublications = `SELECT source_id, requested, dispatch_order FROM publication_work
+  WHERE ${selectedRecords} AND requested > completed AND dispatch_lease_until <= ?
+  ORDER BY dispatch_order, source_id`
 const pendingDeliveries = `SELECT source_id, record_id, revision, checkpoint_key, payload, signature FROM publication_work
   WHERE ${selectedRecords} AND checkpoint_key IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM publication_acks a WHERE a.source_id = publication_work.source_id
@@ -171,6 +179,29 @@ function initializeAudits(db, targets) {
   }
 }
 
+function initializeDispatch(db) {
+  const feed = db.prepare('PRAGMA table_info(publication_feed)').all()
+  if (!feed.some(({ name }) => name === 'dispatch_sequence')) {
+    db.exec('ALTER TABLE publication_feed ADD COLUMN dispatch_sequence INTEGER NOT NULL DEFAULT 0')
+  }
+  const work = new Set(db.prepare('PRAGMA table_info(publication_work)').all().map(({ name }) => name))
+  if (!work.has('dispatch_order')) db.exec('ALTER TABLE publication_work ADD COLUMN dispatch_order INTEGER NOT NULL DEFAULT 0')
+  if (!work.has('dispatch_claim')) db.exec('ALTER TABLE publication_work ADD COLUMN dispatch_claim TEXT')
+  if (!work.has('dispatch_lease_until')) {
+    db.exec('ALTER TABLE publication_work ADD COLUMN dispatch_lease_until INTEGER NOT NULL DEFAULT 0')
+  }
+}
+
+function nextDispatchOrder(db) {
+  return db.prepare(`UPDATE publication_feed SET dispatch_sequence = dispatch_sequence + 1
+    WHERE singleton = 1 RETURNING dispatch_sequence`).get().dispatch_sequence
+}
+
+function enqueuePublications(db, ids) {
+  if (ids === '[]') return
+  db.prepare(enqueueRecords).run(nextDispatchOrder(db), ids)
+}
+
 function openState(file, { binding, selected, selection, targets }) {
   if (!validText(file, 32_767)) throw new TypeError('Provide a durable publication state file path.')
   const location = resolve(file)
@@ -188,10 +219,11 @@ function openState(file, { binding, selected, selection, targets }) {
       const prior = db.prepare('SELECT binding, selection FROM publication_feed WHERE singleton = 1').get()
       if (prior && prior.binding !== binding) throw new Error('The publication state is pinned to a different source or issuer.')
       initializeAudits(db, targets)
+      initializeDispatch(db)
       if (prior?.selection === selection) return
       db.prepare(`INSERT INTO publication_feed (singleton, binding, selection) VALUES (1, ?, ?)
         ON CONFLICT(singleton) DO UPDATE SET selection = excluded.selection, sequence = sequence + 1`).run(binding, selection)
-      db.prepare(enqueueRecords).run(selected)
+      enqueuePublications(db, selected)
       db.prepare(`DELETE FROM publication_delivery_batches WHERE EXISTS (
         SELECT 1 FROM json_each(members) member WHERE NOT EXISTS (
           SELECT 1 FROM json_each(?) chosen WHERE chosen.value = json_extract(member.value, '$.source_id')
@@ -313,7 +345,7 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
         if (scope().sequence !== prior.sequence) return false
         db.prepare('UPDATE publication_feed SET initialized = 1, cursor = ?, through = ?, sequence = sequence + 1 WHERE singleton = 1')
           .run(page.cursor, page.has_more ? page.through : null)
-        db.prepare(enqueueRecords).run(noticed)
+        enqueuePublications(db, noticed)
         return true
       })
       if (!applied) continue
@@ -323,26 +355,60 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
     return { pages, sourceComplete: false }
   }
 
+  function reservePublications(candidates) {
+    return writeTransaction(db, () => {
+      scope()
+      const now = Date.now()
+      const order = nextDispatchOrder(db)
+      const claim = randomUUID()
+      const reserve = db.prepare(`UPDATE publication_work SET dispatch_order = ?, dispatch_claim = ?, dispatch_lease_until = ?
+        WHERE source_id = ? AND requested = ? AND dispatch_order = ? AND requested > completed AND dispatch_lease_until <= ?`)
+      const batch = candidates.filter(({ source_id, requested, dispatch_order }) =>
+        reserve.run(order, claim, now + publicationLeaseMs, source_id, requested, dispatch_order, now).changes)
+      return { batch, claim }
+    })
+  }
+
   function savePublication({ source_id, requested }, { record_id, revision, checkpoint }) {
     const { payload, signature } = checkpoint
     const checkpointKey = sha256(`${payload}.${signature}`)
+    const stored = db.prepare('SELECT record_id, revision, checkpoint_key FROM publication_work WHERE source_id = ?').get(source_id)
+    if (stored.record_id !== null && (stored.record_id !== record_id || stored.revision > revision ||
+      (stored.revision === revision && stored.checkpoint_key !== checkpointKey))) return false
+    db.prepare(`UPDATE publication_work SET completed = ?, record_id = ?, revision = ?, checkpoint_key = ?, payload = ?, signature = ?
+      WHERE source_id = ?`).run(requested, record_id, revision, checkpointKey, payload, signature, source_id)
+    if (stored.checkpoint_key === checkpointKey) return false
+    db.prepare('DELETE FROM publication_acks WHERE source_id = ?').run(source_id)
+    return true
+  }
+
+  function completePublications({ batch, claim }, results) {
+    const verified = new Map()
+    for (const { source_id } of batch) {
+      const result = results?.get(source_id)
+      if (!result) continue
+      const proof = verifyRevisionCheckpoint(result.checkpoint, publicKey)
+      const [row] = proof?.records ?? []
+      if (proof?.issuer === issuing.issuer && proof.records.length === 1 && row.record_id === result.record_id &&
+        row.revision === result.revision && row.commitment) verified.set(source_id, result)
+    }
     return writeTransaction(db, () => {
       scope()
-      const stored = db.prepare('SELECT record_id, revision, checkpoint_key FROM publication_work WHERE source_id = ?').get(source_id)
-      if (stored.record_id !== null && (stored.record_id !== record_id || stored.revision > revision ||
-        (stored.revision === revision && stored.checkpoint_key !== checkpointKey))) return false
-      db.prepare(`UPDATE publication_work SET completed = max(completed, ?),
-        record_id = ?, revision = ?, checkpoint_key = ?, payload = ?, signature = ? WHERE source_id = ?`)
-        .run(requested, record_id, revision, checkpointKey, payload, signature, source_id)
-      if (stored.checkpoint_key === checkpointKey) return false
-      db.prepare('DELETE FROM publication_acks WHERE source_id = ?').run(source_id)
-      return true
+      const release = db.prepare(`UPDATE publication_work SET dispatch_claim = NULL, dispatch_lease_until = 0
+        WHERE source_id = ? AND requested = ? AND dispatch_claim = ?`)
+      let published = 0
+      for (const job of batch) {
+        if (!release.run(job.source_id, job.requested, claim).changes) continue
+        const result = verified.get(job.source_id)
+        if (result && savePublication(job, result)) published++
+      }
+      return published
     })
   }
 
   async function publishPending(signal, notify, stop) {
     if (signal.aborted || sourcePaused()) return 0
-    const jobs = db.prepare(pendingPublications).all(selected)
+    const jobs = db.prepare(pendingPublications).all(selected, Date.now())
     if (!jobs.length) return 0
     const availableWorkers = createPublicationReceiver ? maxPublicationWorkers : 1
     const batchSize = batchPublications ? Math.min(maxPublicationRecords, Math.ceil(jobs.length / availableWorkers)) : 1
@@ -352,10 +418,11 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
       if (signal.aborted) return 0
       const publisher = createPublicationReceiver ? await createPublicationReceiver() : receiver
       let published = 0
-      while (next < jobs.length && !signal.aborted) {
-        scope()
-        const batch = jobs.slice(next, next + batchSize)
+      while (next < jobs.length && !signal.aborted && !sourcePaused()) {
+        const reservation = reservePublications(jobs.slice(next, next + batchSize))
         next += batchSize
+        const { batch } = reservation
+        if (!batch.length) continue
         let results
         try {
           if (batchPublications) results = await publishPortableNotes(publisher, batch.map(({ source_id }) => source_id), issuing)
@@ -363,23 +430,10 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
             const [{ source_id }] = batch
             results = new Map([[source_id, await publishPortableNote(publisher, source_id, issuing)]])
           }
-        } catch {
-          if (sourcePaused()) break
-          continue
-        }
-        if (signal.aborted) break
-        const before = published
-        for (const job of batch) {
-          const result = results.get(job.source_id)
-          if (!result) continue
-          const proof = verifyRevisionCheckpoint(result.checkpoint, publicKey)
-          const [row] = proof?.records ?? []
-          if (proof?.issuer !== issuing.issuer || proof.records.length !== 1 || row.record_id !== result.record_id ||
-            row.revision !== result.revision || !row.commitment) continue
-          if (savePublication(job, result)) published++
-        }
-        if (published > before) notify()
-        if (sourcePaused()) break
+        } catch {}
+        const completed = completePublications(reservation, signal.aborted ? undefined : results)
+        published += completed
+        if (completed) notify()
       }
       return published
     }
