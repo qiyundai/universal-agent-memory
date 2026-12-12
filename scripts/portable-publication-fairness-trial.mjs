@@ -41,13 +41,17 @@ let stage = 'initial'
 let sourceAddress = '192.0.2.2'
 let service
 let proxy
+let witnessRequests = 0
 
-const owner = { fetch(url, options) {
-  const headers = new Headers(options.headers)
-  headers.set('CF-Connecting-IP', '192.0.2.1')
-  return worker.worker.fetch(url, { ...options, headers })
-} }
-const ownerCall = (tool, args) => callPortablePublisher(owner, fixture.clients.owner, tool, args)
+function publisherClient(address) {
+  return { fetch(url, options) {
+    const headers = new Headers(options.headers)
+    headers.set('CF-Connecting-IP', address)
+    return worker.worker.fetch(url, { ...options, headers })
+  } }
+}
+
+const ownerCall = (tool, args) => callPortablePublisher(publisherClient('192.0.2.1'), fixture.clients.owner, tool, args)
 
 function readDatabase(file, read) {
   const db = new DatabaseSync(file, { readOnly: true })
@@ -67,6 +71,11 @@ function queueSnapshot() {
 
 function sourceDeadline() {
   return readDatabase(issuerFile, (db) => db.prepare('SELECT retry_at FROM receiver_source_pacing WHERE singleton = 1').get().retry_at)
+}
+
+async function keepQuotaWindowOpen() {
+  const remaining = quotaWindowMs - Date.now() % quotaWindowMs
+  if (remaining <= hostTimeoutMs + quotaWindowMarginMs) await delay(remaining + quotaWindowMarginMs)
 }
 
 function openFreshQuotaBucket(address) {
@@ -99,11 +108,15 @@ async function runHost(name) {
   return JSON.parse(stdout)
 }
 
-async function signedFloors(notes, queue) {
-  const work = new Map(queue.work.map((row) => [row.source_id, row]))
-  const saved = readDatabase(issuerFile, (db) => new Map(db.prepare(
+function signedBundles() {
+  return readDatabase(issuerFile, (db) => new Map(db.prepare(
     'SELECT record_id, payload, signature FROM receiver_published_bundles WHERE issuer = ?').all(issuer)
     .map(({ record_id, payload, signature }) => [record_id, { payload, signature }])))
+}
+
+async function signedFloors(notes, queue) {
+  const work = new Map(queue.work.map((row) => [row.source_id, row]))
+  const saved = signedBundles()
   const expected = notes.map((note) => {
     const row = work.get(note.id)
     assert.ok(row?.record_id && row.requested === row.completed)
@@ -137,6 +150,71 @@ async function signedFloors(notes, queue) {
   return expected.map(({ revision }) => revision)
 }
 
+async function verifySourceScope(note) {
+  const { records } = await callPortablePublisher(publisherClient('192.0.2.20'), fixture.clients.reader, 'check_memory_revisions', {
+    space_id: fixture.space, record_ids: [note.id, fixture.privateId], known_revisions: [{ record_id: note.id, revision: note.revision }],
+  })
+  assert.deepEqual(records, [{ record_id: note.id, status: 'available', revision: note.revision },
+    { record_id: fixture.privateId, status: 'unavailable' }])
+}
+
+async function correctServedNote(notes, queue, healthyIds) {
+  const [older, untouched] = notes
+  await verifySourceScope(untouched)
+  const before = new Map(queue.work.map((row) => [row.source_id, row]))
+  const bundles = signedBundles()
+  const markdown = 'The served source was edited while earlier unavailable publications were still pending.'
+  const corrected = await ownerCall('update_memory', { record_id: older.id, expected_revision: older.revision, patch: { markdown } })
+  assert.equal(corrected.revision, older.revision + 1)
+  const retryAt = sourceDeadline()
+  assert.ok(retryAt > Date.now())
+  const witnessRequestsBeforePause = witnessRequests
+  const paused = await runHost('correction-paused')
+  const pausedWire = wireSummary('correction-paused', healthyIds)
+  const witnessRequestsWhilePaused = witnessRequests - witnessRequestsBeforePause
+  assert.equal(pausedWire.calls, 0)
+  assert.equal(witnessRequestsWhilePaused, 0)
+  assert.equal(paused.pendingPublications, unavailable.length)
+  assert.equal(paused.published, 0)
+  assert.equal(paused.acknowledged, 0)
+  assert.equal(sourceDeadline(), retryAt)
+  assert.deepEqual(queueSnapshot(), queue)
+  assert.deepEqual(signedBundles(), bundles)
+
+  await keepQuotaWindowOpen()
+  openFreshQuotaBucket('192.0.2.4')
+  const publication = await runHost('correction')
+  assert.equal(publication.published, 1, 'A correction to a served note remained behind unavailable retries in a fresh quota window.')
+  assert.equal(publication.acknowledged, 1)
+  assert.equal(publication.pendingPublications, unavailable.length)
+  assert.equal(publication.pendingDeliveries, 0)
+  const correctionWitnessRequests = witnessRequests - witnessRequestsBeforePause
+  assert.equal(correctionWitnessRequests, 1)
+  const correctionWire = wireSummary('correction', healthyIds)
+  const checks = requests.get('correction').filter(({ tool }) => tool === 'check_memory_revisions')
+  const firstCorrectionCheck = checks.findIndex(({ ids }) => ids.includes(corrected.id)) + 1
+  const unavailableIds = new Set(unavailable)
+  const retryChecks = checks.filter(({ ids, status }) => status === 200 && ids.some((id) => unavailableIds.has(id))).length
+  assert.ok(firstCorrectionCheck >= 1 && firstCorrectionCheck <= 4, 'Served correction did not start with the first concurrent revision checks.')
+  assert.ok(retryChecks > 0, 'Prioritizing a served correction blocked all ordinary retries.')
+  const after = queueSnapshot()
+  const afterWork = new Map(after.work.map((row) => [row.source_id, row]))
+  const correctedWork = afterWork.get(corrected.id)
+  const untouchedWork = afterWork.get(untouched.id)
+  assert.equal(correctedWork.record_id, before.get(corrected.id).record_id)
+  assert.equal(correctedWork.correction_pending, 0)
+  assert.deepEqual(untouchedWork, before.get(untouched.id))
+  const afterBundles = signedBundles()
+  assert.notDeepEqual(afterBundles.get(correctedWork.record_id), bundles.get(correctedWork.record_id))
+  assert.deepEqual(afterBundles.get(untouchedWork.record_id), bundles.get(untouchedWork.record_id))
+  const witnessRevisions = await signedFloors([{ ...corrected, markdown }, untouched], after)
+  assert.deepEqual(witnessRevisions, [2, 1])
+  await verifySourceScope(untouched)
+  return { sourceRevision: corrected.revision, publication, paused, pausedWire, witnessRequestsWhilePaused, correctionWire,
+    correctionWitnessRequests, firstCorrectionCheck, retryChecks,
+    witnessRevisions, unchangedOtherBundle: true, unchangedSourceScope: true, queueUnchangedWhilePaused: true }
+}
+
 async function restoreEarlierNote() {
   const unarchived = await worker.db.prepare(`UPDATE records SET status = 'active', revision = revision + 1
     WHERE id = ? AND status = 'archived' RETURNING revision`).bind(fixture.stateId).first()
@@ -146,7 +224,7 @@ async function restoreEarlierNote() {
   assert.equal(restored.revision, 4)
   for (let window = 0; window < 6; window++) {
     const name = 'restored-' + (window + 1)
-    openFreshQuotaBucket('192.0.2.' + (window + 4))
+    openFreshQuotaBucket('192.0.2.' + (window + 5))
     const result = await runHost(name)
     const queue = queueSnapshot()
     const restoredWork = queue.work.find(({ source_id }) => source_id === restored.id)
@@ -179,9 +257,19 @@ try {
   const healthyIds = new Set(notes.map(({ id }) => id))
   const witness = new PortableRevisionWitness({ file: join(directory, 'witness.sqlite'), privateKey: witnessKeys.privateKey,
     issuers: { [issuer]: signing.publicKey } })
-  service = await openRevisionWitnessService(witness, { readToken, checkpointToken })
+  service = await openRevisionWitnessService({
+    accept(envelope) {
+      witnessRequests++
+      return witness.accept(envelope)
+    },
+    check(challenge) {
+      witnessRequests++
+      return witness.check(challenge)
+    },
+  }, { readToken, checkpointToken })
   proxy = createServer(async (request, response) => {
     const bucket = requests.get(stage)
+    let captured
     try {
       assert.equal(request.method, 'POST')
       assert.equal(request.url, '/mcp')
@@ -192,18 +280,23 @@ try {
       for await (const chunk of request) chunks.push(chunk)
       const body = Buffer.concat(chunks)
       const { params } = JSON.parse(body)
+      captured = { tool: params.name, ids: params.arguments.record_ids ?? [] }
+      bucket.push(captured)
       const remote = await worker.worker.fetch(worker.endpoint, { method: 'POST', headers, body })
       const forwarded = new Headers()
       for (const name of ['content-type', 'retry-after']) {
         const value = remote.headers.get(name)
         if (value !== null) forwarded.set(name, value)
       }
-      bucket.push({ status: remote.status, ids: params.arguments.record_ids ?? [], retryAfter: remote.headers.get('retry-after') })
+      captured.status = remote.status
+      captured.retryAfter = remote.headers.get('retry-after')
       response.writeHead(remote.status, Object.fromEntries(forwarded))
       response.end(Buffer.from(await remote.arrayBuffer()))
     } catch {
-      bucket.push({ status: 502, ids: [] })
-      response.writeHead(502).end()
+      if (captured) captured.status = 502
+      else bucket.push({ status: 502, ids: [] })
+      if (response.headersSent) response.destroy()
+      else response.writeHead(502).end()
     }
   })
   await once(proxy.listen(0, '127.0.0.1'), 'listening')
@@ -217,8 +310,7 @@ try {
       witnesses: [{ endpoint: new URL('/checkpoint', service.endpoint).href, tokenEnv: 'PORTABLE_FAIRNESS_CHECKPOINT' }] },
   }))
 
-  const initialWindowRemainingMs = quotaWindowMs - Date.now() % quotaWindowMs
-  if (initialWindowRemainingMs <= hostTimeoutMs + quotaWindowMarginMs) await delay(initialWindowRemainingMs + quotaWindowMarginMs)
+  await keepQuotaWindowOpen()
   const first = await runHost('initial')
   const beforePause = queueSnapshot()
   const firstWire = wireSummary('initial', healthyIds)
@@ -240,6 +332,7 @@ try {
   assert.equal(sourceDeadline(), retryAt)
   assert.deepEqual(queueSnapshot(), beforePause)
 
+  await keepQuotaWindowOpen()
   openFreshQuotaBucket('192.0.2.3')
   const resumed = await runHost('resumed')
   const resumedWire = wireSummary('resumed', healthyIds)
@@ -262,12 +355,13 @@ try {
   const witnessRevisions = await signedFloors(notes, afterResume)
   assert.deepEqual(witnessRevisions, [1, 1])
 
+  const correction = await correctServedNote(notes, afterResume, healthyIds)
   const restored = await restoreEarlierNote()
   const evidence = { passed: true, scope: 'Disposable Worker source quota, fresh native issuer processes and signed SQLite witness',
     requestLimit, unavailable: unavailable.length, healthy: notes.length, quotaHintSeconds: 60,
-    freshQuotaBuckets: 2 + restored.windows, expiry: 'Reset only the source retry deadline and used a fresh isolated quota bucket.',
-    freshHostProcesses: 3 + restored.windows, rotatedRows,
-    queueUnchangedWhilePaused: true, first, paused, resumed, firstWire, pausedWire, resumedWire, witnessRevisions, restored }
+    freshQuotaBuckets: 3 + restored.windows, expiry: 'Reset only the source retry deadline and used a fresh isolated quota bucket.',
+    freshHostProcesses: 5 + restored.windows, rotatedRows,
+    queueUnchangedWhilePaused: true, first, paused, resumed, firstWire, pausedWire, resumedWire, witnessRevisions, correction, restored }
   const file = join(directory, 'evidence.json')
   await writeFile(file, JSON.stringify(evidence, null, 2) + '\n')
   console.log(JSON.stringify({ evidence: file, ...evidence }))

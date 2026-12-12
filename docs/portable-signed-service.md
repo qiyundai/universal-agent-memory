@@ -98,6 +98,8 @@ The hosted follower applies the same retry rules to source HTTP 429 and 503 resp
 
 The follower records dispatch order in its publication database. Attempted notes move behind waiting notes, and an unavailable note stays pending. A new edit to a pending note preserves its place and invalidates any reservation for the earlier generation. Processes using the same publication state share those reservations. If one process disappears, another can reclaim its work after the two-minute lease. Only a result for the currently reserved generation can complete publication.
 
+When the incremental feed reports an edit to a previously published note, the follower alternates that work with ordinary pending work. Each queue keeps its own dispatch order, and the next turn survives restart. A source pause preserves the correction's priority. A matching publication or an attempt completed without a source pause clears it.
+
 Use `reconcile` in place of `follow` to run one cycle and print its progress as JSON. The source side reads up to eight feed pages before processing queued publications. Up to four workers verify batches of up to four notes each. Each note retains its own source receipt, revision, and checkpoint. Witness delivery starts with any checkpoints already saved in SQLite while source reads are pending. While new checkpoints arrive, the writer can wait up to 40 ms to group them before sending. Use `follow` for continued processing as source edits arrive.
 
 ## Install the standalone receiver
@@ -160,6 +162,8 @@ Use `npm run test:portable-source-pacing` to check that a Worker rate limit surv
 Use `npm run test:portable-publication-batch` to verify one cycle of 64 corrections and an edit that arrives during publication. The trial counts source requests, checks signed witness commitments, and verifies that the affected note stays pending until it can be published at its current revision.
 
 Use `npm run test:portable-publication-fairness` to verify delivery past an unavailable queue prefix and check reservation expiry and stale results across concurrent runs.
+
+Use `npm run test:portable-publication-priority` to check that ongoing source edits and pending retries both receive dispatches under a constrained source budget.
 
 For a production pilot, preserve the independent store's original signed import and receipts from two later corrections. Each receipt should show the superseded revision withheld and a fresh recall returning the new commitment with its applicable version guidance. The [conformance guide](./portable-handoff-conformance.md) describes the test vectors and pilot evidence.
 

@@ -33,6 +33,7 @@ const schema = `
     selection TEXT NOT NULL,
     sequence INTEGER NOT NULL DEFAULT 0,
     dispatch_sequence INTEGER NOT NULL DEFAULT 0,
+    correction_turn INTEGER NOT NULL DEFAULT 1 CHECK (correction_turn IN (0, 1)),
     initialized INTEGER NOT NULL DEFAULT 0 CHECK(initialized IN (0, 1)),
     cursor TEXT,
     through TEXT
@@ -48,7 +49,8 @@ const schema = `
     signature TEXT,
     dispatch_order INTEGER NOT NULL DEFAULT 0,
     dispatch_claim TEXT,
-    dispatch_lease_until INTEGER NOT NULL DEFAULT 0
+    dispatch_lease_until INTEGER NOT NULL DEFAULT 0,
+    correction_pending INTEGER NOT NULL DEFAULT 0 CHECK (correction_pending IN (0, 1))
   ) STRICT, WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS publication_acks (
     source_id TEXT NOT NULL REFERENCES publication_work(source_id),
@@ -81,9 +83,10 @@ const enqueueRecords = `INSERT INTO publication_work (source_id, requested, disp
   SELECT value, 1, ? FROM json_each(?) WHERE true
   ON CONFLICT(source_id) DO UPDATE SET requested = requested + 1,
     dispatch_order = CASE WHEN requested = completed THEN excluded.dispatch_order ELSE dispatch_order END,
+    correction_pending = CASE WHEN ? AND checkpoint_key IS NOT NULL THEN 1 ELSE correction_pending END,
     dispatch_claim = NULL, dispatch_lease_until = 0`
 const selectedRecords = 'source_id IN (SELECT value FROM json_each(?))'
-const pendingPublications = `SELECT source_id, requested, dispatch_order FROM publication_work
+const pendingPublications = `SELECT source_id, requested, dispatch_order, correction_pending FROM publication_work
   WHERE ${selectedRecords} AND requested > completed AND dispatch_lease_until <= ?
   ORDER BY dispatch_order, source_id`
 const pendingDeliveries = `SELECT source_id, record_id, revision, checkpoint_key, payload, signature FROM publication_work
@@ -180,15 +183,21 @@ function initializeAudits(db, targets) {
 }
 
 function initializeDispatch(db) {
-  const feed = db.prepare('PRAGMA table_info(publication_feed)').all()
-  if (!feed.some(({ name }) => name === 'dispatch_sequence')) {
+  const feed = new Set(db.prepare('PRAGMA table_info(publication_feed)').all().map(({ name }) => name))
+  if (!feed.has('dispatch_sequence')) {
     db.exec('ALTER TABLE publication_feed ADD COLUMN dispatch_sequence INTEGER NOT NULL DEFAULT 0')
+  }
+  if (!feed.has('correction_turn')) {
+    db.exec('ALTER TABLE publication_feed ADD COLUMN correction_turn INTEGER NOT NULL DEFAULT 1 CHECK (correction_turn IN (0, 1))')
   }
   const work = new Set(db.prepare('PRAGMA table_info(publication_work)').all().map(({ name }) => name))
   if (!work.has('dispatch_order')) db.exec('ALTER TABLE publication_work ADD COLUMN dispatch_order INTEGER NOT NULL DEFAULT 0')
   if (!work.has('dispatch_claim')) db.exec('ALTER TABLE publication_work ADD COLUMN dispatch_claim TEXT')
   if (!work.has('dispatch_lease_until')) {
     db.exec('ALTER TABLE publication_work ADD COLUMN dispatch_lease_until INTEGER NOT NULL DEFAULT 0')
+  }
+  if (!work.has('correction_pending')) {
+    db.exec('ALTER TABLE publication_work ADD COLUMN correction_pending INTEGER NOT NULL DEFAULT 0 CHECK (correction_pending IN (0, 1))')
   }
 }
 
@@ -197,9 +206,13 @@ function nextDispatchOrder(db) {
     WHERE singleton = 1 RETURNING dispatch_sequence`).get().dispatch_sequence
 }
 
-function enqueuePublications(db, ids) {
+function enqueuePublications(db, ids, advancingFeed = false) {
   if (ids === '[]') return
-  db.prepare(enqueueRecords).run(nextDispatchOrder(db), ids)
+  db.prepare(enqueueRecords).run(nextDispatchOrder(db), ids, Number(advancingFeed))
+}
+
+function hasQueuedPublications({ jobs, position }) {
+  return position < jobs.length
 }
 
 function openState(file, { binding, selected, selection, targets }) {
@@ -315,7 +328,8 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
   let closing
 
   function scope() {
-    const state = db.prepare('SELECT selection, sequence, initialized, cursor, through FROM publication_feed WHERE singleton = 1').get()
+    const state = db.prepare(`SELECT selection, sequence, initialized, cursor, through, correction_turn
+      FROM publication_feed WHERE singleton = 1`).get()
     if (state?.selection !== selection) throw new Error('The configured publication records changed in another process.')
     return state
   }
@@ -345,7 +359,7 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
         if (scope().sequence !== prior.sequence) return false
         db.prepare('UPDATE publication_feed SET initialized = 1, cursor = ?, through = ?, sequence = sequence + 1 WHERE singleton = 1')
           .run(page.cursor, page.has_more ? page.through : null)
-        enqueuePublications(db, noticed)
+        enqueuePublications(db, noticed, !anchored && page.cursor !== prior.cursor)
         return true
       })
       if (!applied) continue
@@ -355,34 +369,45 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
     return { pages, sourceComplete: false }
   }
 
-  function reservePublications(candidates) {
+  function reservePublications(queues, limit) {
     return writeTransaction(db, () => {
-      scope()
+      const { correction_turn: previousTurn } = scope()
       const now = Date.now()
       const order = nextDispatchOrder(db)
       const claim = randomUUID()
       const reserve = db.prepare(`UPDATE publication_work SET dispatch_order = ?, dispatch_claim = ?, dispatch_lease_until = ?
-        WHERE source_id = ? AND requested = ? AND dispatch_order = ? AND requested > completed AND dispatch_lease_until <= ?`)
-      const batch = candidates.filter(({ source_id, requested, dispatch_order }) =>
-        reserve.run(order, claim, now + publicationLeaseMs, source_id, requested, dispatch_order, now).changes)
-      return { batch, claim }
+        WHERE source_id = ? AND requested = ? AND dispatch_order = ? AND correction_pending = ?
+          AND requested > completed AND dispatch_lease_until <= ?`)
+      const batch = []
+      let turn = previousTurn
+      for (let checked = 0; checked < limit * 2 && batch.length < limit; checked++) {
+        const lane = hasQueuedPublications(queues[turn]) ? turn : 1 - turn
+        const queue = queues[lane]
+        if (!hasQueuedPublications(queue)) break
+        const job = queue.jobs[queue.position++]
+        if (!reserve.run(order, claim, now + publicationLeaseMs, job.source_id, job.requested, job.dispatch_order, lane, now).changes) continue
+        batch.push(job)
+        turn = 1 - lane
+      }
+      if (turn !== previousTurn) db.prepare('UPDATE publication_feed SET correction_turn = ? WHERE singleton = 1').run(turn)
+      return { batch, claim, order }
     })
   }
 
-  function savePublication({ source_id, requested }, { record_id, revision, checkpoint }) {
+  function savePublication({ source_id, requested }, { record_id, revision, checkpoint }, stored) {
     const { payload, signature } = checkpoint
     const checkpointKey = sha256(`${payload}.${signature}`)
-    const stored = db.prepare('SELECT record_id, revision, checkpoint_key FROM publication_work WHERE source_id = ?').get(source_id)
     if (stored.record_id !== null && (stored.record_id !== record_id || stored.revision > revision ||
       (stored.revision === revision && stored.checkpoint_key !== checkpointKey))) return false
-    db.prepare(`UPDATE publication_work SET completed = ?, record_id = ?, revision = ?, checkpoint_key = ?, payload = ?, signature = ?
+    db.prepare(`UPDATE publication_work SET completed = ?, record_id = ?, revision = ?, checkpoint_key = ?,
+      payload = ?, signature = ?, correction_pending = 0
       WHERE source_id = ?`).run(requested, record_id, revision, checkpointKey, payload, signature, source_id)
     if (stored.checkpoint_key === checkpointKey) return false
     db.prepare('DELETE FROM publication_acks WHERE source_id = ?').run(source_id)
     return true
   }
 
-  function completePublications({ batch, claim }, results) {
+  function completePublications({ batch, claim, order }, results, completedAttempt) {
     const verified = new Map()
     for (const { source_id } of batch) {
       const result = results?.get(source_id)
@@ -394,13 +419,15 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
     }
     return writeTransaction(db, () => {
       scope()
-      const release = db.prepare(`UPDATE publication_work SET dispatch_claim = NULL, dispatch_lease_until = 0
-        WHERE source_id = ? AND requested = ? AND dispatch_claim = ?`)
+      const release = db.prepare(`UPDATE publication_work SET dispatch_claim = NULL, dispatch_lease_until = 0,
+        correction_pending = CASE WHEN ? THEN 0 ELSE correction_pending END
+        WHERE source_id = ? AND requested = ? AND dispatch_order = ? AND dispatch_claim = ?
+        RETURNING record_id, revision, checkpoint_key`)
       let published = 0
       for (const job of batch) {
-        if (!release.run(job.source_id, job.requested, claim).changes) continue
+        const stored = release.get(Number(completedAttempt), job.source_id, job.requested, order, claim)
         const result = verified.get(job.source_id)
-        if (result && savePublication(job, result)) published++
+        if (stored && result && savePublication(job, result, stored)) published++
       }
       return published
     })
@@ -413,14 +440,14 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
     const availableWorkers = createPublicationReceiver ? maxPublicationWorkers : 1
     const batchSize = batchPublications ? Math.min(maxPublicationRecords, Math.ceil(jobs.length / availableWorkers)) : 1
     const workers = Math.min(Math.ceil(jobs.length / batchSize), availableWorkers)
-    let next = 0
+    const grouped = Map.groupBy(jobs, ({ correction_pending }) => correction_pending)
+    const queues = [0, 1].map((lane) => ({ jobs: grouped.get(lane) ?? [], position: 0 }))
     const publish = async () => {
       if (signal.aborted) return 0
       const publisher = createPublicationReceiver ? await createPublicationReceiver() : receiver
       let published = 0
-      while (next < jobs.length && !signal.aborted && !sourcePaused()) {
-        const reservation = reservePublications(jobs.slice(next, next + batchSize))
-        next += batchSize
+      while (queues.some(hasQueuedPublications) && !signal.aborted && !sourcePaused()) {
+        const reservation = reservePublications(queues, batchSize)
         const { batch } = reservation
         if (!batch.length) continue
         let results
@@ -431,7 +458,7 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
             results = new Map([[source_id, await publishPortableNote(publisher, source_id, issuing)]])
           }
         } catch {}
-        const completed = completePublications(reservation, signal.aborted ? undefined : results)
+        const completed = completePublications(reservation, signal.aborted ? undefined : results, !signal.aborted && !sourcePaused())
         published += completed
         if (completed) notify()
       }
