@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
 import { copyFile, mkdir, mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { request as httpsRequest } from 'node:https'
 import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -19,10 +20,11 @@ import { cookiesCorrectionPhases, cookiesPrompt } from './portable-trial-guidanc
 const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.generated/build' },
   'adapter-command': { type: 'string' }, 'adapter-arg': { type: 'string', multiple: true },
   'live-agent': { type: 'string' }, 'codex-home': { type: 'string' }, https: { type: 'boolean' },
-  pull: { type: 'boolean' }, follow: { type: 'boolean' } } })
+  pull: { type: 'boolean' }, follow: { type: 'boolean' }, repair: { type: 'boolean' } } })
 const client = values['live-agent']
 assert.ok(values['adapter-command'] || !values['adapter-arg'], 'Use --adapter-command with --adapter-arg.')
 assert.ok(!values.follow || (values.https && values.pull), 'Use --follow with --https --pull.')
+assert.ok(!values.repair || (values.https && values.pull && values.follow), 'Use --repair with --https --pull --follow.')
 assert.ok(!client || portableAgentClients.includes(client), 'Select codex or claude with --live-agent.')
 assert.ok(client !== 'codex' || values['codex-home'], 'Codex requires a clean authenticated profile.')
 const adapter = values['adapter-command'] ?? process.execPath
@@ -164,9 +166,9 @@ async function startService(filename, config, environment) {
     const service = { endpoint: address.endpoint, pid: running.pid, async close() {
       await running.close()
       assert.equal(running.output() === ready.trim(), true, 'The service emitted data after its startup envelope.')
-    }, async restart() {
+    }, async restart(overrides = {}) {
       await service.close()
-      const next = await startService(filename, { ...config, port: Number(endpoint.port) }, environment)
+      const next = await startService(filename, { ...config, ...overrides, port: Number(endpoint.port) }, environment)
       assert.equal(next.endpoint, service.endpoint)
       return next
     } }
@@ -218,6 +220,20 @@ async function until(probe, message) {
   assert.fail(message)
 }
 
+function publicationSnapshot(file, sourceId) {
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    db.exec('PRAGMA busy_timeout = 5000')
+    const work = db.prepare('SELECT revision, requested, completed, checkpoint_key FROM publication_work WHERE source_id = ?').get(sourceId)
+    if (!work) return undefined
+    const { count } = db.prepare('SELECT count(*) AS count FROM publication_acks WHERE source_id = ? AND checkpoint_key = ?')
+      .get(sourceId, work.checkpoint_key)
+    return { ...work, acknowledged: count }
+  } finally {
+    db.close()
+  }
+}
+
 function postHttp(origin, path, token, body) {
   return fetch(new URL(path, origin), { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5_000),
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
@@ -241,7 +257,7 @@ function proxyTraffic(proxy) {
   return { requests, tlsConnections }
 }
 
-async function witnessStatus(post, witness, id, fingerprint) {
+async function witnessedReply(post, witness, id, fingerprint) {
   const nonce = randomBytes(16).toString('hex')
   const body = { issuer, issuer_key: fingerprint, nonce, record_ids: [id] }
   const response = await post(witness.endpoint, '/check', witness.reader, body)
@@ -252,7 +268,11 @@ async function witnessStatus(post, witness, id, fingerprint) {
   assert.equal(proof.issuer_key, fingerprint)
   assert.equal(proof.nonce, nonce)
   assert.deepEqual(proof.records.map(({ record_id }) => record_id), [id])
-  return proof.records[0]
+  return { signed, record: proof.records[0] }
+}
+
+async function witnessStatus(post, witness, id, fingerprint) {
+  return (await witnessedReply(post, witness, id, fingerprint)).record
 }
 
 async function witnessProof(post, witness, id, fingerprint, expected) {
@@ -374,6 +394,8 @@ try {
 
   const witnesses = []
   const deliveryRequests = [0, 0, 0, 0]
+  const auditRequests = [0, 0, 0, 0]
+  const auditOverrides = new Map()
   let pauseDelivery = false
   for (let index = 1; index <= 4; index++) {
     const keyFile = 'witness-' + index + '.pem'
@@ -389,7 +411,14 @@ try {
       deliveryRequests[index - 1]++
       return pauseDelivery && index > 2 ? { error: 'checkpoint_delivery_paused' } : undefined
     } } : undefined) : undefined
-    witnesses.push({ keys, reader, writer, service, proxy, endpoint: proxy?.endpoint ?? service.endpoint })
+    const audit = values.repair ? await openProxy(service.endpoint, { respond(incoming) {
+      if (incoming.url !== '/check' || incoming.headers.authorization !== 'Bearer ' + reader) return undefined
+      auditRequests[index - 1]++
+      return auditOverrides.get(index - 1)
+    } }) : undefined
+    const publicKeyFile = 'witness-' + index + '-public.pem'
+    if (audit) await writeFile(join(directory, publicKeyFile), publicPem(keys.publicKey))
+    witnesses.push({ keys, reader, writer, service, proxy, audit, publicKeyFile, endpoint: proxy?.endpoint ?? service.endpoint })
   }
   assert.equal(new Set([serving.pid, ...witnesses.map(({ service }) => service.pid), process.pid]).size, 6)
 
@@ -397,13 +426,20 @@ try {
   const publicationState = 'publication.sqlite'
   const followerEnvironment = { ...tlsEnvironment, PORTABLE_PILOT_SOURCE_TOKEN: sourceToken }
   if (values.follow) {
-    const destinations = witnesses.map(({ endpoint, writer }, index) => {
+    const destinations = witnesses.map(({ endpoint, writer, audit, reader, publicKeyFile }, index) => {
       const tokenEnv = 'PORTABLE_PILOT_DELIVERY_TOKEN_' + index
       followerEnvironment[tokenEnv] = writer
-      return { endpoint: endpoint + '/checkpoint', tokenEnv }
+      const destination = { endpoint: endpoint + '/checkpoint', tokenEnv }
+      if (audit) {
+        const tokenEnv = 'PORTABLE_PILOT_AUDIT_TOKEN_' + index
+        followerEnvironment[tokenEnv] = reader
+        destination.audit = { endpoint: audit.endpoint + '/check', tokenEnv, publicKeyFile }
+      }
+      return destination
     })
     await writeFile(followConfig, JSON.stringify({ ...issuerConfig, signingKeyFile: 'issuer.pem', publication: {
       stateFile: publicationState, sourceRecordIds: [source.id], pollIntervalMs: 100, witnesses: destinations,
+      ...(values.repair ? { witnessAuditIntervalMs: 1000 } : {}),
     } }))
   }
 
@@ -586,6 +622,69 @@ try {
     evidence.pull = { bootstrapRevision: initial.revision, replacements: pulls, bundleScope: { metadataReaderDenied: true,
       matchingRevisionReturnedNull: true, ...(!values.follow ? { unsharedExistingRecordDenied: true, staleSourceReturnedNull: true } : {}) }, unimportedWithheld: true,
       ...(issuerProxy ? { quietRecallBundleRequests: 0, unimportedBundleRequests: 0 } : {}) }
+  }
+  if (values.repair) {
+    const revision = current.record.revision
+    const stateFile = join(directory, publicationState)
+    const settled = await until(() => {
+      const state = publicationSnapshot(stateFile, source.id)
+      return state?.revision === revision && state.requested === state.completed && state.acknowledged === witnesses.length ? state : undefined
+    }, 'The follower did not durably acknowledge every checkpoint before witness replacement.')
+    const lost = [2, 3]
+    const originals = lost.map((index) => witnesses[index].service)
+    const hashOriginal = async (index) => createHash('sha256')
+      .update(await readFile(join(directory, 'witness-' + (index + 1) + '.sqlite'))).digest('hex')
+    const originalHashes = await Promise.all(lost.map(hashOriginal))
+    assert.deepEqual((await witnessStatuses()).map((status) => status.revision), [revision, revision, revision, revision])
+    const deliveriesBeforeLoss = [...deliveryRequests]
+
+    for (const index of lost) auditOverrides.set(index, { error: 'audit_paused_for_replacement' })
+    for (const [position, index] of lost.entries()) {
+      const replacement = await originals[position].restart({ database: 'repair-witness-' + (index + 1) + '.sqlite' })
+      assert.notEqual(replacement.pid, originals[position].pid)
+      witnesses[index].service = replacement
+    }
+    const beforeRepair = (await witnessStatuses()).map((status) => status.revision)
+    assert.deepEqual(beforeRepair, [revision, revision, null, null])
+    const withheld = await invoke('recall')
+    assertWithheld(withheld, recordId)
+    assert.equal(withheld.complete, false)
+
+    for (const index of lost) {
+      const { signed, record } = await witnessedReply(post, witnesses[index], recordId, fingerprint)
+      assert.equal(record.revision, null)
+      auditOverrides.set(index, signed)
+    }
+    const beforeReplays = [...auditRequests]
+    await until(() => lost.every((index) => auditRequests[index] - beforeReplays[index] >= 2),
+      'The witness auditor did not receive the replayed nonce replies.')
+    assert.deepEqual(deliveryRequests, deliveriesBeforeLoss, 'A replayed witness audit caused a checkpoint POST.')
+    assert.deepEqual(publicationSnapshot(stateFile, source.id), settled)
+    assert.deepEqual((await witnessStatuses()).map((status) => status.revision), beforeRepair)
+    const replayedAuditRequests = lost.map((index) => auditRequests[index] - beforeReplays[index])
+
+    const beforeAuthenticAudits = [...auditRequests]
+    for (const index of lost) auditOverrides.delete(index)
+    await waitForWitnesses(current)
+    await until(() => publicationSnapshot(stateFile, source.id)?.acknowledged === witnesses.length,
+      'The follower did not durably acknowledge the repaired witnesses.')
+    const repairPosts = deliveryRequests.map((count, index) => count - deliveriesBeforeLoss[index])
+    assert.deepEqual(repairPosts, [0, 0, 1, 1], 'Repair did not target only the two witnesses that lost their databases.')
+    const authenticatedAuditRequests = lost.map((index) => auditRequests[index] - beforeAuthenticAudits[index])
+    assert.ok(authenticatedAuditRequests.every((count) => count > 0))
+    assert.deepEqual(publicationSnapshot(stateFile, source.id), settled)
+    assert.deepEqual(await Promise.all(lost.map(hashOriginal)), originalHashes)
+    await assertServedBundle(post, issuerEndpoint, readIssuer, recordId, revision - 1, previous.bundle)
+    await assertServedBundle(post, issuerEndpoint, readIssuer, recordId, revision, null)
+    const sourceState = await sourceCall('check_memory_revisions', { space_id: fixture.space, record_ids: [source.id] })
+    assert.deepEqual(sourceState.records, [{ record_id: source.id, status: 'available', revision }])
+    const beforeRecoveredRecall = bundleRequests
+    assert.deepEqual(await invoke('recall'), exactCopy(current.record))
+    assert.equal(bundleRequests, beforeRecoveredRecall, 'The repaired store fetched a replacement for its existing revision.')
+    evidence.repair = { sourceRevision: revision, publishedRevision: settled.revision, beforeRepair,
+      acknowledgedBeforeAndAfter: settled.acknowledged, replayedAuditRequests, authenticatedAuditRequests,
+      replayedNonceRejected: true, repairPosts, originalsPreserved: true, sameEndpointsAndKeys: true,
+      recallWithheldBeforeRepair: true, sameStoreRecallRestored: true, issuerBundleUnchanged: true }
   }
   if (values.follow) {
     await follower.close()

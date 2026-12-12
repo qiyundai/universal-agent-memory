@@ -1,13 +1,16 @@
-import { createHash, createPrivateKey, createPublicKey, KeyObject } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, KeyObject, randomUUID } from 'node:crypto'
 import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { issuerFingerprint } from './portable-attestations.mjs'
 import { verifyRevisionCheckpoint } from './portable-revision-proof.mjs'
 import { publishPortableNote } from './portable-signed-publisher.mjs'
+import { readWitnessAudit } from './portable-witness-audit.mjs'
 import { writeTransaction } from './portable-witness-state.mjs'
 
 const maxPages = 8
+const maxAuditRecords = 100
+const auditLeaseMs = 10_000
 const maxAcknowledgmentBytes = 4096
 const deliveryTimeout = 5_000
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
@@ -37,7 +40,13 @@ const schema = `
     source_id TEXT NOT NULL REFERENCES publication_work(source_id),
     witness_key TEXT NOT NULL,
     checkpoint_key TEXT NOT NULL,
+    audit_due INTEGER NOT NULL DEFAULT 0,
+    audit_claim TEXT,
     PRIMARY KEY (source_id, witness_key)
+  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS publication_auditors (
+    witness_key TEXT PRIMARY KEY,
+    audit_key TEXT NOT NULL
   ) STRICT, WITHOUT ROWID;
 `
 
@@ -52,6 +61,14 @@ const pendingDeliveries = `SELECT source_id, checkpoint_key, payload, signature 
     SELECT 1 FROM publication_acks a WHERE a.source_id = publication_work.source_id
       AND a.witness_key = ? AND a.checkpoint_key = publication_work.checkpoint_key
   ) ORDER BY source_id`
+const dueAudits = `SELECT a.source_id, a.checkpoint_key, w.record_id, w.revision
+  FROM publication_acks a JOIN publication_work w ON w.source_id = a.source_id AND w.checkpoint_key = a.checkpoint_key
+  WHERE a.witness_key = ? AND a.audit_due <= ? AND a.${selectedRecords}
+  ORDER BY a.audit_due, a.source_id LIMIT ?`
+
+function auditCounts() {
+  return { auditRequests: 0, auditRecords: 0, auditFailures: 0, retentionLosses: 0 }
+}
 
 function sha256(value) {
   return createHash('sha256').update(value, 'utf8').digest('hex')
@@ -72,6 +89,20 @@ function endpoint(value, witness) {
   return url.href
 }
 
+function validToken(token) {
+  return typeof token === 'string' && token.length <= 4096 && /^[A-Za-z0-9._~+/-]+=*$/u.test(token)
+}
+
+function auditTarget(audit, issuerKey) {
+  if (audit === undefined) return undefined
+  const url = endpoint(audit?.endpoint, true)
+  const fingerprint = issuerFingerprint(audit.publicKey)
+  if (!validToken(audit.token) || !fingerprint || fingerprint === issuerKey) {
+    throw new TypeError('Provide a witness audit credential and a distinct pinned Ed25519 public key.')
+  }
+  return { endpoint: url, token: audit.token, publicKey: audit.publicKey, key: sha256(JSON.stringify([url, fingerprint])) }
+}
+
 function configuration({ source, signing, recordIds, witnesses }) {
   if (!validText(source?.spaceId, 128) || !validText(signing?.issuer, 256) ||
     !Array.isArray(recordIds) || !recordIds.length || recordIds.some((id) => !validText(id, 128)) ||
@@ -86,19 +117,39 @@ function configuration({ source, signing, recordIds, witnesses }) {
   const fingerprint = issuerFingerprint(publicKey)
   if (!fingerprint) throw new TypeError('Provide an Ed25519 issuer key for publication reconciliation.')
   const binding = sha256(JSON.stringify([endpoint(source.endpoint, false), source.spaceId, signing.issuer, fingerprint]))
-  const targets = witnesses.map(({ endpoint: value, token }) => {
+  const targets = witnesses.map(({ endpoint: value, token, audit }) => {
     const url = endpoint(value, true)
-    if (typeof token !== 'string' || token.length > 4096 || !/^[A-Za-z0-9._~+/-]+=*$/u.test(token)) {
+    if (!validToken(token)) {
       throw new TypeError('Provide a valid witness writer credential.')
     }
-    return { url, token, key: sha256(url) }
+    return { url, token, key: sha256(url), audit: auditTarget(audit, fingerprint) }
   })
   if (new Set(targets.map(({ key }) => key)).size !== targets.length) throw new TypeError('Use distinct witness endpoints.')
   const selected = JSON.stringify([...recordIds].sort())
-  return { binding, selected, selection: sha256(selected), targets, privateKey, publicKey }
+  return { binding, selected, selection: sha256(selected), targets, privateKey, publicKey, issuerKey: fingerprint }
 }
 
-function openState(file, { binding, selected, selection }) {
+function initializeAudits(db, targets) {
+  const columns = new Set(db.prepare('PRAGMA table_info(publication_acks)').all().map(({ name }) => name))
+  if (!columns.has('audit_due')) db.exec('ALTER TABLE publication_acks ADD COLUMN audit_due INTEGER NOT NULL DEFAULT 0')
+  if (!columns.has('audit_claim')) db.exec('ALTER TABLE publication_acks ADD COLUMN audit_claim TEXT')
+  db.exec('CREATE INDEX IF NOT EXISTS publication_ack_due ON publication_acks(witness_key, audit_due, source_id)')
+  const auditedTargets = targets.filter(({ audit }) => audit)
+  db.prepare('DELETE FROM publication_auditors WHERE witness_key NOT IN (SELECT value FROM json_each(?))')
+    .run(JSON.stringify(auditedTargets.map(({ key }) => key)))
+  const read = db.prepare('SELECT audit_key FROM publication_auditors WHERE witness_key = ?')
+  const bind = db.prepare(`INSERT INTO publication_auditors VALUES (?, ?)
+    ON CONFLICT(witness_key) DO UPDATE SET audit_key = excluded.audit_key`)
+  const recheck = db.prepare('UPDATE publication_acks SET audit_due = 0, audit_claim = NULL WHERE witness_key = ?')
+  for (const { key, audit } of auditedTargets) {
+    const prior = read.get(key)
+    if (prior?.audit_key === audit.key) continue
+    bind.run(key, audit.key)
+    recheck.run(key)
+  }
+}
+
+function openState(file, { binding, selected, selection, targets }) {
   if (!validText(file, 32_767)) throw new TypeError('Provide a durable publication state file path.')
   const location = resolve(file)
   mkdirSync(dirname(location), { recursive: true })
@@ -114,6 +165,7 @@ function openState(file, { binding, selected, selection }) {
       db.exec(schema)
       const prior = db.prepare('SELECT binding, selection FROM publication_feed WHERE singleton = 1').get()
       if (prior && prior.binding !== binding) throw new Error('The publication state is pinned to a different source or issuer.')
+      initializeAudits(db, targets)
       if (prior?.selection === selection) return
       db.prepare(`INSERT INTO publication_feed (singleton, binding, selection) VALUES (1, ?, ?)
         ON CONFLICT(singleton) DO UPDATE SET selection = excluded.selection, sequence = sequence + 1`).run(binding, selection)
@@ -163,10 +215,14 @@ async function deliverCheckpoint({ url, token }, { payload, signature }, signal)
   }
 }
 
-export function openPublicationReconciler({ file, source, receiver, signing, recordIds, witnesses }) {
+export function openPublicationReconciler({ file, source, receiver, signing, recordIds, witnesses, witnessAuditIntervalMs = 60_000 }) {
   if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') throw new Error('Publication reconciliation requires TLS verification.')
+  if (!Number.isSafeInteger(witnessAuditIntervalMs) || witnessAuditIntervalMs < 1 || witnessAuditIntervalMs > 2_147_483_647) {
+    throw new RangeError('Provide a positive witness audit interval in milliseconds.')
+  }
   const config = configuration({ source, signing, recordIds, witnesses })
-  const { selected, selection, targets, privateKey, publicKey } = config
+  const { selected, selection, targets, privateKey, publicKey, issuerKey } = config
+  const auditsEnabled = targets.some(({ audit }) => audit)
   const issuing = { issuer: signing.issuer, privateKey }
   const chosenIds = new Set(JSON.parse(selected))
   const db = openState(file, config)
@@ -248,39 +304,97 @@ export function openPublicationReconciler({ file, source, receiver, signing, rec
     return published
   }
 
+  function hasAuditPin(target) {
+    return Boolean(target.audit && db.prepare('SELECT audit_key FROM publication_auditors WHERE witness_key = ?')
+      .get(target.key)?.audit_key === target.audit.key)
+  }
+
+  function reserveAudit(target) {
+    return writeTransaction(db, () => {
+      scope()
+      if (!hasAuditPin(target)) return undefined
+      const now = Date.now()
+      const due = db.prepare(dueAudits).all(target.key, now, selected, maxAuditRecords)
+      if (!due.length) return undefined
+      const claim = randomUUID()
+      const reserve = db.prepare('UPDATE publication_acks SET audit_due = ?, audit_claim = ? WHERE source_id = ? AND witness_key = ?')
+      for (const { source_id } of due) reserve.run(now + auditLeaseMs, claim, source_id, target.key)
+      return { due, claim }
+    })
+  }
+
+  function completeAudit(target, { due, claim }, proof) {
+    return writeTransaction(db, () => {
+      scope()
+      if (!hasAuditPin(target)) return 0
+      const lost = db.prepare(`DELETE FROM publication_acks WHERE source_id = ? AND witness_key = ?
+        AND checkpoint_key = ? AND audit_claim = ? AND EXISTS (
+          SELECT 1 FROM publication_work w WHERE w.source_id = publication_acks.source_id
+            AND w.checkpoint_key = publication_acks.checkpoint_key
+        )`)
+      let losses = 0
+      for (const item of due) {
+        const row = proof?.get(item.record_id)
+        if (row?.conflict === false && (row.revision === null || row.revision < item.revision)) {
+          losses += lost.run(item.source_id, target.key, item.checkpoint_key, claim).changes
+        }
+      }
+      db.prepare(`UPDATE publication_acks SET audit_due = ?, audit_claim = NULL WHERE witness_key = ? AND audit_claim = ?
+        AND ${selectedRecords}`).run(Date.now() + witnessAuditIntervalMs, target.key, claim,
+        JSON.stringify(due.map(({ source_id }) => source_id)))
+      return losses
+    })
+  }
+
+  async function auditPending(target, signal) {
+    if (!target.audit || signal.aborted) return auditCounts()
+    const reserved = reserveAudit(target)
+    if (!reserved) return auditCounts()
+    const recordIds = reserved.due.map(({ record_id }) => record_id)
+    const proof = await readWitnessAudit(target.audit, { issuer: issuing.issuer, issuerKey, recordIds, signal })
+    return { auditRequests: 1, auditRecords: recordIds.length, auditFailures: Number(!proof),
+      retentionLosses: completeAudit(target, reserved, signal.aborted ? undefined : proof) }
+  }
+
   function acknowledge(target, delivery) {
     return writeTransaction(db, () => {
       scope()
-      return db.prepare(`INSERT INTO publication_acks (source_id, witness_key, checkpoint_key)
-        SELECT source_id, ?, checkpoint_key FROM publication_work WHERE source_id = ? AND checkpoint_key = ?
-        ON CONFLICT(source_id, witness_key) DO UPDATE SET checkpoint_key = excluded.checkpoint_key
-        WHERE checkpoint_key <> excluded.checkpoint_key`).run(target.key, delivery.source_id, delivery.checkpoint_key).changes
+      const auditDue = hasAuditPin(target) ? Date.now() + witnessAuditIntervalMs : 0
+      return db.prepare(`INSERT INTO publication_acks (source_id, witness_key, checkpoint_key, audit_due)
+        SELECT source_id, ?, checkpoint_key, ? FROM publication_work WHERE source_id = ? AND checkpoint_key = ?
+        ON CONFLICT(source_id, witness_key) DO UPDATE SET checkpoint_key = excluded.checkpoint_key,
+          audit_due = excluded.audit_due, audit_claim = NULL
+        WHERE checkpoint_key <> excluded.checkpoint_key OR audit_claim IS NOT NULL`)
+        .run(target.key, auditDue, delivery.source_id, delivery.checkpoint_key).changes
     })
   }
 
   async function deliverPending(signal) {
     const counts = await Promise.allSettled(targets.map(async (target) => {
+      const audited = await auditPending(target, signal)
       let acknowledged = 0
       for (const delivery of db.prepare(pendingDeliveries).all(selected, target.key)) {
         if (signal.aborted) break
         scope()
         if (await deliverCheckpoint(target, delivery, signal)) acknowledged += acknowledge(target, delivery)
       }
-      return acknowledged
+      return { ...audited, acknowledged }
     }))
     const failed = counts.find(({ status }) => status === 'rejected')
     if (failed) throw failed.reason
-    return counts.reduce((sum, count) => sum + count.value, 0)
+    const progress = { ...auditCounts(), acknowledged: 0 }
+    for (const { value } of counts) for (const name of Object.keys(progress)) progress[name] += value[name]
+    return auditsEnabled ? progress : { acknowledged: progress.acknowledged }
   }
 
   async function reconcile(signal) {
     const progress = await catchUp(signal)
     const published = await publishPending(signal)
-    const acknowledged = await deliverPending(signal)
+    const deliveries = await deliverPending(signal)
     scope()
     const remaining = db.prepare(`SELECT count(*) AS count FROM publication_work WHERE ${selectedRecords} AND requested > completed`)
     const remainingReceipts = db.prepare(`SELECT count(*) AS count FROM (${pendingDeliveries})`)
-    return { ...progress, published, acknowledged, pendingPublications: remaining.get(selected).count,
+    return { ...progress, published, ...deliveries, pendingPublications: remaining.get(selected).count,
       pendingDeliveries: targets.reduce((sum, target) => sum + remainingReceipts.get(selected, target.key).count, 0) }
   }
 

@@ -74,7 +74,21 @@ node scripts/portable-signed-host.mjs follow issuer.json
 
 The follower queues configured records at startup and then consumes revision notices from `read_memory_changes`. It saves its position and pending work in `stateFile`, resolved relative to the configuration file. If the source reports that its cursor expired, the follower captures a new feed position and requeues the configured records. It publishes selected Markdown and sends its stored signed checkpoint to each configured witness. Restart with the same state file to resume delivery.
 
-The follower records delivery acknowledgments by witness URL and checkpoint. It reuses them after restart. If a witness loses previously acknowledged state at the same URL, the follower keeps its saved acknowledgment while the source is quiet. The receiver still withholds the copy whenever it cannot verify enough current witness proofs.
+The follower records delivery acknowledgments by witness URL and checkpoint and reuses them after restart. To check that a witness still has those checkpoints, add an `audit` entry to its publication destination with the full `/check` URL, reader token environment variable, and pinned Ed25519 public key file.
+
+```json
+{
+  "endpoint": "https://witness.example/checkpoint",
+  "tokenEnv": "UAM_WITNESS_WRITER",
+  "audit": {
+    "endpoint": "https://witness.example/check",
+    "tokenEnv": "UAM_WITNESS_READER",
+    "publicKeyFile": "witness-public.pem"
+  }
+}
+```
+
+`publication.witnessAuditIntervalMs` defaults to 60000. Each cycle checks up to 100 due copy IDs per audited witness. The follower verifies a fresh content-bound v2 response from the fixed-roster witness with its pinned key. If the response proves that a checkpoint is missing or behind, it queues the stored checkpoint for that witness. A witness that already has the current revision receives no replay. A same-revision conflict remains for the receiver's witness policy to handle. A destination without an audit entry keeps delivery acknowledgments until the source changes.
 
 Use `reconcile` in place of `follow` to run one cycle and print its progress as JSON. A cycle reads up to eight feed pages before processing its pending work. Use `follow` for continued processing as source edits arrive.
 
@@ -126,5 +140,7 @@ Use `npm run test:portable-signed-service-https -- --live-agent claude` to verif
 Use `npm run test:portable-signed-service-pull` to test two automatic corrections from a single import. Add `-- --live-agent claude` to check the version guidance from a fresh Claude Code session in the same run.
 
 Use `npm run test:portable-signed-service-follow` to test the source follower and the same receiver. The trial interrupts checkpoint delivery, restarts the publisher, and checks that the receiver picks up both corrections after the original import.
+
+Use `npm run test:portable-signed-service-repair` to replace two acknowledged witness stores at the same endpoints and verify that the quiet follower restores quorum on the same receiving store.
 
 For a production pilot, preserve the independent store's original signed import and receipts from two later corrections. Each receipt should show the superseded revision withheld and a fresh recall returning the new commitment with its applicable version guidance. The [conformance guide](./portable-handoff-conformance.md) describes the test vectors and pilot evidence.

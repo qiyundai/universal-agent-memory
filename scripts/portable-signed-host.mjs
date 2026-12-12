@@ -19,7 +19,10 @@ const publication = z.strictObject({
   stateFile: text,
   sourceRecordIds: z.array(recordId).min(1),
   pollIntervalMs: z.int().min(1).max(2_147_483_647).default(2000),
-  witnesses: z.array(z.strictObject({ endpoint: text, tokenEnv: envName })).min(1),
+  witnessAuditIntervalMs: z.int().min(1).max(2_147_483_647).optional(),
+  witnesses: z.array(z.strictObject({ endpoint: text, tokenEnv: envName,
+    audit: z.strictObject({ endpoint: text, tokenEnv: envName, publicKeyFile: text }).optional(),
+  })).min(1),
 })
 const configuration = z.discriminatedUnion('role', [
   z.strictObject({
@@ -69,16 +72,31 @@ async function signingKey(file) {
   }
 }
 
+async function loadPublicKey(directory, file) {
+  const publicKey = await readFile(resolve(directory, file), 'utf8')
+  if (!issuerFingerprint(publicKey)) throw new Error('Invalid Ed25519 public key.')
+  return publicKey
+}
+
 async function issuerPins(entries, directory) {
   try {
-    return Object.fromEntries(await Promise.all(Object.entries(entries).map(async ([issuer, file]) => {
-      const publicKey = await readFile(resolve(directory, file), 'utf8')
-      if (!issuerFingerprint(publicKey)) throw new Error('Invalid issuer key.')
-      return [issuer, publicKey]
-    })))
+    return Object.fromEntries(await Promise.all(Object.entries(entries).map(async ([issuer, file]) =>
+      [issuer, await loadPublicKey(directory, file)])))
   } catch {
     throw new HostError('Could not load the configured Ed25519 public issuer keys.')
   }
+}
+
+async function publicationWitness({ endpoint, tokenEnv, audit }, directory) {
+  const token = credential(tokenEnv)
+  if (!audit) return { endpoint, token }
+  let publicKey
+  try {
+    publicKey = await loadPublicKey(directory, audit.publicKeyFile)
+  } catch {
+    throw new HostError('Could not load the configured Ed25519 witness audit public key.')
+  }
+  return { endpoint, token, audit: { endpoint: audit.endpoint, token: credential(audit.tokenEnv), publicKey } }
 }
 
 function sourceReceiver(config, directory) {
@@ -136,11 +154,12 @@ async function reconcile(config, directory, { follow }) {
   if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
     throw new HostError('Enable TLS certificate verification for publication.')
   }
-  const { stateFile, sourceRecordIds, pollIntervalMs, witnesses } = config.publication
+  const { stateFile, sourceRecordIds, pollIntervalMs, witnessAuditIntervalMs, witnesses } = config.publication
   const signing = { issuer: config.issuer, privateKey: await signingKey(resolve(directory, config.signingKeyFile)) }
   const reconciler = await openPublicationReconciler({
     file: resolve(directory, stateFile), source: config.source, receiver: sourceReceiver(config, directory), signing,
-    recordIds: sourceRecordIds, witnesses: witnesses.map(({ endpoint, tokenEnv }) => ({ endpoint, token: credential(tokenEnv) })),
+    recordIds: sourceRecordIds, witnessAuditIntervalMs,
+    witnesses: await Promise.all(witnesses.map((witness) => publicationWitness(witness, directory))),
   })
   const controller = new AbortController()
   const stop = () => controller.abort()
