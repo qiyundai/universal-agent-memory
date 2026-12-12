@@ -156,8 +156,10 @@ async function reconcile(config, directory, { follow }) {
   }
   const { stateFile, sourceRecordIds, pollIntervalMs, witnessAuditIntervalMs, witnesses } = config.publication
   const signing = { issuer: config.issuer, privateKey: await signingKey(resolve(directory, config.signingKeyFile)) }
+  const createPublicationReceiver = () => sourceReceiver(config, directory)
   const reconciler = await openPublicationReconciler({
-    file: resolve(directory, stateFile), source: config.source, receiver: sourceReceiver(config, directory), signing,
+    file: resolve(directory, stateFile), source: config.source, receiver: createPublicationReceiver(),
+    createPublicationReceiver, signing,
     recordIds: sourceRecordIds, witnessAuditIntervalMs,
     witnesses: await Promise.all(witnesses.map((witness) => publicationWitness(witness, directory))),
   })

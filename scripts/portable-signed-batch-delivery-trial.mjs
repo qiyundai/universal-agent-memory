@@ -175,9 +175,9 @@ function emptyFeed() {
   return { changes: [], cursor: null, through: null, has_more: false }
 }
 
-async function seededState(name, jobs, targets, { legacyAcknowledgments = false, pending = [], receiver } = {}) {
+async function seededState(name, jobs, targets, { legacyAcknowledgments = false, pending = [], receiver, createPublicationReceiver } = {}) {
   const file = join(directory, `${name}-publication.sqlite`)
-  const options = { file, source, signing,
+  const options = { file, source, signing, createPublicationReceiver,
     recordIds: [...jobs.map(({ sourceId }) => sourceId), ...pending], witnessAuditIntervalMs: 60_000, receiver: receiver ?? {
       readSourceChanges: emptyFeed,
       async copyPublishedMarkdown() { assert.fail('A quiet source attempted to publish during the delivery trial.') },
@@ -476,9 +476,8 @@ async function runFeedStall() {
   }
 }
 
-function fastPublication() {
-  const sourceId = 'stall-a-fast-source'
-  const record = { id: 'derived:stall-fast', space_id: source.spaceId, path: '/fast.md', title: 'Fast synthetic publication',
+function fastPublication(sourceId, recordId) {
+  const record = { id: recordId, space_id: source.spaceId, path: '/fast.md', title: 'Fast synthetic publication',
     markdown: 'The synthetic publisher completed this record before the other source returned.', revision: 1, status: 'active', derived: true }
   const payload = { version: 1, issuer, record, receipts: [{ endpoint: source.endpoint, space_id: source.spaceId,
     record_id: sourceId, revision: 1, witness: 'synthetic-source-cursor' }], ancestors: [] }
@@ -489,7 +488,7 @@ function fastPublication() {
 
 async function runPublicationStall() {
   const [ready, audited] = fixtureJobs('stalled-publication', 2)
-  const fast = fastPublication()
+  const fast = fastPublication('stall-a-fast-source', 'derived:stall-fast')
   const stalledId = 'stall-b-held-source'
   const gate = sourceGate()
   const readyDelivered = Promise.withResolvers()
@@ -556,6 +555,106 @@ async function runPublicationStall() {
   }
 }
 
+async function runPublicationConcurrency() {
+  const heldSources = ['a', 'c', 'd', 'e'].map((letter) => `concurrent-${letter}-held`)
+  const [firstHeld, releasedJob] = heldSources
+  const early = fastPublication('concurrent-b-fast', 'derived:concurrent-early')
+  const later = fastPublication('concurrent-f-fast', 'derived:concurrent-later')
+  const signed = new Map([early, later].map((item) => [item.sourceId, item]))
+  const holds = new Map(heldSources.map((id) => [id, sourceGate()]))
+  const delivered = new Map([early, later].map(({ row }) => [row.record_id, Promise.withResolvers()]))
+  const witness = await openWitness('concurrent-publication-witness', { afterDelivery(delivery, acknowledgment) {
+    for (const { record_id } of delivery.rows) delivered.get(record_id)?.resolve(acknowledgment)
+    return acknowledgment
+  } })
+  const started = new Set()
+  const active = new Map()
+  let receivers = 0
+  let peakActive = 0
+
+  function createPublicationReceiver() {
+    const worker = ++receivers
+    let current
+    function finish() {
+      assert.equal(active.delete(current), true)
+      current = undefined
+    }
+    return {
+      async copyPublishedMarkdown(id) {
+        assert.equal(current, undefined, 'A receiver was reused while its publication was active.')
+        assert.equal(started.has(id), false, 'A source publication started twice in one pass.')
+        started.add(id)
+        current = id
+        active.set(id, worker)
+        peakActive = Math.max(peakActive, active.size)
+        const hold = holds.get(id)
+        if (hold) {
+          await hold.hold()
+          finish()
+          throw new Error('The gated synthetic source is unavailable.')
+        }
+        return signed.get(id).row.record_id
+      },
+      async exportDerived(id) {
+        const publication = signed.get(current)
+        assert.equal(id, publication.row.record_id)
+        return publication.bundle
+      },
+      exportDerivedRevisionCheckpoint(ids) {
+        const publication = signed.get(current)
+        assert.deepEqual(ids, [publication.row.record_id])
+        return publication.checkpoint
+      },
+      savePublishedBundle(bundle) {
+        assert.deepEqual(bundle, signed.get(current).bundle)
+        finish()
+      },
+    }
+  }
+
+  const state = await seededState('concurrent-publication', [], [witness], {
+    pending: [...heldSources, ...signed.keys()], createPublicationReceiver,
+    receiver: { readSourceChanges: emptyFeed, async copyPublishedMarkdown() { assert.fail('The shared feed receiver was used for publication.') } },
+  })
+  const reconciler = state.open()
+  const run = reconciler.run()
+  try {
+    await beforeSourceRelease(holds.get(firstHeld).entered, run, 'The first selected publication did not reach its gate.')
+    const earlyAck = await beforeSourceRelease(delivered.get(early.row.record_id).promise, run, 'The first stalled source blocked independent publication.')
+    assert.deepEqual(earlyAck, { accepted: 1 })
+    await beforeSourceRelease(Promise.all([...holds.values()].map(({ entered }) => entered)), run, 'Four sources did not occupy the publication slots.')
+    const beforeRelease = await witness.check([early, later])
+    assert.deepEqual(beforeRelease, [...expectedWitnessRows([early]),
+      { record_id: later.row.record_id, revision: null, commitment: null, conflict: false }])
+    assert.deepEqual([...active.keys()].sort(), heldSources)
+    assert.equal(new Set(active.values()).size, 4)
+    assert.equal(started.has(later.sourceId), false, 'A fifth outstanding publication started before a slot was released.')
+
+    holds.get(releasedJob).release()
+    const laterAck = await beforeSourceRelease(delivered.get(later.row.record_id).promise, run, 'The waiting source did not use the released slot.')
+    assert.deepEqual(laterAck, { accepted: 1 })
+    const whileFirstHeld = await witness.check([early, later])
+    assert.deepEqual(whileFirstHeld, expectedWitnessRows([early, later]))
+    assert.deepEqual([...active.keys()].sort(), heldSources.filter((id) => id !== releasedJob))
+    for (const hold of holds.values()) hold.release()
+    const summary = await bounded(run, 'Publication workers did not finish after releasing the held sources.')
+    assert.equal(active.size, 0)
+    assert.equal(started.size, 6)
+    assert.equal(receivers, 4)
+    assert.equal(peakActive, 4)
+    assert.equal(summary.published, 2)
+    assert.equal(summary.acknowledged, 2)
+    assert.equal(summary.pendingPublications, heldSources.length)
+    assert.equal(summary.pendingDeliveries, 0)
+    assert.deepEqual(witness.errors, [])
+    return { selected: started.size, independentReceivers: receivers, peakActive, waitingSourceBeforeRelease: beforeRelease[1].revision,
+      signedFloorsWhileFirstSourceHeld: whileFirstHeld.map(({ revision }) => revision), checkpointPosts: witness.deliveries.length,
+      pendingPublications: summary.pendingPublications }
+  } finally {
+    for (const hold of holds.values()) hold.release()
+  }
+}
+
 try {
   const scaling = await runScaling()
   const lostAcknowledgment = await runLostAckRace()
@@ -563,8 +662,9 @@ try {
   const deliveryPacing = await runDeliveryPacing()
   const stalledFeed = await runFeedStall()
   const stalledPublication = await runPublicationStall()
+  const publicationConcurrency = await runPublicationConcurrency()
   const evidence = { passed: true, scope: 'Synthetic signed publication work and real loopback SQLite witnesses',
-    scaling, lostAcknowledgment, invalidAcknowledgment, deliveryPacing, stalledFeed, stalledPublication }
+    scaling, lostAcknowledgment, invalidAcknowledgment, deliveryPacing, stalledFeed, stalledPublication, publicationConcurrency }
   const file = join(directory, 'evidence.json')
   await writeFile(file, JSON.stringify(evidence, null, 2) + '\n')
   console.log(JSON.stringify({ evidence: file, ...evidence }))

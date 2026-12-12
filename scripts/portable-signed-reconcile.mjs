@@ -10,6 +10,7 @@ import { writeTransaction } from './portable-witness-state.mjs'
 
 const maxPages = 8
 const maxAuditRecords = 100
+const maxPublicationWorkers = 4
 const maxDeliveryRecords = 100
 const maxDeliveryBatches = 8
 const auditLeaseMs = 10_000
@@ -285,8 +286,26 @@ async function deliverCheckpoint({ url, token }, { payload, signature, members }
   }
 }
 
-export function openPublicationReconciler({ file, source, receiver, signing, recordIds, witnesses, witnessAuditIntervalMs = 60_000 }) {
+async function settleLanes(lanes, stop) {
+  const results = await Promise.allSettled(lanes.map(async (lane) => {
+    try {
+      return await lane()
+    } catch (error) {
+      stop.abort()
+      throw error
+    }
+  }))
+  const failed = results.find(({ status }) => status === 'rejected')
+  if (failed) throw failed.reason
+  return results.map(({ value }) => value)
+}
+
+export function openPublicationReconciler({ file, source, receiver, createPublicationReceiver, signing, recordIds, witnesses,
+  witnessAuditIntervalMs = 60_000 }) {
   if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') throw new Error('Publication reconciliation requires TLS verification.')
+  if (createPublicationReceiver !== undefined && typeof createPublicationReceiver !== 'function') {
+    throw new TypeError('Provide a publication receiver factory.')
+  }
   if (!Number.isSafeInteger(witnessAuditIntervalMs) || witnessAuditIntervalMs < 1 || witnessAuditIntervalMs > 2_147_483_647) {
     throw new RangeError('Provide a positive witness audit interval in milliseconds.')
   }
@@ -354,27 +373,36 @@ export function openPublicationReconciler({ file, source, receiver, signing, rec
     })
   }
 
-  async function publishPending(signal, notify) {
-    let published = 0
-    for (const job of db.prepare(pendingPublications).all(selected)) {
-      if (signal.aborted) break
-      scope()
-      let result
-      try {
-        result = await publishPortableNote(receiver, job.source_id, issuing)
-      } catch {
-        continue
+  async function publishPending(signal, notify, stop) {
+    const jobs = db.prepare(pendingPublications).all(selected)
+    const workers = Math.min(jobs.length, createPublicationReceiver ? maxPublicationWorkers : 1)
+    let next = 0
+    const publish = async () => {
+      if (signal.aborted) return 0
+      const publisher = createPublicationReceiver ? await createPublicationReceiver() : receiver
+      let published = 0
+      while (next < jobs.length && !signal.aborted) {
+        scope()
+        const job = jobs[next++]
+        let result
+        try {
+          result = await publishPortableNote(publisher, job.source_id, issuing)
+        } catch {
+          continue
+        }
+        const proof = verifyRevisionCheckpoint(result.checkpoint, publicKey)
+        const [row] = proof?.records ?? []
+        if (proof?.issuer !== issuing.issuer || proof.records.length !== 1 || row.record_id !== result.record_id ||
+          row.revision !== result.revision || !row.commitment) continue
+        if (savePublication(job, result)) {
+          published++
+          notify()
+        }
       }
-      const proof = verifyRevisionCheckpoint(result.checkpoint, publicKey)
-      const [row] = proof?.records ?? []
-      if (proof?.issuer !== issuing.issuer || proof.records.length !== 1 || row.record_id !== result.record_id ||
-        row.revision !== result.revision || !row.commitment) continue
-      if (savePublication(job, result)) {
-        published++
-        notify()
-      }
+      return published
     }
-    return published
+    const counts = await settleLanes(Array.from({ length: workers }, () => publish), stop)
+    return counts.reduce((count, value) => count + value, 0)
   }
 
   function hasAuditPin(target) {
@@ -542,7 +570,7 @@ export function openPublicationReconciler({ file, source, receiver, signing, rec
     const sourceLane = async () => {
       try {
         const progress = await catchUp(laneSignal)
-        return { ...progress, published: await publishPending(laneSignal, notify) }
+        return { ...progress, published: await publishPending(laneSignal, notify, stop) }
       } finally {
         publication.finished = true
         notify()
@@ -552,22 +580,13 @@ export function openPublicationReconciler({ file, source, receiver, signing, rec
     laneSignal.addEventListener('abort', notify, { once: true })
     let results
     try {
-      results = await Promise.allSettled(lanes.map(async (lane) => {
-        try {
-          return await lane()
-        } catch (error) {
-          stop.abort()
-          throw error
-        }
-      }))
+      results = await settleLanes(lanes, stop)
     } finally {
       laneSignal.removeEventListener('abort', notify)
     }
-    const failed = results.find(({ status }) => status === 'rejected')
-    if (failed) throw failed.reason
-    const [{ value: progress }, ...targetsResults] = results
+    const [progress, ...targetsResults] = results
     const delivered = { ...auditCounts(), acknowledged: 0 }
-    for (const { value } of targetsResults) for (const name of Object.keys(delivered)) delivered[name] += value[name]
+    for (const value of targetsResults) for (const name of Object.keys(delivered)) delivered[name] += value[name]
     const deliveries = auditsEnabled ? delivered : { acknowledged: delivered.acknowledged }
     scope()
     const remaining = db.prepare(`SELECT count(*) AS count FROM publication_work WHERE ${selectedRecords} AND requested > completed`)
