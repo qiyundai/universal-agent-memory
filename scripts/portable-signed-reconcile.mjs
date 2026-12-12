@@ -249,6 +249,16 @@ function matchesGroupWindow(group, page) {
     page.has_more === (page.cursor !== page.through)
 }
 
+function echoesGroupSelection(page, ids) {
+  return Array.isArray(page?.record_ids) && page.record_ids.length === ids.length &&
+    ids.every((id, index) => page.record_ids[index] === id)
+}
+
+function confirmsGroupHead(page, cursor) {
+  return page && page.error === undefined && page.filterUnsupported !== true && Array.isArray(page.changes) &&
+    page.changes.length === 0 && page.has_more === false && page.cursor === cursor && page.through === cursor
+}
+
 function initializeSourceGroups(db, groups, previous, selection, filterSourceChanges) {
   if (previous?.selection !== selection) {
     db.prepare('DELETE FROM publication_feed_groups WHERE record_ids NOT IN (SELECT value FROM json_each(?))')
@@ -303,6 +313,14 @@ function openState(file, { binding, selected, selection, targets }, groups, filt
 async function readPage(receiver, options) {
   try {
     return await receiver.readSourceChanges(options)
+  } catch {
+    return undefined
+  }
+}
+
+async function readGroupPages(receiver, options) {
+  try {
+    return await receiver.readSourceChangeGroups(options)
   } catch {
     return undefined
   }
@@ -379,6 +397,7 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
   const db = openState(file, config, groups, filterSourceChanges)
   const closingSignal = new AbortController()
   let filterUnsupported = false
+  let batchUnsupported = false
   let active
   let closing
 
@@ -436,10 +455,8 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
   }
 
   function applyGroupPage(group, ids, page, generation, probe) {
-    const echoed = Array.isArray(page?.record_ids) && page.record_ids.length === ids.length &&
-      ids.every((id, index) => page.record_ids[index] === id)
     const allowed = new Set(ids)
-    const valid = echoed && !page.error && (page.cursor === null || validText(page.cursor, 128)) &&
+    const valid = echoesGroupSelection(page, ids) && !page.error && (page.cursor === null || validText(page.cursor, 128)) &&
       (page.through === null || validText(page.through, 128)) && typeof page.has_more === 'boolean' && Array.isArray(page.changes) &&
       page.changes.every((change) => allowed.has(change?.record_id) && Number.isSafeInteger(change.revision) && change.revision > 0) &&
       matchesGroupWindow(group, page)
@@ -458,7 +475,7 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
         db.prepare('UPDATE publication_feed_groups SET visited = ? WHERE record_ids = ?').run(next, group.record_ids)
         return { failed: true }
       }
-      const sharedHead = probe && !page.changes.length && !page.has_more && page.cursor === group.cursor && page.through === group.cursor &&
+      const sharedHead = probe && confirmsGroupHead(page, group.cursor) &&
         groupsShareHead(db.prepare('SELECT record_ids, initialized, cursor, through FROM publication_feed_groups').all(), group.cursor)
       db.prepare('UPDATE publication_feed_groups SET initialized = 1, cursor = ?, through = ?, visited = ? WHERE record_ids = ?')
         .run(page.cursor, page.has_more ? page.through : null, next, group.record_ids)
@@ -473,6 +490,7 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
     let generation
     let complete = 0
     let pages = 0
+    let queriedScopes = false
     while (stopped.size < groups.length && canReadSource(signal, budget)) {
       const current = scope().selection_generation
       if (generation !== current) {
@@ -481,22 +499,48 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
         generation = current
       }
       const snapshots = db.prepare('SELECT * FROM publication_feed_groups ORDER BY visited, record_ids').all()
-      const group = snapshots.find(({ record_ids }) => !stopped.has(record_ids))
-      if (!group) break
-      const recordIds = JSON.parse(group.record_ids)
-      const options = group.initialized
-        ? { after: group.cursor, ...(group.through === null ? {} : { through: group.through }), recordIds } : { recordIds }
-      const probe = budget.remaining === maxPages && groupsShareHead(snapshots, group.cursor)
-      budget.remaining--
-      const page = await readPage(receiver, options)
+      const pending = snapshots.filter(({ record_ids }) => !stopped.has(record_ids))
+      if (!pending.length) break
+      const batch = !batchUnsupported && budget.remaining > 1 && pending.length > 1 && typeof receiver.readSourceChangeGroups === 'function'
+      const planned = pending.slice(0, batch ? budget.remaining : 1).map((group) => {
+        const recordIds = JSON.parse(group.record_ids)
+        const options = group.initialized
+          ? { after: group.cursor, ...(group.through === null ? {} : { through: group.through }), recordIds } : { recordIds }
+        return { group, options }
+      })
+      const probe = !queriedScopes && groupsShareHead(snapshots, planned[0].group.cursor)
+      let responses
+      if (batch) {
+        const result = await readGroupPages(receiver, planned.map(({ options }) => options))
+        if (signal.aborted) break
+        if (result?.batchUnsupported === true) {
+          budget.remaining--
+          if (scope().selection_generation === generation) batchUnsupported = true
+          continue
+        }
+        budget.remaining -= planned.length
+        if (Array.isArray(result?.pages) && result.pages.length === planned.length) responses = result.pages
+      } else {
+        budget.remaining--
+        responses = [await readPage(receiver, planned[0].options)]
+      }
       if (signal.aborted) break
-      const applied = applyGroupPage(group, recordIds, page, generation, probe)
-      if (!applied || applied.reset) continue
-      if (applied.unsupported) return { pages, unsupported: true }
-      if (!applied.failed) pages++
-      if (applied.sharedHead) return { pages, sourceComplete: true }
-      if (applied.complete) complete++
-      if (applied.complete || applied.failed) stopped.add(group.record_ids)
+      queriedScopes = true
+      const sharedProbe = probe && (!batch || planned.every(({ group, options: { recordIds } }, index) => {
+        const page = responses?.[index]
+        return echoesGroupSelection(page, recordIds) && confirmsGroupHead(page, group.cursor)
+      }))
+      for (const [index, { group, options: { recordIds } }] of planned.entries()) {
+        const page = responses?.[index]
+        const trustedPage = batch && page?.filterUnsupported === true ? undefined : page
+        const applied = applyGroupPage(group, recordIds, trustedPage, generation, sharedProbe && index === 0)
+        if (!applied || applied.reset) continue
+        if (applied.unsupported) return { pages, unsupported: true }
+        if (!applied.failed) pages++
+        if (applied.sharedHead) return { pages, sourceComplete: true }
+        if (applied.complete) complete++
+        if (applied.complete || applied.failed) stopped.add(group.record_ids)
+      }
     }
     return { pages, sourceComplete: complete === groups.length }
   }

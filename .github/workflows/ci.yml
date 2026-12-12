@@ -54,6 +54,8 @@ jobs:
         run: node scripts/portable-selected-feed-trial.mjs
       - name: Verify quiet selected polling preserves quota for a correction
         run: node scripts/portable-quiet-feed-trial.mjs
+      - name: Verify grouped source reads preserve publication progress and scope
+        run: node scripts/portable-multi-group-feed-trial.mjs
       - name: Verify the operator receipt kit outside the checkout
         shell: bash
         run: |

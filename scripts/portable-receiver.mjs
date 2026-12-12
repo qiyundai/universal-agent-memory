@@ -11,6 +11,7 @@ import { epochWitnessPolicy } from './portable-witness-epochs.mjs'
 
 const maxRecords = 100
 const maxSourceFeedRecords = 256
+const maxSourceFeedGroups = 8
 const changePageSize = 40
 const pipelinePageSize = 160
 const deferredBodyBatchSize = 8
@@ -212,6 +213,21 @@ function checkedPipeline(value, ids, witness) {
 function pageIdentity(page) {
   return { changes: page.changes.map(({ record_id, revision }) => ({ record_id, revision })),
     cursor: page.cursor, through: page.through, has_more: page.has_more }
+}
+
+function sourceFeedSelection(recordIds) {
+  const ids = recordIdsForRequest(recordIds, maxSourceFeedRecords).sort()
+  if (!ids.length || ids.some((id) => id.length > 128)) throw new TypeError('Provide a nonempty selection of source record IDs.')
+  return ids
+}
+
+function checkedSourceGroup(page, { record_ids, after, through }) {
+  if (!isDeepStrictEqual(page?.record_ids, record_ids)) return undefined
+  if (page.error !== undefined) {
+    return page.error === 'cursor_reset_required' && Object.keys(page).length === 2 ? { error: page.error } : undefined
+  }
+  const checked = checkedPage(page, after, through, changePageSize, new Set(record_ids))
+  return checked && { ...pageIdentity(checked), record_ids }
 }
 
 function latestChanges(page) {
@@ -439,7 +455,9 @@ export class PortableReceiver {
       if (envelope.error || envelope.result?.isError) {
         const cursorResetRequired = !envelope.error && envelope.result?.isError === true &&
           envelope.result.structuredContent?.code === 'cursor_reset_required'
-        return { reason: 'source_unavailable', rejectedArguments: envelope.error?.code === -32602, cursorResetRequired }
+        const rejectedArguments = envelope.error?.code === -32602
+        const toolNotFound = rejectedArguments && envelope.error.message === `Tool ${name} not found`
+        return { reason: 'source_unavailable', rejectedArguments, cursorResetRequired, toolNotFound }
       }
       if (!envelope.result?.structuredContent) return { reason: 'invalid_source_response' }
       return { payload: envelope.result.structuredContent }
@@ -825,10 +843,7 @@ export class PortableReceiver {
   }
 
   async readSourceChanges({ after, through, recordIds } = {}) {
-    const ids = recordIds === undefined ? undefined : recordIdsForRequest(recordIds, maxSourceFeedRecords).sort()
-    if (ids && (!ids.length || ids.some((id) => id.length > 128))) {
-      throw new TypeError('Provide a nonempty selection of source record IDs.')
-    }
+    const ids = recordIds === undefined ? undefined : sourceFeedSelection(recordIds)
     const { payload, cursorResetRequired, rejectedArguments } = await this.#call('read_memory_changes', {
       space_id: this.#spaceId, after, through, limit: changePageSize, record_ids: ids,
     })
@@ -839,12 +854,24 @@ export class PortableReceiver {
       if (!Object.hasOwn(payload, 'record_ids')) {
         return checkedPage(payload, after, through) && { filterUnsupported: true }
       }
-      if (!isDeepStrictEqual(payload.record_ids, ids)) return undefined
-      const page = checkedPage(payload, after, through, changePageSize, new Set(ids))
-      return page && { ...pageIdentity(page), record_ids: ids }
+      return checkedSourceGroup(payload, { record_ids: ids, after, through })
     }
     const page = checkedPage(payload, after, through)
     return page && pageIdentity(page)
+  }
+
+  async readSourceChangeGroups(selections) {
+    if (!Array.isArray(selections) || !selections.length || selections.length > maxSourceFeedGroups) {
+      throw new TypeError(`Provide one to ${maxSourceFeedGroups} source selections.`)
+    }
+    const groups = selections.map(({ recordIds, after, through }) => ({ record_ids: sourceFeedSelection(recordIds), after, through }))
+    if (new Set(groups.map(({ record_ids }) => JSON.stringify(record_ids))).size !== groups.length) {
+      throw new TypeError('Provide distinct source selections.')
+    }
+    const { payload, toolNotFound } = await this.#call('read_memory_change_groups', { space_id: this.#spaceId, groups })
+    if (toolNotFound) return { batchUnsupported: true }
+    if (!Array.isArray(payload?.groups) || payload.groups.length !== groups.length) return undefined
+    return { pages: payload.groups.map((page, index) => checkedSourceGroup(page, groups[index])) }
   }
 
   searchCopiedNotes(query) {

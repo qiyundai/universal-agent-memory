@@ -10,7 +10,7 @@ import { evidenceEnabled, evidenceInput, evidenceSpaceEnabled, searchEvidence } 
 import type { EvidenceEnvironment } from './evidence-index'
 import { proposeRelationship, recordRelationships } from './graph'
 import { memoryGuidance, spaceWriteGuidance } from './memory-guidance'
-import { memoryChangeInput, readMemoryChanges } from './portable-changes'
+import { memoryChangeGroupsInput, memoryChangeInput, readMemoryChangeGroups, readMemoryChanges } from './portable-changes'
 import { readSeedReceipt, seedMemory, seedMemoryInput, seedReceiptInput } from './seed'
 import { oauthScopes, spaceActor, type Vault } from './vault'
 
@@ -134,6 +134,14 @@ export function memoryMcp(vault: Vault, oauth = false, env: EvidenceEnvironment 
       annotations: { readOnlyHint: true },
       _meta: security(readScope),
     }, async (input) => runTool(() => readMemoryChanges(vault, input)))
+
+    server.registerTool('read_memory_change_groups', {
+      title: 'Read grouped memory change notices',
+      description: 'Read change notices for up to eight selected record groups in one authorized space. Each group uses its own after and through cursors and returns up to 40 notices with the exact sorted selection. Restart a group whose response requires a cursor reset.',
+      inputSchema: memoryChangeGroupsInput,
+      annotations: { readOnlyHint: true },
+      _meta: security(readScope),
+    }, async (input) => runTool(() => readMemoryChangeGroups(vault, input)))
 
     server.registerTool('get_related_memory', {
       title: 'Follow memory links',

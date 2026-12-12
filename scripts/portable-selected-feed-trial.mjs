@@ -41,6 +41,20 @@ function feedResult(body, contentType) {
   return JSON.parse(serialized).result?.structuredContent
 }
 
+function isFeedRequest({ tool }) {
+  return tool === 'read_memory_changes' || tool === 'read_memory_change_groups'
+}
+
+function feedPages(trace) {
+  return trace.flatMap(({ tool, ids, groups, page }) => {
+    if (tool === 'read_memory_changes') return Array.isArray(page?.changes) ? [{ ids, page }] : []
+    if (tool !== 'read_memory_change_groups' || !Array.isArray(page?.groups)) return []
+    assert.equal(page.groups.length, groups.length)
+    return page.groups.flatMap((entry, index) =>
+      Array.isArray(entry?.changes) ? [{ ids: groups[index].record_ids, page: entry }] : [])
+  })
+}
+
 async function openTrial(bundle, name, requestLimit, { ordinaryFeed = false } = {}) {
   const layout = join(directory, name)
   await mkdir(layout, { recursive: true })
@@ -78,8 +92,8 @@ async function openTrial(bundle, name, requestLimit, { ordinaryFeed = false } = 
       const reply = Buffer.from(await remote.arrayBuffer())
       const contentType = remote.headers.get('content-type')
       const retryAfter = remote.headers.get('retry-after')
-      trace.push({ tool, status: remote.status, ids: args.record_ids, after: args.after,
-        page: tool === 'read_memory_changes' && remote.ok ? feedResult(reply, contentType) : undefined })
+      trace.push({ tool, status: remote.status, ids: args.record_ids, groups: args.groups, after: args.after,
+        page: isFeedRequest({ tool }) && remote.ok ? feedResult(reply, contentType) : undefined })
       if (contentType) response.setHeader('content-type', contentType)
       if (retryAfter) response.setHeader('retry-after', retryAfter)
       response.writeHead(remote.status).end(reply)
@@ -169,11 +183,13 @@ async function openTrial(bundle, name, requestLimit, { ordinaryFeed = false } = 
 }
 
 function summary(trace, selectedId) {
-  const feed = trace.filter(({ tool }) => tool === 'read_memory_changes')
-  return { requests: trace.length, feedRequests: feed.length,
-    filteredReplies: feed.filter(({ page }) => Array.isArray(page?.record_ids)).length,
-    returnedNotices: feed.reduce((count, { page }) => count + (page?.changes?.length ?? 0), 0),
-    selectedNotices: feed.flatMap(({ page }) => page?.changes ?? []).filter(({ record_id }) => record_id === selectedId).length,
+  const feed = trace.filter(isFeedRequest)
+  const logicalPages = feedPages(feed)
+  return { requests: trace.length, feedRequests: feed.length, logicalFeedPages: logicalPages.length,
+    groupedFeedRequests: feed.filter(({ tool }) => tool === 'read_memory_change_groups').length,
+    filteredReplies: logicalPages.filter(({ page }) => Array.isArray(page.record_ids)).length,
+    returnedNotices: logicalPages.reduce((count, { page }) => count + page.changes.length, 0),
+    selectedNotices: logicalPages.flatMap(({ page }) => page.changes).filter(({ record_id }) => record_id === selectedId).length,
     selectedChecks: trace.filter(({ tool, ids }) => tool === 'check_memory_revisions' && ids?.includes(selectedId)).length,
     rateLimited: trace.filter(({ status }) => status === 429).length }
 }
@@ -218,7 +234,7 @@ async function noisyCorrection(bundle, legacy) {
     const first = await trial.run(selected)
     const firstWire = summary(first.trace, target.id)
     if (!legacy) {
-      const announced = first.trace.filter(({ page }) => page?.changes?.some(({ record_id }) => record_id === target.id))
+      const announced = feedPages(first.trace).filter(({ page }) => page.changes.some(({ record_id }) => record_id === target.id))
       assert.ok(announced.length > 0)
       for (const { ids, page } of announced) assert.deepEqual(page.record_ids, ids)
       assert.equal(first.result.sourceComplete, true)
@@ -254,7 +270,7 @@ async function noisyCorrection(bundle, legacy) {
 }
 
 function groupsFor(trace, selected) {
-  const found = trace.filter(({ tool, page }) => tool === 'read_memory_changes' && Array.isArray(page?.record_ids))
+  const found = feedPages(trace).filter(({ page }) => Array.isArray(page.record_ids))
   const groups = new Map()
   const allowed = new Set(selected)
   for (const { ids, page } of found) {
@@ -313,7 +329,9 @@ async function regroup() {
     assert.equal(await trial.verify(newerRight, 3), rightOrigin)
     await trial.verify(correctedAddition, 1)
     return { ids: selected.length, groupSizes: groups.map((ids) => ids.length).sort((a, b) => b - a),
-      acrossGroups: corrected.result, afterReselection: reopened.result, priorUnselectedEditPublishedAfterSelection: true }
+      acrossGroups: corrected.result, acrossGroupsWire: summary(corrected.trace, left.id),
+      afterReselection: reopened.result, afterReselectionWire: summary(reopened.trace, right.id),
+      priorUnselectedEditPublishedAfterSelection: true }
   } finally {
     await trial.close()
   }
@@ -330,10 +348,10 @@ async function ordinaryCompatibility() {
     await trial.edit(other, 'This unrelated source is visible on the ordinary feed.')
     const changed = await trial.edit(selected, 'The scoped publisher accepts an ordinary feed and finds this correction.')
     const resumed = await trial.run([selected.id])
-    const feeds = [...seeded.trace, ...resumed.trace].filter(({ tool, page }) => tool === 'read_memory_changes' && page)
+    const feeds = feedPages([...seeded.trace, ...resumed.trace])
     assert.ok(feeds.some(({ ids }) => ids?.includes(selected.id)))
     assert.ok(feeds.every(({ page }) => !Object.hasOwn(page, 'record_ids')))
-    assert.ok(resumed.trace.some(({ page }) => page?.changes?.some(({ record_id }) => record_id === other.id)))
+    assert.ok(feedPages(resumed.trace).some(({ page }) => page.changes.some(({ record_id }) => record_id === other.id)))
     assert.equal(summary(resumed.trace, other.id).selectedChecks, 0)
     assert.equal(resumed.result.sourceComplete, true)
     assert.equal(resumed.result.acknowledged, 1)

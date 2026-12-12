@@ -74,9 +74,9 @@ node scripts/portable-signed-host.mjs follow issuer.json
 
 The follower queues configured records at startup and then consumes revision notices from `read_memory_changes`. It saves its position and pending work in `stateFile`, resolved relative to the configuration file. If the source reports that its cursor expired, the follower captures a new feed position and requeues the configured records. It publishes selected Markdown and sends its stored signed checkpoint to each configured witness. Restart with the same state file to resume delivery.
 
-The follower requests selected change notices in groups of up to 256 record IDs and keeps each group's cursor in the publication database. It advances a scoped cursor only after the source confirms the exact selection. Sources with the older response format use the separate space-wide cursor. Both paths keep the existing per-note verification before signing.
+The follower requests selected change notices in groups of up to 256 record IDs and keeps each group's cursor in the publication database. It can read up to eight groups in one authenticated tool call, within the same per-cycle page budget. It advances a scoped cursor only after the source confirms the exact selection. Sources that lack grouped reads use individual filtered calls when available. Sources with the older unfiltered response format use the separate space-wide cursor. Each path keeps the existing per-note verification before signing.
 
-When every group has finished reading through the same checkpoint, one confirmed empty reply at that checkpoint completes the quiet poll. If the source head moves or a group has an unfinished page range, the follower continues reading individual groups within its usual request budget.
+When every group has finished reading through the same checkpoint, one confirmed read at that checkpoint completes the quiet poll. If the source head moves or a group has an unfinished page range, the follower tracks progress separately for each group within its usual page budget.
 
 The follower records delivery acknowledgments by witness URL and checkpoint and reuses them after restart. To check that a witness still has those checkpoints, add an `audit` entry to its publication destination with the full `/check` URL, reader token environment variable, and pinned Ed25519 public key file.
 
@@ -172,6 +172,8 @@ Use `npm run test:portable-publication-priority` to check that ongoing source ed
 Use `npm run test:portable-selected-feed` to verify scoped pagination and discovery of a selected edit after unrelated changes. The trial also checks compatibility with unfiltered sources.
 
 Use `npm run test:portable-quiet-feed` to verify that quiet polling leaves request capacity for the next edit and that a moved source head resumes per-group reads.
+
+Use `npm run test:portable-multi-group-feed` to verify discovery, signing, and delivery during unrelated source activity and check recovery with older publishers.
 
 For a production pilot, preserve the independent store's original signed import and receipts from two later corrections. Each receipt should show the superseded revision withheld and a fresh recall returning the new commitment with its applicable version guidance. The [conformance guide](./portable-handoff-conformance.md) describes the test vectors and pilot evidence.
 

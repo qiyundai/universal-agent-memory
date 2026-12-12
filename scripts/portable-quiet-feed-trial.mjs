@@ -59,8 +59,12 @@ function createReceiver() {
       const headers = new Headers(options.headers)
       headers.set('CF-Connecting-IP', address)
       const response = await publisher.worker.fetch(url, { ...options, headers })
-      requests.push({ tool, status: response.status, ids: args.record_ids, after: args.after,
-        page: tool === 'read_memory_changes' && response.ok ? await readFeed(response) : undefined })
+      const grouped = tool === 'read_memory_change_groups'
+      const scopes = grouped ? args.groups : tool === 'read_memory_changes' ? [args] : []
+      const result = scopes.length && response.ok ? await readFeed(response) : undefined
+      requests.push({ tool, status: response.status, ids: args.record_ids,
+        scopes: scopes.map(({ record_ids, after }, index) => ({ ids: record_ids, after,
+          page: grouped ? result?.groups?.[index] : result })) })
       return response
     } })
 }
@@ -152,8 +156,9 @@ async function measureQuiet(selected) {
     cycles.push({ feedRequests: count, pages: result.pages, sourceComplete: result.sourceComplete })
   }
   const wire = [...requests]
-  assert.ok(wire.every(({ tool, ids }) => tool === 'read_memory_changes' && ids?.length === 256))
-  assert.equal(new Set(wire.map(({ ids }) => ids[0])).size, 4)
+  assert.ok(wire.every(({ scopes }) => scopes.length === (values.baseline ? 1 : 4) &&
+    scopes.every(({ ids }) => ids?.length === 256)))
+  assert.equal(new Set(wire.map(({ scopes }) => scopes[0].ids[0])).size, 4)
   const rateLimited = wire.filter(({ status }) => status === 429).length
   assert.equal(wire.length, values.baseline ? 31 : 9)
   assert.equal(rateLimited, values.baseline ? 1 : 0)
@@ -176,10 +181,12 @@ async function observeEdit(target, settledHead, originId) {
     return { result, feedRequests: 0, noteChecks: 0, witnessedRevision: 1 }
   }
 
-  const feeds = requests.filter(({ tool }) => tool === 'read_memory_changes')
+  const feedWire = requests.filter(({ scopes }) => scopes.length)
+  const feeds = feedWire.flatMap(({ scopes }) => scopes)
   const checks = requests.filter(({ tool }) => tool === 'check_memory_revisions')
   assert.ok(requests.every(({ status }) => status === 200))
-  assert.ok(feeds.length >= 2 && feeds.length <= 8)
+  assert.equal(feedWire.length, 1)
+  assert.equal(feeds.length, 4)
   const first = feeds[0]
   assert.ok(first.ids?.length === 256 && !first.ids.includes(target.id))
   assert.equal(first.after, settledHead)
@@ -200,8 +207,8 @@ async function observeEdit(target, settledHead, originId) {
   assert.equal(result.pendingPublications, 0)
   assert.equal(result.pendingDeliveries, 0)
   assert.equal(await verifyPublication({ ...target, markdown, revision: edited.revision }, 2), originId)
-  return { result, feedRequests: feeds.length, noteChecks: checks.length, firstUnrelatedGroupNotices: first.page.changes.length,
-    confirmedHeadAdvanced: true, witnessedRevision: 2 }
+  return { result, feedRequests: feedWire.length, groupPages: feeds.length, noteChecks: checks.length,
+    firstUnrelatedGroupNotices: first.page.changes.length, confirmedHeadAdvanced: true, witnessedRevision: 2 }
 }
 
 try {

@@ -37,6 +37,7 @@
     "test:portable-publication-priority": "npm run build && node scripts/portable-publication-priority-trial.mjs",
     "test:portable-selected-feed": "npm run build && node --test test/portable-selected-feed.test.mjs && node scripts/portable-selected-feed-trial.mjs",
     "test:portable-quiet-feed": "npm run build && node --test test/portable-quiet-feed.test.mjs && node scripts/portable-quiet-feed-trial.mjs",
+    "test:portable-multi-group-feed": "npm run build && node --test test/portable-multi-group-feed.test.mjs && node scripts/portable-multi-group-feed-trial.mjs",
     "test:ui": "playwright test",
     "check": "npm run typecheck && npm run lint:css && npm test && npm run test:ui"
   },

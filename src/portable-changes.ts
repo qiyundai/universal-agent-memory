@@ -4,14 +4,20 @@ import type { Vault } from './vault'
 
 const pipelineLimit = 160
 const pipelineBodyBytes = 512 * 1024
+const changePageSize = 40
+const changeRecordIds = z.array(recordId).min(1).max(256)
+
+function canonicalRecordIds(ids: string[]) {
+  return [...new Set(ids)].sort()
+}
 
 export const memoryChangeInput = z.object({
   space_id: recordId,
   after: z.string().nullable().optional(),
   through: z.string().optional(),
   witness: z.string().optional(),
-  limit: z.int().min(1).max(100).default(40),
-  record_ids: z.array(recordId).min(1).max(256).optional(),
+  limit: z.int().min(1).max(100).default(changePageSize),
+  record_ids: changeRecordIds.optional(),
   pipeline: z.object({
     record_ids: z.array(recordId).max(pipelineLimit),
     known_revisions: z.array(z.object({ record_id: recordId, revision: revisionNumber })).max(pipelineLimit),
@@ -19,6 +25,24 @@ export const memoryChangeInput = z.object({
   }).optional(),
 }).refine(({ record_ids, pipeline }) => record_ids === undefined || pipeline === undefined,
   'Use either record_ids to filter change notices or pipeline to check preceding copies.')
+
+export const memoryChangeGroupsInput = z.object({
+  space_id: recordId,
+  groups: z.array(z.object({
+    record_ids: changeRecordIds,
+    after: z.string().nullable().optional(),
+    through: z.string().optional(),
+  })).min(1).max(8),
+}).refine(({ groups }) => new Set(groups.map(({ record_ids }) => JSON.stringify(canonicalRecordIds(record_ids)))).size === groups.length,
+  'Use a different set of record IDs for each group.')
+
+type ChangeRead = {
+  after?: string | null
+  through?: string
+  witness?: string
+  limit: number
+  recordIds?: string[]
+}
 
 type ChangePageRow = {
   after_sequence: number | null
@@ -128,19 +152,15 @@ export function formatMemoryRevisionChecks(ids: string[], rows: MemoryRevisionCh
   return { records, deferred_record_ids }
 }
 
-export async function readMemoryChanges(vault: Vault, input: z.infer<typeof memoryChangeInput>) {
-  const { space_id: spaceId, after, through, witness, limit, pipeline } = input
-  const recordIds = input.record_ids && [...new Set(input.record_ids)].sort()
-  await vault.assertSpaceAccess(spaceId)
-  const anchor = after === undefined
-  if ((anchor && through !== undefined) || [after, through, witness].some((token) => token != null && !cursorPattern.test(token))) {
-    await assertCurrentChangeSpaceAccess(vault, spaceId)
-    throw cursorResetRequired()
-  }
+function validChangeRange({ after, through, witness }: ChangeRead) {
+  return (after !== undefined || through === undefined) &&
+    [after, through, witness].every((token) => token == null || cursorPattern.test(token))
+}
 
+function prepareChangePage(db: D1Database, spaceId: string, { after, through, witness, limit, recordIds }: ChangeRead) {
   const index = recordIds ? 'INDEXED BY changes_space_record_sequence' : ''
   const filter = recordIds ? 'AND record_id IN (SELECT value FROM json_each(?7))' : ''
-  const readChanges = vault.db.prepare(`
+  return db.prepare(`
     WITH bounds AS MATERIALIZED (
       SELECT
         (SELECT sequence FROM changes WHERE portable_cursor = ?2 AND space_id = ?1) AS after_sequence,
@@ -162,9 +182,41 @@ export async function readMemoryChanges(vault: Vault, input: z.infer<typeof memo
     LEFT JOIN changes head ON head.sequence = bounds.through_sequence
     LEFT JOIN page ON TRUE
     ORDER BY page.sequence
-  `).bind(spaceId, after ?? null, through ?? null, witness ?? null, Number(anchor),
-    recordIds ? limit + 1 : pipeline?.limit ?? limit, ...(recordIds ? [JSON.stringify(recordIds)] : []))
+  `).bind(spaceId, after ?? null, through ?? null, witness ?? null, Number(after === undefined),
+    recordIds ? limit + 1 : limit, ...(recordIds ? [JSON.stringify(recordIds)] : []))
+}
 
+function changePage(results: ChangePageRow[], { after, through, limit, recordIds }: ChangeRead) {
+  const bounds = results[0]
+  if (!bounds || !bounds.witness_valid ||
+    (after != null && (bounds.after_sequence === null || bounds.through_sequence === null || bounds.after_sequence > bounds.through_sequence)) ||
+    ((through !== undefined || bounds.through_sequence !== null) && bounds.through_cursor === null)) return undefined
+
+  const changedRows = results.filter((row) => row.record_id !== null)
+  if (changedRows.some((row) => row.portable_cursor === null)) return undefined
+  const visibleRows = recordIds ? changedRows.slice(0, limit) : changedRows
+  const last = visibleRows.at(-1)
+  const hasMore = recordIds ? changedRows.length > limit : last != null && last.sequence !== bounds.through_sequence
+  return {
+    changes: visibleRows.map(({ record_id, revision }) => ({ record_id, revision })),
+    cursor: recordIds && !hasMore ? bounds.through_cursor : last?.portable_cursor ?? (after === undefined ? bounds.through_cursor : after),
+    through: bounds.through_cursor,
+    has_more: hasMore,
+    ...(recordIds ? { record_ids: recordIds } : {}),
+  }
+}
+
+export async function readMemoryChanges(vault: Vault, input: z.infer<typeof memoryChangeInput>) {
+  const { space_id: spaceId, after, through, witness, limit, pipeline } = input
+  const options = { after, through, witness, limit: pipeline?.limit ?? limit,
+    recordIds: input.record_ids && canonicalRecordIds(input.record_ids) }
+  await vault.assertSpaceAccess(spaceId)
+  if (!validChangeRange(options)) {
+    await assertCurrentChangeSpaceAccess(vault, spaceId)
+    throw cursorResetRequired()
+  }
+
+  const readChanges = prepareChangePage(vault.db, spaceId, options)
   const ids = [...new Set(pipeline?.record_ids)]
   const [page, checked, position] = pipeline
     ? await vault.db.batch<ChangePageRow | MemoryRevisionCheckRow | MemoryChangePosition>([readChanges,
@@ -173,28 +225,39 @@ export async function readMemoryChanges(vault: Vault, input: z.infer<typeof memo
     : [await readChanges.all<ChangePageRow>()]
 
   await assertCurrentChangeSpaceAccess(vault, spaceId)
-  const results = page?.results.filter((row): row is ChangePageRow => 'after_sequence' in row) ?? []
-  const bounds = results[0]
-  if (!bounds || !bounds.witness_valid ||
-    (after != null && (bounds.after_sequence === null || bounds.through_sequence === null || bounds.after_sequence > bounds.through_sequence)) ||
-    ((through !== undefined || bounds.through_sequence !== null) && bounds.through_cursor === null)) throw cursorResetRequired()
-
-  const changedRows = results.filter((row) => row.record_id !== null)
-  if (changedRows.some((row) => row.portable_cursor === null)) throw cursorResetRequired()
-  const visibleRows = recordIds ? changedRows.slice(0, limit) : changedRows
-  const last = visibleRows.at(-1)
-  const hasMore = recordIds ? changedRows.length > limit : last != null && last.sequence !== bounds.through_sequence
-  const result = {
-    changes: visibleRows.map(({ record_id, revision }) => ({ record_id, revision })),
-    cursor: recordIds && !hasMore ? bounds.through_cursor : last?.portable_cursor ?? (anchor ? bounds.through_cursor : after),
-    through: bounds.through_cursor,
-    has_more: hasMore,
-    ...(recordIds ? { record_ids: recordIds } : {}),
-  }
+  const result = changePage(page?.results.filter((row): row is ChangePageRow => 'after_sequence' in row) ?? [], options)
+  if (!result) throw cursorResetRequired()
   if (!pipeline) return result
 
   if (!checked) throw new VaultError('unavailable', 'The memory operation could not complete.')
   const cursor = checkedMemoryChangeCursor(position?.results.find((row): row is MemoryChangePosition => 'cursor' in row))
   const rows = checked.results.filter((row): row is MemoryRevisionCheckRow => 'id' in row)
   return { ...result, checked_revisions: { ...formatMemoryRevisionChecks(ids, rows), cursor } }
+}
+
+export async function readMemoryChangeGroups(vault: Vault, input: z.infer<typeof memoryChangeGroupsInput>) {
+  const { space_id: spaceId } = input
+  const groups = input.groups.map(({ after, through, record_ids }) =>
+    ({ after, through, limit: changePageSize, recordIds: canonicalRecordIds(record_ids) }))
+  await vault.assertSpaceAccess(spaceId)
+
+  const commonAfter = groups[0]?.after
+  if (commonAfter && cursorPattern.test(commonAfter) && groups.every(({ after, through }) => after === commonAfter && through === undefined)) {
+    const position = await prepareMemoryChangePosition(vault.db, spaceId, commonAfter).first<MemoryChangePosition>()
+    if (position?.witness_valid && position.cursor === commonAfter) {
+      await assertCurrentChangeSpaceAccess(vault, spaceId)
+      return { groups: groups.map(({ recordIds }) =>
+        ({ record_ids: recordIds, changes: [], cursor: commonAfter, through: commonAfter, has_more: false })) }
+    }
+  }
+
+  const valid = groups.map(validChangeRange)
+  const queries = groups.filter((_, index) => valid[index]).map((group) => prepareChangePage(vault.db, spaceId, group))
+  const pages = queries.length ? await vault.db.batch<ChangePageRow>(queries) : []
+  await assertCurrentChangeSpaceAccess(vault, spaceId)
+  if (pages.length !== queries.length) throw new VaultError('unavailable', 'The memory operation could not complete.')
+  return { groups: groups.map((group, index) => {
+    const page = valid[index] ? changePage(pages.shift()?.results ?? [], group) : undefined
+    return page ?? { record_ids: group.recordIds, error: 'cursor_reset_required' }
+  }) }
 }
