@@ -53,8 +53,12 @@ POST the publish result's `checkpoint` object as JSON to `/checkpoint` with the 
 
 ## Verify repeated corrections
 
-`npm run test:portable-signed-service` runs the commands with a disposable publisher. The trial publishes successive revisions of one version-scoped Markdown workaround, restarts the services, and verifies recalls in an independent receiver. The host command provisions fixed rosters through separate witness processes. Epoch handoff tests exercise the witness library's rotation APIs. The bundled trial adapter connects over loopback HTTP. For a remote pilot, configure your receiver's HTTPS transport and its issuer and witness pins independently.
+`npm run test:portable-signed-service` runs the commands with a disposable publisher. The trial publishes successive revisions of one version-scoped Markdown workaround, restarts the services, and verifies recalls in an independent receiver. The host command provisions fixed rosters through separate witness processes. Epoch handoff tests exercise the witness library's rotation APIs.
 
-Use `npm run test:portable-signed-service -- --live-agent claude` to verify the final fresh recall with an authenticated Claude Code profile.
+For a remote pilot, configure the issuer, witness, and publisher HTTPS URLs explicitly and supply the corresponding grants and public-key pins. Publisher URLs must match the receipt authorities exactly. The bundled adapter verifies TLS certificates and hostnames and refuses redirects. If your services use a private CA, supply its PEM file with `NODE_EXTRA_CA_CERTS` when starting the adapter process. [Node.js certificate configuration](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
+
+`npm run test:portable-signed-service-https` runs the two-correction trial through local HTTPS proxies with a dedicated test CA. It checks that the receiver withholds copies when the CA is untrusted or an endpoint redirects, and that the redirect destination receives no request. The test requires OpenSSL to generate its local certificates.
+
+Use `npm run test:portable-signed-service-https -- --live-agent claude` to verify the final fresh recall over the HTTPS path with an authenticated Claude Code profile.
 
 For a production pilot, preserve the independent store's original signed import and receipts from two later corrections. Each receipt should show the superseded revision withheld and a fresh recall returning the new commitment with its applicable version guidance. The [conformance guide](./portable-handoff-conformance.md) describes the test vectors and pilot evidence.

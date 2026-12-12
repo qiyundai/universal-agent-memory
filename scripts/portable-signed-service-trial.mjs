@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { request as httpsRequest } from 'node:https'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -9,13 +10,14 @@ import { makeFixture } from './fixture.mjs'
 import { derivedCommitment, issuerFingerprint, verifyDerived } from './portable-attestations.mjs'
 import { portableAgentClients, runPortableAgent } from './portable-live-clients.mjs'
 import { verifyRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
+import { createPortableTestTls } from './portable-test-tls.mjs'
 import { runTrialAdapter } from './portable-trial-adapter.mjs'
 import { callPortablePublisher, openPortablePublisher, openPortableRecipient } from './portable-trial-fixture.mjs'
 import { cookiesCorrectionPhases, cookiesPrompt } from './portable-trial-guidance.mjs'
 
 const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.generated/build' },
   'adapter-command': { type: 'string' }, 'adapter-arg': { type: 'string', multiple: true },
-  'live-agent': { type: 'string' }, 'codex-home': { type: 'string' } } })
+  'live-agent': { type: 'string' }, 'codex-home': { type: 'string' }, https: { type: 'boolean' } } })
 const client = values['live-agent']
 assert.ok(values['adapter-command'] || !values['adapter-arg'], 'Use --adapter-command with --adapter-arg.')
 assert.ok(!client || portableAgentClients.includes(client), 'Select codex or claude with --live-agent.')
@@ -176,15 +178,33 @@ async function publish(config, id, environment) {
   }
 }
 
-function post(origin, path, token, body) {
+function postHttp(origin, path, token, body) {
   return fetch(new URL(path, origin), { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5_000),
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 }
 
-async function witnessProof(witness, id, fingerprint, expected) {
+function untrustedTlsError(origin) {
+  return new Promise((resolve, reject) => {
+    const request = httpsRequest(new URL('/check', origin), { method: 'POST', rejectUnauthorized: true,
+      signal: AbortSignal.timeout(5_000) }, (response) => {
+      response.resume()
+      reject(new Error('The test HTTPS endpoint accepted a connection without its CA.'))
+    })
+    request.once('error', ({ code }) => resolve(code))
+    request.end()
+  })
+}
+
+function proxyTraffic(proxy) {
+  const { requests, tlsConnections } = proxy
+  assert.ok(requests > 0 && tlsConnections > 0, 'The service did not receive HTTPS traffic.')
+  return { requests, tlsConnections }
+}
+
+async function witnessProof(post, witness, id, fingerprint, expected) {
   const nonce = randomBytes(16).toString('hex')
   const body = { issuer, issuer_key: fingerprint, nonce, record_ids: [id] }
-  const response = await post(witness.service.endpoint, '/check', witness.reader, body)
+  const response = await post(witness.endpoint, '/check', witness.reader, body)
   assert.equal(response.status, 200)
   const signed = responseObject(await response.text())
   const proof = verifyRevisionWitness(signed, witness.keys.publicKey)
@@ -210,11 +230,29 @@ function assertWithheld(result, id) {
 }
 
 try {
+  const tls = values.https ? await createPortableTestTls(directory) : undefined
+  const post = tls?.post ?? postHttp
+  const tlsEnvironment = tls ? { NODE_EXTRA_CA_CERTS: tls.caFile } : {}
+  async function openProxy(upstream, options) {
+    const proxy = await tls.openProxy(upstream, options)
+    resources.push(proxy)
+    return proxy
+  }
   const fixture = makeFixture()
   fixture.clients.codex.access = 'read'
   const publisher = await openPortablePublisher(values.bundle, fixture)
   resources.push(publisher)
-  const sourceCall = (tool, args) => callPortablePublisher(publisher.worker, fixture.clients.owner, tool, args)
+  let redirectTarget
+  let redirectReplies = 0
+  const publisherProxy = tls ? await openProxy(publisher.endpoint, { redirect(request) {
+    if (!redirectTarget || request.url !== '/mcp' || request.headers.authorization !== 'Bearer ' + fixture.clients.claude.token) return undefined
+    redirectReplies++
+    return redirectTarget
+  } }) : undefined
+  const publisherEndpoint = publisherProxy ? new URL('/mcp', publisherProxy.endpoint).href : publisher.endpoint
+  const publisherTransport = publisherProxy ? { fetch: (_url, { body }) =>
+    post(publisherProxy.endpoint, '/mcp', fixture.clients.owner.token, body) } : publisher.worker
+  const sourceCall = (tool, args) => callPortablePublisher(publisherTransport, fixture.clients.owner, tool, args)
   const source = await sourceCall('create_memory', { space_id: fixture.space, path: 'next/request-cookies.md',
     title: 'Next.js request cookies', type: 'note', markdown: phases[0].markdown, sources: phases[0].sources })
   const signer = await saveKeyPair('issuer.pem')
@@ -223,13 +261,15 @@ try {
   const readIssuer = hiddenToken()
   const sourceToken = fixture.clients.codex.token
   confidential.push(sourceToken, fixture.clients.claude.token, fixture.clients.owner.token)
-  const issuerEnvironment = { PORTABLE_PILOT_SOURCE_TOKEN: sourceToken, PORTABLE_PILOT_ISSUER_TOKEN: readIssuer }
+  const issuerEnvironment = { ...tlsEnvironment, PORTABLE_PILOT_SOURCE_TOKEN: sourceToken, PORTABLE_PILOT_ISSUER_TOKEN: readIssuer }
   const issuerConfig = { role: 'issuer', port: 0, database: 'issuer.sqlite',
-    source: { endpoint: publisher.endpoint, spaceId: fixture.space, tokenEnv: 'PORTABLE_PILOT_SOURCE_TOKEN' },
+    source: { endpoint: publisherEndpoint, spaceId: fixture.space, tokenEnv: 'PORTABLE_PILOT_SOURCE_TOKEN' },
     issuer, readers: [{ tokenEnv: 'PORTABLE_PILOT_ISSUER_TOKEN', principal: 'receiver-pilot' }] }
   const publishConfig = join(directory, 'issuer-publish.json')
   await writeFile(publishConfig, JSON.stringify({ ...issuerConfig, signingKeyFile: 'issuer.pem' }))
   let serving = await startService('issuer.json', issuerConfig, issuerEnvironment)
+  const issuerProxy = tls ? await openProxy(serving.endpoint) : undefined
+  const issuerEndpoint = issuerProxy?.endpoint ?? serving.endpoint
 
   const witnesses = []
   for (let index = 1; index <= 4; index++) {
@@ -241,20 +281,21 @@ try {
       database: 'witness-' + index + '.sqlite', signingKeyFile: keyFile, issuers: { [issuer]: 'issuer-public.pem' },
       readTokenEnv: 'PORTABLE_PILOT_WITNESS_READ', checkpointTokenEnv: 'PORTABLE_PILOT_WITNESS_WRITE' },
     { PORTABLE_PILOT_WITNESS_READ: reader, PORTABLE_PILOT_WITNESS_WRITE: writer })
-    witnesses.push({ keys, reader, writer, service })
+    const proxy = tls ? await openProxy(service.endpoint) : undefined
+    witnesses.push({ keys, reader, writer, service, proxy, endpoint: proxy?.endpoint ?? service.endpoint })
   }
   assert.equal(new Set([serving.pid, ...witnesses.map(({ service }) => service.pid), process.pid]).size, 6)
 
   let recordId
   let previous
   let current
-  const invoke = (operation, bundle) => runTrialAdapter(adapter, adapterArgs,
-    { operation, file: join(directory, 'independent.sqlite'), issuer: { name: issuer, endpoint: serving.endpoint,
-      bearer: readIssuer, public_key: publicWire(signer.publicKey) }, publishers: [{ endpoint: publisher.endpoint,
+  const invoke = (operation, bundle, trusted = true) => runTrialAdapter(adapter, adapterArgs,
+    { operation, file: join(directory, 'independent.sqlite'), issuer: { name: issuer, endpoint: issuerEndpoint,
+      bearer: readIssuer, public_key: publicWire(signer.publicKey) }, publishers: [{ endpoint: publisherEndpoint,
       space_id: fixture.space, bearer: fixture.clients.claude.token }], revision_witnesses: {
-      members: witnesses.map(({ service, reader, keys }) => ({ endpoint: service.endpoint + '/check',
+      members: witnesses.map(({ endpoint, reader, keys }) => ({ endpoint: endpoint + '/check',
         bearer: reader, public_key: publicWire(keys.publicKey) })), max_faults: 1 },
-    record_ids: [recordId], ...(bundle ? { bundle } : {}) }).then((result) => {
+    record_ids: [recordId], ...(bundle ? { bundle } : {}) }, { tlsCaFile: trusted ? tls?.caFile : undefined }).then((result) => {
     assertPublic(JSON.stringify(result))
     return result
   })
@@ -275,6 +316,7 @@ try {
     assert.equal(proof.record.revision, artifact.revision)
     assert.equal(proof.record.markdown, phase.markdown)
     assert.equal(proof.receipts.length, 1)
+    assert.equal(proof.receipts[0].endpoint, publisherEndpoint)
     assert.equal(proof.receipts[0].record_id, source.id)
     assert.equal(proof.receipts[0].revision, index + 1)
     const checkpoint = verifyRevisionCheckpoint(artifact.checkpoint, signer.publicKey)
@@ -285,31 +327,31 @@ try {
     if (index === 0) {
       const [witness] = witnesses
       const invalidSignature = randomBytes(64).toString('base64url')
-      await rejected(await post(witness.service.endpoint, '/checkpoint', witness.writer,
+      await rejected(await post(witness.endpoint, '/checkpoint', witness.writer,
         { ...artifact.checkpoint, signature: invalidSignature }), 400)
-      await rejected(await post(witness.service.endpoint, '/checkpoint', witness.reader, artifact.checkpoint), 401)
-      await rejected(await post(witness.service.endpoint, '/check', witness.writer,
+      await rejected(await post(witness.endpoint, '/checkpoint', witness.reader, artifact.checkpoint), 401)
+      await rejected(await post(witness.endpoint, '/check', witness.writer,
         { issuer, issuer_key: fingerprint, nonce: randomBytes(16).toString('hex'), record_ids: [recordId] }), 401)
-      await rejected(await post(serving.endpoint, '/check', witness.reader, { record_ids: [recordId] }), 401)
-      await witnessProof(witness, recordId, fingerprint)
+      await rejected(await post(issuerEndpoint, '/check', witness.reader, { record_ids: [recordId] }), 401)
+      await witnessProof(post, witness, recordId, fingerprint)
       evidence.rejected = { invalidSignature: true, readGrantAsWriter: true, writeGrantAsReader: true, otherServiceGrant: true }
     }
 
     assertWithheld(await invoke('import', artifact.bundle), recordId)
     for (const [slot, witness] of witnesses.entries()) {
-      const posted = await post(witness.service.endpoint, '/checkpoint', witness.writer, artifact.checkpoint)
+      const posted = await post(witness.endpoint, '/checkpoint', witness.writer, artifact.checkpoint)
       assert.ok(posted.ok, 'The hosted witness rejected a signed checkpoint.')
       assertPublic(await posted.text())
-      await witnessProof(witness, recordId, fingerprint, proof)
+      await witnessProof(post, witness, recordId, fingerprint, proof)
       if (index === 0 && slot === 1) assertWithheld(await invoke('import', artifact.bundle), recordId)
       if (index === 0 && slot === 2) assert.deepEqual(await invoke('import', artifact.bundle), exactCopy(proof.record))
     }
     if (previous) {
       assertWithheld(await invoke('import', previous.bundle), recordId)
       for (const witness of witnesses) {
-        const replay = await post(witness.service.endpoint, '/checkpoint', witness.writer, previous.checkpoint)
+        const replay = await post(witness.endpoint, '/checkpoint', witness.writer, previous.checkpoint)
         assertPublic(await replay.text())
-        await witnessProof(witness, recordId, fingerprint, proof)
+        await witnessProof(post, witness, recordId, fingerprint, proof)
       }
       evidence.corrections.push({ before: previous.revision, after: artifact.revision, staleRecallWithheld: true,
         staleBundleWithheld: true, staleCheckpointCannotRewind: true })
@@ -325,9 +367,47 @@ try {
       for (const witness of witnesses) witness.service = await witness.service.restart()
       assert.deepEqual(await publish(publishConfig, source.id, issuerEnvironment), artifact)
       assert.deepEqual(await invoke('recall'), exactCopy(proof.record))
-      for (const witness of witnesses) await witnessProof(witness, recordId, fingerprint, proof)
+      for (const witness of witnesses) await witnessProof(post, witness, recordId, fingerprint, proof)
       evidence.restarted = { issuer: true, witnesses: witnesses.length, sameStore: true, publicationReplayIdentical: true }
     }
+  }
+  if (tls) {
+    const witnessProxies = witnesses.map(({ proxy }) => proxy)
+    const proxies = [publisherProxy, issuerProxy, ...witnessProxies]
+    const trustedTraffic = proxies.map(proxyTraffic)
+    const untrusted = await invoke('recall', undefined, false)
+    assertWithheld(untrusted, recordId)
+    assert.equal(untrusted.complete, false)
+    assert.deepEqual(proxies.map(({ requests }) => requests), trustedTraffic.map(({ requests }) => requests),
+      'A request crossed the certificate validation boundary.')
+    const untrustedWitnessConnections = witnessProxies.map(({ tlsConnections }, index) => tlsConnections - trustedTraffic[index + 2].tlsConnections)
+    assert.ok(untrustedWitnessConnections.every((connections) => connections > 0), 'The untrusted child did not reach every witness TLS endpoint.')
+    const certificateError = await untrustedTlsError(witnesses[0].endpoint)
+    assert.ok(['UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'SELF_SIGNED_CERT_IN_CHAIN', 'DEPTH_ZERO_SELF_SIGNED_CERT']
+      .includes(certificateError), 'The certificate probe did not fail due to missing trust.')
+    assert.deepEqual(await invoke('recall'), exactCopy(current.record))
+
+    const trap = await openProxy(publisher.endpoint)
+    redirectTarget = new URL('/mcp', trap.endpoint).href
+    const redirectsBeforeRecall = redirectReplies
+    try {
+      const redirected = await invoke('recall')
+      assertWithheld(redirected, recordId)
+      assert.equal(redirected.complete, false)
+      assert.ok(redirectReplies > redirectsBeforeRecall, 'The adapter did not receive the source HTTPS redirect.')
+      const response = await post(publisherProxy.endpoint, '/mcp', fixture.clients.claude.token, {})
+      assert.equal(response.status, 307)
+      await response.text()
+      assert.equal(trap.requests, 0, 'A client followed the source redirect to the trap.')
+      assert.equal(trap.tlsConnections, 0, 'A client connected to the redirect trap.')
+    } finally {
+      redirectTarget = undefined
+    }
+    assert.deepEqual(await invoke('recall'), exactCopy(current.record))
+    evidence.https = { publisher: proxyTraffic(publisherProxy), issuer: proxyTraffic(issuerProxy), witnesses: witnessProxies.map(proxyTraffic),
+      untrusted: { certificateError, httpRequests: 0, witnessConnections: untrustedWitnessConnections, withheld: true },
+      redirect: { status: 307, responses: redirectReplies, trapRequests: trap.requests, trapConnections: trap.tlsConnections, withheld: true },
+      trustedRecallRestored: true }
   }
   if (client) {
     let observed = false

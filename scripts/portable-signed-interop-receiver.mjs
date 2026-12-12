@@ -120,8 +120,9 @@ function canonicalBase64(value, limit) {
 function endpoint(value, bareOrigin = false) {
   requireValue(text(value, 2048) && !value.includes('?') && !value.includes('#'))
   const url = new URL(value)
-  requireValue((url.href === value || (bareOrigin && url.href === value + '/')) && url.protocol === 'http:' &&
-    ['127.0.0.1', '[::1]'].includes(url.hostname) && !url.username && !url.password)
+  const loopbackHttp = url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname)
+  requireValue((url.href === value || (bareOrigin && url.href === value + '/')) &&
+    (url.protocol === 'https:' || loopbackHttp) && !url.username && !url.password)
   return url
 }
 
@@ -764,6 +765,7 @@ function pinWitnessPolicy(db, binding, epoch) {
 async function execute(input, ids, secrets) {
   const handoffOperation = handoffInputs.has(input.operation)
   requireValue(input.api_version === 1 && (handoffOperation || ['import', 'recall'].includes(input.operation)))
+  requireValue(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0')
   requireValue(process.env.NODE_USE_ENV_PROXY !== '1' && !process.execArgv.includes('--use-env-proxy') &&
     !/(?:^|[\s"])--use-env-proxy(?:[\s"=]|$)/u.test(process.env.NODE_OPTIONS ?? ''))
   const issuer = { ...configuredIssuer(input.issuer), secrets }
