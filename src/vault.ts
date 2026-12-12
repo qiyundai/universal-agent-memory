@@ -6,7 +6,7 @@ import { queryRelatedRecords } from './graph'
 import type { ImportOrigin, ImportPreview, ReviewedImport } from './imports'
 import { linkedPaths } from './markdown'
 import { assertCurrentChangeSpaceAccess, checkedMemoryChangeCursor, cursorResetRequired, formatMemoryRevisionBodyChecks,
-  formatMemoryRevisionChecks, prepareMemoryChangePosition, prepareMemoryRevisionBodyChecks, prepareMemoryRevisionChecks,
+  formatMemoryRevisionChecks, prepareMemoryChangePosition, prepareMemoryRevisionBodyChecks, prepareMemoryRevisionChecks, saveMemoryRevisionBodyDigests,
   type MemoryChangePosition, type MemoryRevisionBodyRow, type MemoryRevisionCheckRow } from './portable-changes'
 import { searchMatches, searchTerms } from './search'
 import type { SeedOrigin } from './seed'
@@ -428,9 +428,14 @@ export class Vault {
     ])
     const current = position?.results.find((row): row is MemoryChangePosition => 'cursor' in row)
     const rows = checked?.results.filter((row): row is MemoryRevisionBodyRow => 'id' in row) ?? []
-    const records = current?.witness_valid ? await formatMemoryRevisionBodyChecks(ids, rows) : []
+    const { records, entries } = current?.witness_valid ? await formatMemoryRevisionBodyChecks(ids, rows) : { records: [], entries: [] }
     await assertCurrentChangeSpaceAccess(this, spaceId)
-    return { records, cursor: checkedMemoryChangeCursor(current), includes_body_digests: true }
+    const cursor = checkedMemoryChangeCursor(current)
+    if (entries.length) {
+      await saveMemoryRevisionBodyDigests(this.db, spaceId, entries).catch(() => undefined)
+      await assertCurrentChangeSpaceAccess(this, spaceId)
+    }
+    return { records, cursor, includes_body_digests: true }
   }
 
   async search(spaceId: string, query: string, limit: number, includeRelated = true) {

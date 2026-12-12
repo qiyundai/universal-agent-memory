@@ -112,6 +112,8 @@ If the source rejects a body batch with HTTP 413, the follower retries the same 
 
 When a source supports body digests, the follower fetches the Markdown once and checks the captured revision, content digest, and cursor in a separate metadata request. The existing pre-signing source check still runs. Older sources continue through the two-body verification path.
 
+The UAM source stores computed digests so that later metadata checks can avoid loading unchanged Markdown. Changes to any field covered by a digest invalidate it in the same database write. The source computes a fresh digest on demand. Logical backups omit this derived cache, so the first checks after a restore refill it.
+
 On retry, the follower can reuse a body retained in its source-bound SQLite store. The source must confirm its current availability, exact revision, and digest before the follower uses the cached bytes. A changed revision returns a new body and proceeds through the same verification. If an older source omits a body without a digest, the follower fetches the full body before completing historical verification.
 
 Concurrent publication workers can share a digest check or a final metadata check when they use the same source, grant, local state, transport, and witness cursor. The follower waits up to 40 ms for matching checks and sends up to 64 distinct IDs. When a batch yields no publishable notes, ready proofs finish before that worker pulls another batch. The follower verifies the exact requested set and each note receives only its own proof rows. A merged request rejected with HTTP 413 can retry its original smaller checks.
