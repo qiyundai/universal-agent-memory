@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { z } from 'zod'
+import { maxReportedRetryMs } from './portable-retry-after.mjs'
 
 const requestTimeout = 10_000
 const maxRequestBytes = 128 * 1024
@@ -23,9 +24,13 @@ const envelope = signedEnvelope(maxRequestBytes)
 const checkRequest = z.strictObject({ record_ids: z.array(recordId).max(100) })
 const bundleRequest = z.strictObject({ record_id: usableText(recordId),
   after_revision: z.int().nonnegative().refine((value) => !Object.is(value, -0)) })
-const bundleResult = z.strictObject({ bundle: signedEnvelope(maxBundlePayload).nullable() })
+const retryAfter = z.int().min(1).max(maxReportedRetryMs)
+const bundleResult = z.union([
+  z.strictObject({ bundle: signedEnvelope(maxBundlePayload).nullable() }),
+  z.strictObject({ bundle: z.null(), retry_after_ms: retryAfter }),
+])
 const checkResult = z.array(z.discriminatedUnion('status', [
-  z.strictObject({ record_id: recordId, status: z.literal('unavailable') }),
+  z.strictObject({ record_id: recordId, status: z.literal('unavailable'), retry_after_ms: retryAfter.optional() }),
   z.strictObject({ record_id: recordId, status: z.literal('available'), revision, digest, commitment: digest.optional() }),
 ])).max(100)
 const watchRequest = z.strictObject({ subscription, record_ids: uniqueIds(recordId, 250), membership: cursor.optional() })
@@ -153,14 +158,20 @@ export async function openSignedIssuerService(receiver, { port = 0, issuer, read
   const grants = configured.map(({ token, principal, bundleRecordIds }) => grant(token,
     Object.freeze({ authorization: Object.freeze({ principal }), bundleRecordIds: new Set(bundleRecordIds) })))
   return openService(port, new Map([
-    ['/check', { grants, input: checkRequest, output: checkResult, run: ({ record_ids }) => receiver.checkDerivedExports(record_ids) }],
+    ['/check', { grants, input: checkRequest, output: checkResult,
+      run: ({ record_ids }) => receiver.checkDerivedExports(record_ids, { reportDeferred: true }) }],
     ['/watch', { grants, input: watchRequest, output: watchResult,
       run: (input, { authorization }) => receiver.watchDerivedExportChanges(input, authorization) }],
     ['/changes', { grants, input: changesRequest, output: changesResult,
       run: (input, { authorization }) => receiver.readDerivedExportChanges(input, authorization) }],
     ['/bundle', { grants, input: bundleRequest, output: bundleResult,
       async run({ record_id, after_revision }, { bundleRecordIds }) {
-        return { bundle: bundleRecordIds.has(record_id) ? await receiver.readPublishedBundle(issuer, record_id, after_revision) : null }
+        if (!bundleRecordIds.has(record_id)) return { bundle: null }
+        let retry_after_ms
+        const bundle = await receiver.readPublishedBundle(issuer, record_id, after_revision, {
+          onDeferred: (value) => { retry_after_ms = value },
+        })
+        return { bundle, ...(bundle === null && retry_after_ms ? { retry_after_ms } : {}) }
       } }],
   ]))
 }

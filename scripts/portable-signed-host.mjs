@@ -105,7 +105,7 @@ function sourceReceiver(config, directory, { paceSource = false } = {}) {
 }
 
 async function serveIssuer(config, directory) {
-  const receiver = sourceReceiver(config, directory)
+  const receiver = sourceReceiver(config, directory, { paceSource: true })
   const readers = config.readers.map(({ tokenEnv, principal, bundleRecordIds }) => ({ token: credential(tokenEnv), principal, bundleRecordIds }))
   return openSignedIssuerService(receiver, { port: config.port, issuer: config.issuer, readers })
 }

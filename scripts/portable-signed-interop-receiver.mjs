@@ -8,6 +8,55 @@ const maxInput = 2 * 1024 * 1024
 const maxReply = 2 * 1024 * 1024
 const pageSize = 250
 const pageBudget = 8
+
+const retryFallbackMs = 5_000
+const minimumRetryMs = 1_000
+export const maxReportedRetryMs = 86_400_000
+const weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+const imfDate = /^(?<weekday>[A-Z][a-z]{2}), (?<day>\d{2}) (?<month>[A-Z][a-z]{2}) (?<year>\d{4}) (?<clock>\d{2}:\d{2}:\d{2}) GMT$/u
+const rfc850Date = /^(?<weekday>Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday), (?<day>\d{2})-(?<month>[A-Z][a-z]{2})-(?<year>\d{2}) (?<clock>\d{2}:\d{2}:\d{2}) GMT$/u
+const asctimeDate = /^(?<weekday>[A-Z][a-z]{2}) (?<month>[A-Z][a-z]{2}) (?<day>\d{2}| \d) (?<clock>\d{2}:\d{2}:\d{2}) (?<year>\d{4})$/u
+
+function parseHttpDate(value, now) {
+  const date = (imfDate.exec(value) ?? rfc850Date.exec(value) ?? asctimeDate.exec(value))?.groups
+  if (!date) return undefined
+  const month = monthNames.indexOf(date.month)
+  const day = Number(date.day)
+  const [hour, minute, second] = date.clock.split(':').map(Number)
+  if (month < 0 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) return undefined
+  let year = Number(date.year)
+  const time = new Date(0)
+  time.setUTCHours(hour, minute, Math.min(second, 59), 0)
+  if (date.year.length === 2) {
+    const limit = new Date(now)
+    limit.setUTCFullYear(limit.getUTCFullYear() + 50)
+    year += Math.floor(limit.getUTCFullYear() / 100) * 100
+    if (time.setUTCFullYear(year, month, day) > limit.getTime()) year -= 100
+  }
+  const deadline = time.setUTCFullYear(year, month, day)
+  if (year < 1900 || time.getUTCDate() !== day || weekdayNames[time.getUTCDay()] !== date.weekday.slice(0, 3)) return undefined
+  return deadline + (second === 60 ? 1000 : 0)
+}
+
+export function retryDeadline(header, now) {
+  const value = header?.trim() ?? ''
+  const latest = Number.MAX_SAFE_INTEGER
+  const floor = Math.min(now + minimumRetryMs, latest)
+  if (/^\d+$/u.test(value)) {
+    const seconds = Number(value)
+    if (seconds > Math.floor((latest - now) / 1000)) return latest
+    return seconds === 0 ? floor : now + seconds * 1000
+  }
+  const date = parseHttpDate(value, now)
+  if (date === undefined) return Math.min(now + retryFallbackMs, latest)
+  return date > now ? date : floor
+}
+
+export function reportedRetryDuration(deadline, now) {
+  return Math.min(maxReportedRetryMs, Math.max(minimumRetryMs, deadline - now))
+}
+
 const payloadFields = ['version', 'issuer', 'record', 'receipts', 'ancestors']
 const recordFields = ['id', 'space_id', 'path', 'title', 'markdown', 'revision', 'status', 'derived']
 const receiptFields = ['endpoint', 'space_id', 'record_id', 'revision', 'witness']
@@ -32,6 +81,7 @@ const handoffInputs = new Map([
 
 const schema = `
   CREATE TABLE IF NOT EXISTS authority (slot INTEGER PRIMARY KEY, binding TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS recall_retry (scope TEXT PRIMARY KEY, retry_at INTEGER NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS witness_authority (slot INTEGER PRIMARY KEY, binding TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS copies (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL, signature TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS observed (id TEXT PRIMARY KEY, revision INTEGER NOT NULL) STRICT;
@@ -78,6 +128,7 @@ const clearHandoff = `DELETE FROM witness_handoff_rows;
 
 class ResetScope extends Error {}
 class SnapshotChanged extends Error {}
+class RecallDeferred extends Error {}
 
 function requireValue(condition) {
   if (!condition) throw new Error('Invalid adapter input or authority proof.')
@@ -369,12 +420,39 @@ async function responseJson(response, eventsAllowed) {
   }
 }
 
-function post(target, url, data, signal, events = false) {
-  return fetch(url, { method: 'POST', redirect: 'error',
+function retryScope(role, ...binding) {
+  return role + ':' + createHash('sha256').update(JSON.stringify(binding)).digest('hex')
+}
+
+function recallPacing(db) {
+  db.prepare('DELETE FROM recall_retry WHERE retry_at <= ?').run(Date.now())
+  const read = db.prepare('SELECT retry_at FROM recall_retry WHERE scope = ?')
+  const write = db.prepare(`INSERT INTO recall_retry (scope, retry_at) VALUES (?, ?)
+    ON CONFLICT(scope) DO UPDATE SET retry_at = max(recall_retry.retry_at, excluded.retry_at)`)
+  return {
+    paused(scope) {
+      return (read.get(scope)?.retry_at ?? 0) > Date.now()
+    },
+    save(scope, deadline) {
+      write.run(scope, deadline)
+    },
+  }
+}
+
+async function post(target, url, data, signal, events = false) {
+  const { pacing, scope } = target
+  if (pacing.paused(scope)) throw new RecallDeferred()
+  const reply = await fetch(url, { method: 'POST', redirect: 'error',
     signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${target.bearer}`,
       Accept: events ? 'application/json, text/event-stream' : 'application/json' },
-    body: JSON.stringify(data) }).then((reply) => responseJson(reply, events))
+    body: JSON.stringify(data) })
+  if (reply.status === 429 || reply.status === 503) {
+    pacing.save(scope, retryDeadline(reply.headers.get('Retry-After'), Date.now()))
+    void reply.body?.cancel().catch(() => undefined)
+    throw new RecallDeferred()
+  }
+  return responseJson(reply, events)
 }
 
 function issuerCall(issuer, operation, data, signal) {
@@ -575,12 +653,37 @@ function requiresOriginCommitment({ witness, quorum }, candidate) {
   return candidate.version === 2 || Boolean(witness || quorum)
 }
 
-async function originStatuses({ issuer, signal }, ids, requiresCommitment) {
+function exportScope(issuer, id) {
+  return retryScope('export', issuer.binding, id)
+}
+
+function candidateDeferred({ issuer, pacing, publishers }, candidate) {
+  return candidate.origins.some(({ id }) => pacing.paused(exportScope(issuer, id))) ||
+    candidate.receipts.some(({ endpoint, space_id }) => {
+      const scope = publishers.get(authorityKey(endpoint, space_id))?.scope
+      return scope !== undefined && pacing.paused(scope)
+    })
+}
+
+function rememberExportDelay({ issuer, pacing }, id, delay) {
+  if (Number.isSafeInteger(delay) && delay >= 1 && delay <= maxReportedRetryMs) {
+    pacing.save(exportScope(issuer, id), Date.now() + delay)
+  }
+}
+
+function deferredOrigin(row) {
+  return row.status === 'unavailable' && Object.hasOwn(row, 'retry_after_ms')
+}
+
+async function originStatuses(config, ids, requiresCommitment) {
+  const { issuer, signal } = config
   const rows = byId(await issuerCall(issuer, 'check', { record_ids: ids }, signal), ids)
   for (const [id, row] of rows) {
     requireValue(row.status === 'unavailable' || (row.status === 'available' && revision(row.revision) &&
-      isCommitment(row.digest) && (!requiresCommitment(id) || isCommitment(row.commitment))))
+      isCommitment(row.digest) && (!requiresCommitment(id) || isCommitment(row.commitment)) &&
+      !Object.hasOwn(row, 'retry_after_ms')))
   }
+  for (const [id, row] of rows) if (deferredOrigin(row)) rememberExportDelay(config, id, row.retry_after_ms)
   return rows
 }
 
@@ -599,6 +702,7 @@ async function liveOrigin(db, config, candidate) {
     for (const [id, row] of await originStatuses(config, group, () => requiresCommitment)) statuses.set(id, row)
   }
   remember(db, [...statuses.values()].filter(({ status }) => status === 'available'))
+  if ([...statuses.values()].some(deferredOrigin)) throw new RecallDeferred()
   return matchesOriginStatus(statuses, candidate, requiresCommitment)
 }
 
@@ -619,6 +723,7 @@ async function verifyQuietOrigins(db, config, candidates) {
       continue
     }
     remember(db, [...rows.values()].filter(({ status }) => status === 'available'))
+    if ([...rows.values()].some(deferredOrigin)) complete = false
     for (const [id, row] of rows) statuses.set(id, row)
   }
   return { verified: candidates.filter((candidate) => knownCurrent(db, candidate) &&
@@ -727,14 +832,12 @@ async function verifyQuietPublishers(config, candidates) {
 }
 
 async function livePublishers(config, candidate) {
-  const { issuer } = config
   const groups = Map.groupBy(candidate.receipts, ({ endpoint, space_id }) => authorityKey(endpoint, space_id))
   const checks = [...groups].map(async ([key, receipts]) => {
     const [{ space_id, witness }] = receipts
     const proof = await publisherProof(config, key, space_id, receipts.map(({ record_id }) => record_id), [witness])
     return publisherMatches(proof, receipts)
   })
-  if (!issuer.pull) return (await Promise.all(checks)).every(Boolean)
   const outcomes = await Promise.allSettled(checks)
   const changed = outcomes.find((outcome) => outcome.status === 'rejected' && outcome.reason instanceof SnapshotChanged)
   if (changed) throw changed.reason
@@ -792,10 +895,18 @@ async function admitCopy(db, config, candidate) {
 
 async function pullCopy(db, config, { id, revision }) {
   const { issuer, signal, secrets } = config
-  const { bundle } = fields(await issuerCall(issuer, 'bundle', { record_id: id, after_revision: revision }, signal), ['bundle'])
+  const reply = await issuerCall(issuer, 'bundle', { record_id: id, after_revision: revision }, signal)
+  if (object(reply) && Object.hasOwn(reply, 'retry_after_ms')) {
+    const deferred = fields(reply, ['bundle', 'retry_after_ms'])
+    requireValue(deferred.bundle === null)
+    rememberExportDelay(config, id, deferred.retry_after_ms)
+    throw new RecallDeferred()
+  }
+  const { bundle } = fields(reply, ['bundle'])
   if (bundle === null) return undefined
   const candidate = signedRecord(bundle, issuer, secrets)
   requireValue(candidate.record.id === id && candidate.record.revision > revision)
+  if (candidateDeferred(config, candidate)) throw new RecallDeferred()
   const agreement = await availableCandidates(db, config, [candidate])
   if (!agreement.candidates.length) return undefined
   const result = await admitCopy(db, config, candidate)
@@ -805,9 +916,11 @@ async function pullCopy(db, config, { id, revision }) {
 async function recallAndPull(db, config) {
   const copies = [...savedCopies(db, config)]
   if (!copies.length) return { records: [], complete: true }
+  const ready = copies.filter((copy) => !candidateDeferred(config, copy))
+  if (!ready.length) return { records: [], complete: false }
   const { issuer, signal } = config
-  const agreement = await availableCandidates(db, config, copies)
-  if (agreement.missing.length && !agreement.candidates.length && !copies.some(({ record }) => hasNewerRoot(db, config, record))) {
+  const agreement = await availableCandidates(db, config, ready)
+  if (agreement.missing.length && !agreement.candidates.length && !ready.some(({ record }) => hasNewerRoot(db, config, record))) {
     return { records: [], complete: false }
   }
   if (!await enrollPending(db, issuer, signal) || !await drain(db, issuer, signal)) return { records: [], complete: false }
@@ -816,8 +929,12 @@ async function recallAndPull(db, config) {
   const publishers = await verifyQuietPublishers(config, origins.verified)
   const missing = new Set(agreement.missing)
   const retained = []
-  let complete = origins.complete && publishers.complete
-  for (const copy of copies) {
+  let complete = ready.length === copies.length && origins.complete && publishers.complete
+  for (const copy of ready) {
+    if (candidateDeferred(config, copy)) {
+      complete = false
+      continue
+    }
     try {
       if (hasNewerRoot(db, config, copy.record)) {
         const replacement = await pullCopy(db, config, copy.record)
@@ -835,7 +952,7 @@ async function recallAndPull(db, config) {
 }
 
 async function scopedOperation(db, config) {
-  const { issuer, signal, ids, importing, input, secrets, witness, quorum } = config
+  const { issuer, signal, ids, importing, input, secrets, witness, quorum, pacing } = config
   const empty = { records: [], complete: false }
   let candidate
   if (importing) {
@@ -847,23 +964,32 @@ async function scopedOperation(db, config) {
     }
   }
   try {
+    if (pacing.paused(issuer.scope)) return empty
     if (!importing && issuer.pull) return await recallAndPull(db, config)
-    let witnessed
-    let complete = true
+    const saved = importing ? [candidate] : [...savedCopies(db, config)]
+    const ready = saved.filter((copy) => !candidateDeferred(config, copy))
+    let complete = ready.length === saved.length
+    if (saved.length && !ready.length) return empty
+    let witnessed = ready
     if (witness || quorum) {
-      const candidates = importing ? [candidate] : [...savedCopies(db, config)]
-      const agreement = await availableCandidates(db, config, candidates)
+      const agreement = await availableCandidates(db, config, ready)
       witnessed = agreement.candidates
-      complete = agreement.missing.length === 0
-      if (!quorum) requireValue(complete)
+      if (!quorum) requireValue(agreement.missing.length === 0)
+      complete = complete && agreement.missing.length === 0
       if (!witnessed.length) return { records: [], complete }
     }
     if (!await enrollPending(db, issuer, signal)) return empty
     if (importing) return await admitCopy(db, config, candidate)
     if (!await drain(db, issuer, signal)) return empty
     const records = []
-    for (const copy of witnessed ?? savedCopies(db, config)) {
-      if (await verifyLive(db, config, copy)) records.push(copy.record)
+    for (const copy of witnessed) {
+      try {
+        if (candidateDeferred(config, copy)) throw new RecallDeferred()
+        if (await verifyLive(db, config, copy)) records.push(copy.record)
+      } catch (error) {
+        if (!(error instanceof RecallDeferred)) throw error
+        complete = false
+      }
     }
     return { records, complete }
   } catch (error) {
@@ -1004,6 +1130,13 @@ async function execute(input, ids, secrets, storeRoot) {
         db.exec(`ALTER TABLE witness_observed ADD COLUMN commitment TEXT;
           ALTER TABLE witness_observed ADD COLUMN conflict INTEGER NOT NULL DEFAULT 0 CHECK(conflict IN (0, 1))`)
       }
+      const pacing = recallPacing(db)
+      config.pacing = pacing
+      Object.assign(issuer, { pacing, scope: retryScope('issuer', issuer.binding) })
+      for (const [key, target] of publishers) Object.assign(target, { pacing, scope: retryScope('publisher', key) })
+      for (const target of quorum?.members ?? (witness ? [witness] : [])) {
+        Object.assign(target, { pacing, scope: retryScope('witness', target.url.href, target.fingerprint) })
+      }
       db.prepare('INSERT OR IGNORE INTO scope VALUES (1, ?, NULL, NULL, NULL, 0)').run(randomUUID())
       const result = await scopedOperation(db, config)
       db.exec('COMMIT')
@@ -1066,4 +1199,4 @@ async function main() {
   console.log(JSON.stringify({ records: outcome.records, unavailable: ids.filter((id) => !returned.has(id)), complete: outcome.complete }))
 }
 
-await main()
+if (import.meta.main) await main()

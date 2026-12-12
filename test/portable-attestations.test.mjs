@@ -11,6 +11,7 @@ import { fixtureSql, makeFixture } from '../scripts/fixture.mjs'
 import { issuerFingerprint, signDerived } from '../scripts/portable-attestations.mjs'
 import { PortableIssuerSync } from '../scripts/portable-issuer-sync.mjs'
 import { PortableReceiver } from '../scripts/portable-receiver.mjs'
+import { openSignedIssuerService } from '../scripts/portable-signed-service.mjs'
 
 const primary = { name: 'primary', endpoint: 'https://primary.test/mcp', fixture: makeFixture() }
 const policyFixture = makeFixture()
@@ -124,6 +125,108 @@ async function snapshotStatuses(origin, records) {
   assert.ok(statuses.every(({ status }) => status === 'available'))
   return new Map(statuses.map((status) => [status.record_id, status]))
 }
+
+test('a hosted issuer reports publisher deferral only for eligible affected copies and bundles', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'portable-issuer-retry-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const sourceId = randomUUID()
+  await Promise.all([insertNote(primary, sourceId, 'Independent source.'), insertNote(policy, sourceId, 'Paced source.')])
+  const address = '192.0.2.' + nextClientAddress++
+  const options = receiverOptions(primary, join(directory, 'issuer.sqlite'), primary.fixture.clients.reader, address)
+  const policyOptions = receiverOptions(policy, join(directory, 'policy.sqlite'), policy.fixture.clients.reader, address)
+  let throttle
+  let policyChecks = 0
+  const openReceiver = () => {
+    const sharedPolicy = new PortableReceiver({ ...policyOptions, paceSource: true, fetch(input, init) {
+      const { params } = JSON.parse(init.body)
+      if (params.name === 'check_memory_revisions' && !Object.hasOwn(params.arguments, 'known_revisions')) {
+        policyChecks++
+        if (throttle) return new Response(null, throttle)
+      }
+      return policyOptions.fetch(input, init)
+    } })
+    return { issuer: new PortableReceiver({ ...options, publishers: { policy: sharedPolicy } }), sharedPolicy }
+  }
+  const { issuer, sharedPolicy } = openReceiver()
+  await Promise.all([issuer.importRecords([sourceId]), sharedPolicy.importRecords([sourceId])])
+  const independent = await issuer.derive(artifact('independent'), async ({ readCopiedNotes }) =>
+    (await readCopiedNotes([sourceId]))[0].markdown)
+  const paced = await issuer.derive(artifact('paced'), async ({ readCopiedNotes }) =>
+    (await readCopiedNotes([sourceId], 'policy'))[0].markdown)
+  const joint = await issuer.derive(artifact('combined'), async ({ readCopiedNotes }) =>
+    (await readCopiedNotes([sourceId]))[0].markdown + ' ' + (await readCopiedNotes([sourceId], 'policy'))[0].markdown)
+  const signing = { issuer: 'pacing-fixture', ...generateKeyPairSync('ed25519') }
+  const bundle = await issuer.exportDerived(paced.id, signing)
+  issuer.savePublishedBundle(bundle, signing)
+  const unknown = `derived:${randomUUID()}`
+  const reader = { principal: 'fixture', token: 'isolated-fixture-read-token', bundleRecordIds: [paced.id, unknown] }
+  async function openService(receiver) {
+    const service = await openSignedIssuerService(receiver, { issuer: signing.issuer, readers: [reader] })
+    t.after(() => service.close())
+    return service
+  }
+  let service = await openService(issuer)
+  const post = async (path, args) => {
+    const result = await fetch(new URL(path, service.endpoint), { method: 'POST', body: JSON.stringify(args),
+      headers: { Authorization: `Bearer ${reader.token}`, 'Content-Type': 'application/json' } })
+    assert.equal(result.status, 200)
+    return result.json()
+  }
+  const record_ids = [independent.id, paced.id, joint.id, unknown]
+  const healthy = await post('/check', { record_ids })
+  assert.deepEqual(healthy.map(({ status }) => status), ['available', 'available', 'available', 'unavailable'])
+  assert.deepEqual(await post('/bundle', { record_id: paced.id, after_revision: 0 }), { bundle })
+
+  throttle = { status: 429, headers: { 'Retry-After': '60' } }
+  const paused = await post('/check', { record_ids })
+  assert.deepEqual([paused[0], paused[3]], [healthy[0], healthy[3]])
+  assert.deepEqual(paused.slice(1, 3).map(({ record_id, status }) => [record_id, status]),
+    [[paced.id, 'unavailable'], [joint.id, 'unavailable']])
+  assert.ok(paused.slice(1, 3).every(({ retry_after_ms }) => retry_after_ms > 55_000 && retry_after_ms <= 60_000))
+
+  const beforeRestart = policyChecks
+  throttle = undefined
+  await service.close()
+  const reopened = openReceiver()
+  service = await openService(reopened.issuer)
+  assert.ok((await post('/check', { record_ids: [paced.id] }))[0].retry_after_ms > 55_000)
+  const pendingBundle = await post('/bundle', { record_id: paced.id, after_revision: 0 })
+  assert.equal(pendingBundle.bundle, null)
+  assert.ok(pendingBundle.retry_after_ms > 55_000)
+  const nullBundle = { bundle: null }
+  assert.deepEqual(await post('/bundle', { record_id: paced.id, after_revision: 1 }), nullBundle)
+  assert.deepEqual(await post('/bundle', { record_id: joint.id, after_revision: 0 }), nullBundle)
+  assert.deepEqual(await post('/bundle', { record_id: unknown, after_revision: 0 }), nullBundle)
+  assert.equal(policyChecks, beforeRestart)
+
+  await updateNote(primary, sourceId, 'A definite newer independent revision.')
+  assert.deepEqual(await post('/check', { record_ids: [independent.id, joint.id] }),
+    [independent.id, joint.id].map((record_id) => ({ record_id, status: 'unavailable' })))
+  function expirePolicyPause() {
+    const db = new DatabaseSync(policyOptions.file)
+    try {
+      assert.equal(db.prepare('UPDATE receiver_source_pacing SET retry_at = 0 WHERE singleton = 1').run().changes, 1)
+    } finally {
+      db.close()
+    }
+  }
+  expirePolicyPause()
+  throttle = { status: 503 }
+  const [unavailable] = await post('/check', { record_ids: [paced.id] })
+  assert.equal(unavailable.status, 'unavailable')
+  assert.ok(unavailable.retry_after_ms > 4_500 && unavailable.retry_after_ms <= 5_000)
+  assert.deepEqual(await reopened.issuer.checkDerivedExports([paced.id]), [{ record_id: paced.id, status: 'unavailable' }])
+
+  expirePolicyPause()
+  throttle = undefined
+  await updateNote(policy, sourceId, 'A definite newer revision in the paced publisher store.')
+  assert.equal((await reopened.sharedPolicy.importRecords([sourceId])).records[0]?.revision, 2)
+  throttle = { status: 429, headers: { 'Retry-After': '60' } }
+  const checkedBeforeStale = policyChecks
+  assert.deepEqual(await post('/check', { record_ids: [paced.id] }), [{ record_id: paced.id, status: 'unavailable' }])
+  assert.equal(policyChecks, checkedBeforeStale + 1)
+  assert.deepEqual(await post('/bundle', { record_id: paced.id, after_revision: 0 }), nullBundle)
+})
 
 function artifact(path, id) {
   return { path: `derived/${path}.md`, title: 'Transferable handoff', ...(id ? { id } : {}) }

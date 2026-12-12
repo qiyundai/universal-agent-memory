@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { derivedCommitment, inspectDerived, markdownDigest, signDerived, verifyDerived } from './portable-attestations.mjs'
 import { appendIssuerRevision, appendObservedIssuerRevision, issuerRevisionFloors, readIssuerChanges, watchIssuerChanges } from './portable-issuer-journal.mjs'
 import { excludeObservedIssuerRevisions, PortableIssuerSync, requestIssuer } from './portable-issuer-sync.mjs'
+import { reportedRetryDuration } from './portable-retry-after.mjs'
 import { signRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
 import { witnessAgreement } from './portable-witness-agreement.mjs'
 
@@ -509,14 +510,14 @@ export class PortableDerivations {
     return { records, rejected, complete, supersededAncestors, witnessedSupersession }
   }
 
-  async #verifyTogether(publisher, ids, witnesses, expectedHead) {
+  async #verifyTogether(publisher, ids, witnesses, expectedHead, reportDeferred) {
     const revisions = new Map()
     const verified = new Set()
     let head = expectedHead
     for (let offset = 0; offset < Math.max(ids.length, witnesses.length); offset += maxDependencies) {
       const checkIds = ids.slice(offset, offset + maxDependencies)
-      const proof = await publisher.check(checkIds.length ? checkIds : [ids[0]], witnesses.slice(offset, offset + maxDependencies))
-      if (!offset && proof?.unsupported) return proof
+      const proof = await publisher.check(checkIds.length ? checkIds : [ids[0]], witnesses.slice(offset, offset + maxDependencies), reportDeferred)
+      if (proof?.retryAt || (!offset && proof?.unsupported)) return proof
       if (!proof?.verified || (head && head !== proof.witness)) return undefined
       head = proof.witness
       for (const [id, revision] of proof.revisions) {
@@ -528,7 +529,7 @@ export class PortableDerivations {
     return { revisions, verified, witness: head }
   }
 
-  async #verifyByWitness(publisher, groups, expectedHead) {
+  async #verifyByWitness(publisher, groups, expectedHead, reportDeferred) {
     const verified = []
     const superseded = []
     let head = expectedHead
@@ -536,7 +537,8 @@ export class PortableDerivations {
       const ids = [...new Set(group.flatMap(({ sources }) => sources.map(({ id }) => id)))]
       const revisions = new Map()
       for (let offset = 0; offset < ids.length; offset += maxDependencies) {
-        const proof = await publisher.check(ids.slice(offset, offset + maxDependencies), offset ? head : witness)
+        const proof = await publisher.check(ids.slice(offset, offset + maxDependencies), offset ? head : witness, reportDeferred)
+        if (proof?.retryAt) return proof
         if (!proof || (head && head !== proof.witness)) return undefined
         head = proof.witness
         for (const [id, revision] of proof.revisions) revisions.set(id, revision)
@@ -549,14 +551,15 @@ export class PortableDerivations {
     return { verified, superseded }
   }
 
-  async #verifyAuthority(authority, candidates, expectedHead) {
+  async #verifyAuthority(authority, candidates, expectedHead, reportDeferred) {
     const publisher = this.byAuthority.get(authority)
     const groups = Map.groupBy(candidates, ({ witness }) => witness)
     const ids = [...new Set(candidates.flatMap(({ sources }) => sources.map(({ id }) => id)))]
-    const joint = groups.size > 1 ? await this.#verifyTogether(publisher, ids, [...groups.keys()], expectedHead) : { unsupported: true }
-    if (!joint) return undefined
+    const joint = groups.size > 1 ? await this.#verifyTogether(publisher, ids, [...groups.keys()], expectedHead, reportDeferred)
+      : { unsupported: true }
+    if (!joint || joint.retryAt) return joint
     let result
-    if (joint.unsupported) result = await this.#verifyByWitness(publisher, groups, expectedHead)
+    if (joint.unsupported) result = await this.#verifyByWitness(publisher, groups, expectedHead, reportDeferred)
     else {
       const witnessed = candidates.filter(({ witness }) => joint.verified.has(witness))
       result = { verified: witnessed.filter(({ sources }) => sources.every(({ id, revision }) => joint.revisions.get(id) === revision))
@@ -565,10 +568,11 @@ export class PortableDerivations {
         ...candidates.filter(({ witness }) => !joint.verified.has(witness)).flatMap(({ sources }) => sources),
       ] }
     }
-    return result ? { heads: new Map(result.verified.map(({ id, head }) => [id, head])), superseded: result.superseded } : undefined
+    if (!result || result.retryAt) return result
+    return { heads: new Map(result.verified.map(({ id, head }) => [id, head])), superseded: result.superseded }
   }
 
-  async #admit(entries, expectedHead, excludePrimary = false, { pendingImport = false, rankOverflow = false } = {}) {
+  async #admit(entries, expectedHead, excludePrimary = false, { pendingImport = false, rankOverflow = false, reportDeferred = false } = {}) {
     const origins = await this.#verifyOrigins(entries.filter(({ locallyCurrent }) => locallyCurrent))
     const proofOnly = rankOverflow && origins.records.length < maxResults ? origins.rejected : []
     const candidates = [...origins.records, ...proofOnly].filter(({ receipts }) => receipts.length &&
@@ -582,45 +586,56 @@ export class PortableDerivations {
     }
     const proofs = new Map(await Promise.all([...checks].map(async ([authority, scoped]) => {
       try {
-        return [authority, await this.#verifyAuthority(authority, scoped, authority === this.primary ? expectedHead : undefined)]
+        return [authority, await this.#verifyAuthority(authority, scoped, authority === this.primary ? expectedHead : undefined, reportDeferred)]
       } catch {
         return [authority, undefined]
       }
     })))
     for (const [authority, scoped] of checks) {
-      const proof = proofs.get(authority)?.heads
-      if (authority === this.primary || !proof?.size) continue
+      const proof = proofs.get(authority)
+      if (authority === this.primary || (!proof?.heads?.size && !proof?.retryAt)) continue
       try {
         const ids = [...new Set(scoped.flatMap(({ sources }) => sources.map(({ id }) => id)))]
         const copies = this.byAuthority.get(authority).localRevisions(ids)
-        for (const { id, sources } of scoped) if (!copiesNotNewer(copies, sources)) proof.delete(id)
+        const stale = scoped.filter(({ sources }) => !copiesNotNewer(copies, sources)).map(({ id }) => id)
+        if (proof.retryAt) proof.locallyStale = new Set(stale)
+        else for (const id of stale) proof.heads.delete(id)
       } catch {
         proofs.set(authority, undefined)
       }
     }
     const eligible = new Set(origins.records.map(({ record }) => record.id))
-    const verified = candidates.flatMap((entry) => {
+    const evaluated = candidates.flatMap((entry) => {
       if (!eligible.has(entry.record.id)) return []
       const heads = new Map()
+      let retryAt = 0
       for (const { authority } of entry.receipts) {
-        const head = proofs.get(authority)?.heads.get(entry.record.id)
+        const proof = proofs.get(authority)
+        if (proof?.retryAt) {
+          if (proof.locallyStale?.has(entry.record.id)) return []
+          retryAt = Math.max(retryAt, proof.retryAt)
+          continue
+        }
+        const head = proof?.heads.get(entry.record.id)
         if (!head) return []
         heads.set(authority, head)
       }
-      return [{ ...entry, heads }]
+      return [{ ...entry, heads, ...(retryAt ? { retryAt } : {}) }]
     })
-    const current = verified.length ? this.write((db) => {
-      const refs = verified.flatMap(({ receipts }) => receipts.filter(({ authority }) => authority === this.primary))
+    const current = evaluated.length ? this.write((db) => {
+      const refs = evaluated.flatMap(({ receipts }) => receipts.filter(({ authority }) => authority === this.primary))
       const copies = this.localRevisions(db, [...new Set(refs.map(({ id }) => id))])
-      return verified.filter((entry) => {
+      return evaluated.filter((entry) => {
         const { record, ancestors, receipts, originInputs } = entry
         return (pendingImport || localVersionsEqual(db, [{ ...record, commitment: entryCommitment(entry) }, ...ancestors], this.spaceId, this.primary)) &&
           copiesNotNewer(copies, receipts.filter(({ authority }) => authority === this.primary)) &&
           this.issuerSync.notSuperseded(db, originInputs)
       })
     }) : []
-    return { records: current, complete: origins.complete && [...proofs.values()].every(Boolean),
-      primaryComplete: !excludePrimary && (!proofs.has(this.primary) || Boolean(proofs.get(this.primary))),
+    return { records: current.filter(({ retryAt }) => !retryAt),
+      deferred: current.filter(({ retryAt }) => retryAt),
+      complete: origins.complete && [...proofs.values()].every((proof) => proof?.heads),
+      primaryComplete: !excludePrimary && (!proofs.has(this.primary) || Boolean(proofs.get(this.primary)?.heads)),
       supersededAncestors: origins.supersededAncestors,
       witnessedSupersession: origins.witnessedSupersession,
       superseded: [...proofs.values()].flatMap((proof) => proof?.superseded ?? []) }
@@ -753,7 +768,7 @@ export class PortableDerivations {
     })
   }
 
-  async readPublishedBundle(issuer, id, afterRevision) {
+  async readPublishedBundle(issuer, id, afterRevision, { onDeferred } = {}) {
     const saved = this.database((db) => {
       if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'receiver_published_bundles'").get()) return undefined
       return db.prepare(publishedBundle).get(issuer, id, afterRevision)
@@ -763,18 +778,23 @@ export class PortableDerivations {
     const signed = inspectDerived(bundle)
     if (!signed || signed.issuer !== issuer || signed.record.id !== id || signed.record.revision !== saved.revision ||
       derivedCommitment(signed) !== saved.commitment) return null
-    const { records } = await this.#admit(this.#load([id]).filter((entry) => isPublishedRevision(entry, saved)))
+    const entries = this.#load([id]).filter((entry) => isPublishedRevision(entry, saved))
+    const { records, deferred } = await this.#admit(entries, undefined, false, { reportDeferred: typeof onDeferred === 'function' })
+    if (deferred.length) onDeferred(reportedRetryDuration(deferred[0].retryAt, Date.now()))
     return records.length ? bundle : null
   }
 
-  async checkExports(ids) {
-    const { records } = await this.#admit(this.#load(ids))
+  async checkExports(ids, { reportDeferred = false } = {}) {
+    const { records, deferred } = await this.#admit(this.#load(ids), undefined, false, { reportDeferred })
     const current = new Map(records.map((entry) => [entry.record.id, entry]))
+    const retryById = new Map(deferred.map(({ record, retryAt }) => [record.id, retryAt]))
+    const now = Date.now()
     return ids.map((record_id) => {
       const entry = current.get(record_id)
+      const retryAt = retryById.get(record_id)
       return entry ? { record_id, status: 'available', revision: entry.record.revision, digest: markdownDigest(entry.record.markdown),
         commitment: entryCommitment(entry) } :
-        { record_id, status: 'unavailable' }
+        { record_id, status: 'unavailable', ...(retryAt ? { retry_after_ms: reportedRetryDuration(retryAt, now) } : {}) }
     })
   }
 

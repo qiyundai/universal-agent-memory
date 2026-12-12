@@ -157,6 +157,8 @@ An operator can schedule the same `recall` request for already imported copy IDs
 
 With `pull` enabled, a recall shares issuer status checks across unchanged copies and groups publisher checks by configured authority. Each request checks at most 100 IDs and each returned copy retains its own revision, commitment and source witnesses. Older publishers that lack grouped witness support are checked using their original single-witness requests. New replacements still pass their individual admission checks. Raw downstream reads use no upstream quota. Each scheduled refresh still contacts the authorized services, including when nothing has changed.
 
+The receiver saves HTTP 429 and 503 retry deadlines in its SQLite file. It accepts `Retry-After` dates and delay seconds, with the same defaults as the hosted follower. A pause applies to the configured issuer, witness, or publisher scope that returned it and survives reopen and bearer rotation. The hosted issuer can also report `retry_after_ms` for an unavailable status or an unavailable authorized replacement when its source is paused. Each report carries up to one day of the remaining delay. The receiver saves this delay for that copy and withholds it until live verification can run again. Other eligible copies can still be returned. The recall reports `complete: false` when a pause prevents verification. Keep the same receiver database across scheduled runs.
+
 Use explicit issuer, witness and publisher HTTPS URLs. Publisher URLs must match the receipt authorities exactly. The receiver verifies TLS certificates and hostnames and refuses redirects. If your services use a private CA, supply its PEM file with `NODE_EXTRA_CA_CERTS` when starting the adapter process. [Node.js certificate configuration](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
 
 ## Verify repeated corrections
@@ -174,6 +176,8 @@ Use `npm run test:portable-signed-service-follow` to test the source follower an
 Add `-- --operator-receipts` to that trial to capture all three stages with the standalone Python/OpenSSL kit. The test observes both predecessors withheld, recalls the corrected Markdown, verifies the three signed stages offline and rejects an altered receipt. Use `--operator-receipt-kit /path/to/extracted-kit` with this option to run the same checks against a downloaded kit.
 
 Run `node scripts/portable-destination-refresh-trial.mjs` after `npm run build` to check 64 imported copies under a shared 30-request source quota. The trial verifies one issuer-side and one destination-side source request for the unchanged set, exercises an older publisher response, and withholds one edited source while returning its unchanged peers.
+
+Run `node scripts/portable-destination-pacing-trial.mjs` after building to verify persisted cooldowns, independent healthy scopes and recovery after `Retry-After` expires.
 
 Run `npm run test:portable-signed-service-follow -- --adapter-command node --adapter-arg /path/to/your-adapter.mjs` to exercise source-driven corrections through your own adapter. The runner supplies disposable credentials and uses the [signed receiver protocol](./portability.md#test-a-signed-receiver-across-two-issuers).
 

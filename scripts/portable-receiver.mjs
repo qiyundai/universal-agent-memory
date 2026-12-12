@@ -276,7 +276,7 @@ export class PortableReceiver {
     const scopedPublisher = (receiver) => ({
       authority: JSON.stringify([receiver.#endpoint, receiver.#spaceId]),
       captureCopies: (ids) => receiver.#serial(() => receiver.#recall(ids, false, 'capture')),
-      check: (ids, witness) => receiver.#checkDerivedInputs(ids, witness),
+      check: (ids, witness, reportDeferred) => receiver.#checkDerivedInputs(ids, witness, reportDeferred),
       localRevisions: (ids) => receiver.#database((db) => receiver.#localCopyRevisions(db, ids)),
     })
     if (!publishers || typeof publishers !== 'object' || Array.isArray(publishers)) {
@@ -457,7 +457,9 @@ export class PortableReceiver {
   }
 
   async #call(name, args, signal) {
-    if (signal?.aborted || this.sourceRetryAt() > Date.now()) return { reason: 'source_unavailable' }
+    if (signal?.aborted) return { reason: 'source_unavailable' }
+    const pausedUntil = this.sourceRetryAt()
+    if (pausedUntil > Date.now()) return { reason: 'source_unavailable', retryAt: pausedUntil }
     const id = randomUUID()
     const timeout = AbortSignal.timeout(5000)
     let response
@@ -482,14 +484,17 @@ export class PortableReceiver {
         void response.body?.cancel().catch(() => {})
         return { reason: 'source_unavailable', payloadTooLarge: true }
       }
-      if (this.#paceSource && (response.status === 429 || response.status === 503)) {
+      if (response.status === 429 || response.status === 503) {
         const retryAt = retryDeadline(response.headers.get('retry-after'), Date.now())
-        this.#database((db) => db.prepare(`
-          INSERT INTO receiver_source_pacing (singleton, retry_at) VALUES (1, ?)
-          ON CONFLICT(singleton) DO UPDATE SET retry_at = excluded.retry_at
-          WHERE excluded.retry_at > receiver_source_pacing.retry_at
-        `).run(retryAt))
+        if (this.#paceSource) {
+          this.#database((db) => db.prepare(`
+            INSERT INTO receiver_source_pacing (singleton, retry_at) VALUES (1, ?)
+            ON CONFLICT(singleton) DO UPDATE SET retry_at = excluded.retry_at
+            WHERE excluded.retry_at > receiver_source_pacing.retry_at
+          `).run(retryAt))
+        }
         void response.body?.cancel().catch(() => {})
+        return { reason: 'source_unavailable', retryAt }
       }
       return { reason: 'source_unavailable', rejectedArguments: response.status === 400 }
     }
@@ -548,13 +553,14 @@ export class PortableReceiver {
     return { cursor: payload.cursor, rows }
   }
 
-  async #checkDerivedInputs(ids, witness) {
+  async #checkDerivedInputs(ids, witness, reportDeferred) {
     const multiple = Array.isArray(witness)
     const scope = this.#publicationScope(ids, witness)
-    const canShare = scope?.exporting && ids.every((id) => scope.digestVerifiedIds.has(id))
-    const { payload, rejectedArguments } = canShare ? await scope.check(ids, witness, 'status') ?? {}
+    const canShare = !reportDeferred && scope?.exporting && ids.every((id) => scope.digestVerifiedIds.has(id))
+    const { payload, rejectedArguments, retryAt } = canShare ? await scope.check(ids, witness, 'status') ?? {}
       : await this.#call('check_memory_revisions', { space_id: this.#spaceId, record_ids: ids, include_cursor: true,
         ...(multiple ? { witnesses: witness } : { witness }) })
+    if (reportDeferred && retryAt) return { retryAt }
     if (multiple && rejectedArguments) return { unsupported: true }
     const checks = checkedRevisions(payload, ids)
     if (!checks || !validRevisionWitness(checks, payload.cursor, witness) || !payload.cursor ||
@@ -1101,16 +1107,16 @@ export class PortableReceiver {
     this.#derivations.savePublishedBundle(bundle, signer)
   }
 
-  readPublishedBundle(issuer, id, afterRevision) {
+  readPublishedBundle(issuer, id, afterRevision, options) {
     recordIdsForRequest([id])
     if (!Number.isSafeInteger(afterRevision) || afterRevision < 0 || Object.is(afterRevision, -0)) {
       throw new TypeError('Provide a nonnegative revision to read a published bundle.')
     }
-    return this.#derivations.readPublishedBundle(issuer, id, afterRevision)
+    return this.#derivations.readPublishedBundle(issuer, id, afterRevision, options)
   }
 
-  checkDerivedExports(recordIds) {
-    return this.#derivations.checkExports(recordIdsForRequest(recordIds))
+  checkDerivedExports(recordIds, options) {
+    return this.#derivations.checkExports(recordIdsForRequest(recordIds), options)
   }
 
   readDerivedExportChanges(options, authorization) {
