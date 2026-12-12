@@ -11,12 +11,14 @@ export const memoryChangeInput = z.object({
   through: z.string().optional(),
   witness: z.string().optional(),
   limit: z.int().min(1).max(100).default(40),
+  record_ids: z.array(recordId).min(1).max(256).optional(),
   pipeline: z.object({
     record_ids: z.array(recordId).max(pipelineLimit),
     known_revisions: z.array(z.object({ record_id: recordId, revision: revisionNumber })).max(pipelineLimit),
     limit: z.int().min(1).max(pipelineLimit).default(pipelineLimit),
   }).optional(),
-})
+}).refine(({ record_ids, pipeline }) => record_ids === undefined || pipeline === undefined,
+  'Use either record_ids to filter change notices or pipeline to check preceding copies.')
 
 type ChangePageRow = {
   after_sequence: number | null
@@ -128,6 +130,7 @@ export function formatMemoryRevisionChecks(ids: string[], rows: MemoryRevisionCh
 
 export async function readMemoryChanges(vault: Vault, input: z.infer<typeof memoryChangeInput>) {
   const { space_id: spaceId, after, through, witness, limit, pipeline } = input
+  const recordIds = input.record_ids && [...new Set(input.record_ids)].sort()
   await vault.assertSpaceAccess(spaceId)
   const anchor = after === undefined
   if ((anchor && through !== undefined) || [after, through, witness].some((token) => token != null && !cursorPattern.test(token))) {
@@ -135,6 +138,8 @@ export async function readMemoryChanges(vault: Vault, input: z.infer<typeof memo
     throw cursorResetRequired()
   }
 
+  const index = recordIds ? 'INDEXED BY changes_space_record_sequence' : ''
+  const filter = recordIds ? 'AND record_id IN (SELECT value FROM json_each(?7))' : ''
   const readChanges = vault.db.prepare(`
     WITH bounds AS MATERIALIZED (
       SELECT
@@ -145,8 +150,8 @@ export async function readMemoryChanges(vault: Vault, input: z.infer<typeof memo
         (?4 IS NULL OR EXISTS (SELECT 1 FROM changes WHERE portable_cursor = ?4 AND space_id = ?1)) AS witness_valid
     ), page AS MATERIALIZED (
       SELECT sequence, record_id, revision, portable_cursor
-      FROM changes
-      WHERE space_id = ?1 AND NOT ?5
+      FROM changes ${index}
+      WHERE space_id = ?1 AND NOT ?5 ${filter}
         AND sequence > (SELECT CASE WHEN ?2 IS NULL THEN 0 ELSE after_sequence END FROM bounds WHERE witness_valid)
         AND sequence <= (SELECT through_sequence FROM bounds)
       ORDER BY sequence LIMIT ?6
@@ -157,7 +162,8 @@ export async function readMemoryChanges(vault: Vault, input: z.infer<typeof memo
     LEFT JOIN changes head ON head.sequence = bounds.through_sequence
     LEFT JOIN page ON TRUE
     ORDER BY page.sequence
-  `).bind(spaceId, after ?? null, through ?? null, witness ?? null, Number(anchor), pipeline?.limit ?? limit)
+  `).bind(spaceId, after ?? null, through ?? null, witness ?? null, Number(anchor),
+    recordIds ? limit + 1 : pipeline?.limit ?? limit, ...(recordIds ? [JSON.stringify(recordIds)] : []))
 
   const ids = [...new Set(pipeline?.record_ids)]
   const [page, checked, position] = pipeline
@@ -175,12 +181,15 @@ export async function readMemoryChanges(vault: Vault, input: z.infer<typeof memo
 
   const changedRows = results.filter((row) => row.record_id !== null)
   if (changedRows.some((row) => row.portable_cursor === null)) throw cursorResetRequired()
-  const last = changedRows.at(-1)
+  const visibleRows = recordIds ? changedRows.slice(0, limit) : changedRows
+  const last = visibleRows.at(-1)
+  const hasMore = recordIds ? changedRows.length > limit : last != null && last.sequence !== bounds.through_sequence
   const result = {
-    changes: changedRows.map(({ record_id, revision }) => ({ record_id, revision })),
-    cursor: last?.portable_cursor ?? (anchor ? bounds.through_cursor : after),
+    changes: visibleRows.map(({ record_id, revision }) => ({ record_id, revision })),
+    cursor: recordIds && !hasMore ? bounds.through_cursor : last?.portable_cursor ?? (anchor ? bounds.through_cursor : after),
     through: bounds.through_cursor,
-    has_more: last != null && last.sequence !== bounds.through_sequence,
+    has_more: hasMore,
+    ...(recordIds ? { record_ids: recordIds } : {}),
   }
   if (!pipeline) return result
 

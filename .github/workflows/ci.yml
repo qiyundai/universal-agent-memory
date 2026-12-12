@@ -50,6 +50,8 @@ jobs:
         run: node scripts/portable-publication-claim-trial.mjs
       - name: Verify new corrections and pending retries both make progress
         run: node scripts/portable-publication-priority-trial.mjs
+      - name: Verify selected change discovery and legacy source fallback
+        run: node scripts/portable-selected-feed-trial.mjs
       - name: Verify the operator receipt kit outside the checkout
         shell: bash
         run: |

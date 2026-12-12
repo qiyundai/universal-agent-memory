@@ -11,6 +11,7 @@ import { readWitnessAudit } from './portable-witness-audit.mjs'
 import { writeTransaction } from './portable-witness-state.mjs'
 
 const maxPages = 8
+const maxSourceGroupRecords = 256
 const maxAuditRecords = 100
 const maxPublicationWorkers = 4
 const maxPublicationRecords = 4
@@ -31,13 +32,22 @@ const schema = `
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     binding TEXT NOT NULL,
     selection TEXT NOT NULL,
+    selection_generation INTEGER NOT NULL DEFAULT 0,
     sequence INTEGER NOT NULL DEFAULT 0,
     dispatch_sequence INTEGER NOT NULL DEFAULT 0,
     correction_turn INTEGER NOT NULL DEFAULT 1 CHECK (correction_turn IN (0, 1)),
+    filtered_initialized INTEGER NOT NULL DEFAULT 0 CHECK (filtered_initialized IN (0, 1)),
     initialized INTEGER NOT NULL DEFAULT 0 CHECK(initialized IN (0, 1)),
     cursor TEXT,
     through TEXT
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS publication_feed_groups (
+    record_ids TEXT PRIMARY KEY CHECK(json_valid(record_ids)),
+    initialized INTEGER NOT NULL DEFAULT 0 CHECK(initialized IN (0, 1)),
+    cursor TEXT,
+    through TEXT,
+    visited INTEGER NOT NULL DEFAULT 0
+  ) STRICT, WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS publication_work (
     source_id TEXT PRIMARY KEY,
     requested INTEGER NOT NULL CHECK(requested >= completed),
@@ -182,8 +192,14 @@ function initializeAudits(db, targets) {
   }
 }
 
-function initializeDispatch(db) {
+function initializeWorkState(db) {
   const feed = new Set(db.prepare('PRAGMA table_info(publication_feed)').all().map(({ name }) => name))
+  if (!feed.has('selection_generation')) {
+    db.exec('ALTER TABLE publication_feed ADD COLUMN selection_generation INTEGER NOT NULL DEFAULT 0')
+  }
+  if (!feed.has('filtered_initialized')) {
+    db.exec('ALTER TABLE publication_feed ADD COLUMN filtered_initialized INTEGER NOT NULL DEFAULT 0 CHECK (filtered_initialized IN (0, 1))')
+  }
   if (!feed.has('dispatch_sequence')) {
     db.exec('ALTER TABLE publication_feed ADD COLUMN dispatch_sequence INTEGER NOT NULL DEFAULT 0')
   }
@@ -215,7 +231,38 @@ function hasQueuedPublications({ jobs, position }) {
   return position < jobs.length
 }
 
-function openState(file, { binding, selected, selection, targets }) {
+function publicationGroups(ids) {
+  const groups = []
+  for (let start = 0; start < ids.length; start += maxSourceGroupRecords) {
+    groups.push(JSON.stringify(ids.slice(start, start + maxSourceGroupRecords)))
+  }
+  return groups
+}
+
+function matchesGroupWindow(group, page) {
+  if (group.through !== null && page.through !== group.through) return false
+  if (!group.initialized) return page.changes.length === 0 && !page.has_more && page.cursor === page.through
+  if (!page.changes.length) {
+    return !page.has_more && page.cursor === page.through && (group.cursor === null || page.cursor !== null)
+  }
+  return page.cursor !== null && page.through !== null && page.cursor !== group.cursor &&
+    page.has_more === (page.cursor !== page.through)
+}
+
+function initializeSourceGroups(db, groups, previous, selection, filterSourceChanges) {
+  if (previous?.selection !== selection) {
+    db.prepare('DELETE FROM publication_feed_groups WHERE record_ids NOT IN (SELECT value FROM json_each(?))')
+      .run(JSON.stringify(groups))
+  }
+  if (!filterSourceChanges) return
+  const inherit = previous?.selection === selection && previous.initialized && !previous.filtered_initialized
+  const insert = db.prepare(`INSERT INTO publication_feed_groups (record_ids, initialized, cursor, through) VALUES (?, ?, ?, ?)
+    ON CONFLICT(record_ids) DO NOTHING`)
+  for (const group of groups) insert.run(group, Number(Boolean(inherit)), inherit ? previous.cursor : null, inherit ? previous.through : null)
+  if (!previous?.filtered_initialized) db.prepare('UPDATE publication_feed SET filtered_initialized = 1 WHERE singleton = 1').run()
+}
+
+function openState(file, { binding, selected, selection, targets }, groups, filterSourceChanges) {
   if (!validText(file, 32_767)) throw new TypeError('Provide a durable publication state file path.')
   const location = resolve(file)
   mkdirSync(dirname(location), { recursive: true })
@@ -229,19 +276,22 @@ function openState(file, { binding, selected, selection, targets }) {
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL')
     writeTransaction(db, () => {
       db.exec(schema)
-      const prior = db.prepare('SELECT binding, selection FROM publication_feed WHERE singleton = 1').get()
+      initializeWorkState(db)
+      const prior = db.prepare('SELECT * FROM publication_feed WHERE singleton = 1').get()
       if (prior && prior.binding !== binding) throw new Error('The publication state is pinned to a different source or issuer.')
       initializeAudits(db, targets)
-      initializeDispatch(db)
-      if (prior?.selection === selection) return
-      db.prepare(`INSERT INTO publication_feed (singleton, binding, selection) VALUES (1, ?, ?)
-        ON CONFLICT(singleton) DO UPDATE SET selection = excluded.selection, sequence = sequence + 1`).run(binding, selection)
-      enqueuePublications(db, selected)
-      db.prepare(`DELETE FROM publication_delivery_batches WHERE EXISTS (
-        SELECT 1 FROM json_each(members) member WHERE NOT EXISTS (
-          SELECT 1 FROM json_each(?) chosen WHERE chosen.value = json_extract(member.value, '$.source_id')
-        )
-      )`).run(selected)
+      if (prior?.selection !== selection) {
+        db.prepare(`INSERT INTO publication_feed (singleton, binding, selection) VALUES (1, ?, ?)
+          ON CONFLICT(singleton) DO UPDATE SET selection = excluded.selection, sequence = sequence + 1,
+            selection_generation = selection_generation + 1`).run(binding, selection)
+        enqueuePublications(db, selected)
+        db.prepare(`DELETE FROM publication_delivery_batches WHERE EXISTS (
+          SELECT 1 FROM json_each(members) member WHERE NOT EXISTS (
+            SELECT 1 FROM json_each(?) chosen WHERE chosen.value = json_extract(member.value, '$.source_id')
+          )
+        )`).run(selected)
+      }
+      initializeSourceGroups(db, groups, prior, selection, filterSourceChanges)
     })
     return db
   } catch (error) {
@@ -308,12 +358,13 @@ async function settleLanes(lanes, stop) {
 }
 
 export function openPublicationReconciler({ file, source, receiver, createPublicationReceiver, signing, recordIds, witnesses,
-  witnessAuditIntervalMs = 60_000, batchPublications = false }) {
+  witnessAuditIntervalMs = 60_000, batchPublications = false, filterSourceChanges = false }) {
   if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') throw new Error('Publication reconciliation requires TLS verification.')
   if (createPublicationReceiver !== undefined && typeof createPublicationReceiver !== 'function') {
     throw new TypeError('Provide a publication receiver factory.')
   }
   if (typeof batchPublications !== 'boolean') throw new TypeError('Set batchPublications to a boolean.')
+  if (typeof filterSourceChanges !== 'boolean') throw new TypeError('Set filterSourceChanges to a boolean.')
   if (!Number.isSafeInteger(witnessAuditIntervalMs) || witnessAuditIntervalMs < 1 || witnessAuditIntervalMs > 2_147_483_647) {
     throw new RangeError('Provide a positive witness audit interval in milliseconds.')
   }
@@ -321,14 +372,17 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
   const { selected, selection, targets, privateKey, publicKey, issuerKey } = config
   const auditsEnabled = targets.some(({ audit }) => audit)
   const issuing = { issuer: signing.issuer, privateKey }
-  const chosenIds = new Set(JSON.parse(selected))
-  const db = openState(file, config)
+  const ids = JSON.parse(selected)
+  const chosenIds = new Set(ids)
+  const groups = publicationGroups(ids)
+  const db = openState(file, config, groups, filterSourceChanges)
   const closingSignal = new AbortController()
+  let filterUnsupported = false
   let active
   let closing
 
   function scope() {
-    const state = db.prepare(`SELECT selection, sequence, initialized, cursor, through, correction_turn
+    const state = db.prepare(`SELECT selection, selection_generation, sequence, initialized, cursor, through, correction_turn
       FROM publication_feed WHERE singleton = 1`).get()
     if (state?.selection !== selection) throw new Error('The configured publication records changed in another process.')
     return state
@@ -338,14 +392,20 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
     return receiver.sourceRetryAt?.() > Date.now()
   }
 
-  async function catchUp(signal) {
+  function canReadSource(signal, budget) {
+    return budget.remaining > 0 && !signal.aborted && !sourcePaused()
+  }
+
+  async function catchUpGlobal(signal, budget) {
     let pages = 0
-    for (let count = 0; count < maxPages && !signal.aborted; count++) {
+    while (canReadSource(signal, budget)) {
       const prior = scope()
       let anchored = !prior.initialized
+      budget.remaining--
       let page = await readPage(receiver, anchored ? {} : { after: prior.cursor, through: prior.through ?? undefined })
-      if (page?.error === 'cursor_reset_required' && !anchored && !signal.aborted) {
+      if (page?.error === 'cursor_reset_required' && !anchored && canReadSource(signal, budget)) {
         anchored = true
+        budget.remaining--
         page = await readPage(receiver, {})
       }
       if (!page || page.error || signal.aborted) break
@@ -367,6 +427,77 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
       if (!page.has_more && (anchored || prior.through === null)) return { pages, sourceComplete: true }
     }
     return { pages, sourceComplete: false }
+  }
+
+  function applyGroupPage(group, ids, page, generation) {
+    const echoed = Array.isArray(page?.record_ids) && page.record_ids.length === ids.length &&
+      ids.every((id, index) => page.record_ids[index] === id)
+    const allowed = new Set(ids)
+    const valid = echoed && !page.error && (page.cursor === null || validText(page.cursor, 128)) &&
+      (page.through === null || validText(page.through, 128)) && typeof page.has_more === 'boolean' && Array.isArray(page.changes) &&
+      page.changes.every((change) => allowed.has(change?.record_id) && Number.isSafeInteger(change.revision) && change.revision > 0) &&
+      matchesGroupWindow(group, page)
+    return writeTransaction(db, () => {
+      if (scope().selection_generation !== generation) return undefined
+      const current = db.prepare('SELECT visited FROM publication_feed_groups WHERE record_ids = ?').get(group.record_ids)
+      if (current?.visited !== group.visited) return undefined
+      if (page?.filterUnsupported === true) return { unsupported: true }
+      const { next } = db.prepare('SELECT coalesce(max(visited), 0) + 1 AS next FROM publication_feed_groups').get()
+      if (page?.error === 'cursor_reset_required' && group.initialized) {
+        db.prepare('UPDATE publication_feed_groups SET initialized = 0, cursor = NULL, through = NULL, visited = ? WHERE record_ids = ?')
+          .run(next, group.record_ids)
+        return { reset: true }
+      }
+      if (!valid) {
+        db.prepare('UPDATE publication_feed_groups SET visited = ? WHERE record_ids = ?').run(next, group.record_ids)
+        return { failed: true }
+      }
+      db.prepare('UPDATE publication_feed_groups SET initialized = 1, cursor = ?, through = ?, visited = ? WHERE record_ids = ?')
+        .run(page.cursor, page.has_more ? page.through : null, next, group.record_ids)
+      const noticed = group.initialized ? JSON.stringify([...new Set(page.changes.map(({ record_id }) => record_id))]) : group.record_ids
+      enqueuePublications(db, noticed, Boolean(group.initialized) && page.cursor !== group.cursor)
+      return { complete: !page.has_more && (!group.initialized || group.through === null) }
+    })
+  }
+
+  async function catchUpFiltered(signal, budget) {
+    const stopped = new Set()
+    let generation
+    let complete = 0
+    let pages = 0
+    while (stopped.size < groups.length && canReadSource(signal, budget)) {
+      const current = scope().selection_generation
+      if (generation !== current) {
+        stopped.clear()
+        complete = 0
+        generation = current
+      }
+      const group = db.prepare('SELECT * FROM publication_feed_groups ORDER BY visited, record_ids').all()
+        .find(({ record_ids }) => !stopped.has(record_ids))
+      if (!group) break
+      const recordIds = JSON.parse(group.record_ids)
+      const options = group.initialized ? { after: group.cursor, through: group.through ?? undefined, recordIds } : { recordIds }
+      budget.remaining--
+      const page = await readPage(receiver, options)
+      if (signal.aborted) break
+      const applied = applyGroupPage(group, recordIds, page, generation)
+      if (!applied || applied.reset) continue
+      if (applied.unsupported) return { pages, unsupported: true }
+      if (!applied.failed) pages++
+      if (applied.complete) complete++
+      if (applied.complete || applied.failed) stopped.add(group.record_ids)
+    }
+    return { pages, sourceComplete: complete === groups.length }
+  }
+
+  async function catchUp(signal) {
+    const budget = { remaining: maxPages }
+    if (!filterSourceChanges || filterUnsupported) return catchUpGlobal(signal, budget)
+    const filtered = await catchUpFiltered(signal, budget)
+    if (!filtered.unsupported) return filtered
+    filterUnsupported = true
+    const global = await catchUpGlobal(signal, budget)
+    return { ...global, pages: filtered.pages + global.pages }
   }
 
   function reservePublications(queues, limit) {

@@ -10,6 +10,7 @@ import { normalizeRevisionWitnesses } from './portable-witness-agreement.mjs'
 import { epochWitnessPolicy } from './portable-witness-epochs.mjs'
 
 const maxRecords = 100
+const maxSourceFeedRecords = 256
 const changePageSize = 40
 const pipelinePageSize = 160
 const deferredBodyBatchSize = 8
@@ -128,12 +129,12 @@ function validRevision(value) {
   return Number.isSafeInteger(value) && value > 0
 }
 
-function recordIdsForRequest(recordIds) {
+function recordIdsForRequest(recordIds, limit = maxRecords) {
   if (!Array.isArray(recordIds) || recordIds.some((id) => typeof id !== 'string' || !id)) {
     throw new TypeError('Provide record IDs as an array of nonempty strings.')
   }
   const ids = [...new Set(recordIds)]
-  if (ids.length > maxRecords) throw new RangeError(`Request at most ${maxRecords} records at a time.`)
+  if (ids.length > limit) throw new RangeError(`Request at most ${limit} records at a time.`)
   return ids
 }
 
@@ -178,7 +179,7 @@ function validRevisionWitness(revisions, observed, previous) {
   return observed !== null || (!previous && ![...revisions.values()].some(({ status }) => status === 'available'))
 }
 
-function checkedPage(page, after, through, pageSize = changePageSize) {
+function checkedPage(page, after, through, pageSize = changePageSize, selection) {
   if (!page || !Array.isArray(page.changes) || page.changes.length > pageSize ||
     !validCursor(page.cursor) || !validCursor(page.through) || typeof page.has_more !== 'boolean' ||
     (through !== undefined && page.through !== through)) return undefined
@@ -186,13 +187,16 @@ function checkedPage(page, after, through, pageSize = changePageSize) {
     return !page.changes.length && page.cursor === page.through && !page.has_more ? page : undefined
   }
   if (!page.changes.length) {
+    if (selection) {
+      return !page.has_more && page.cursor === page.through && (after === null || page.cursor !== null) ? page : undefined
+    }
     return page.cursor === after && page.through === after && !page.has_more ? page : undefined
   }
   if (!page.cursor || !page.through || page.cursor === after || page.has_more !== (page.cursor !== page.through)) {
     return undefined
   }
   return page.changes.every((entry) => entry && typeof entry.record_id === 'string' && entry.record_id && entry.record_id.length <= 128 &&
-    validRevision(entry.revision)) ? page : undefined
+    (!selection || selection.has(entry.record_id)) && validRevision(entry.revision)) ? page : undefined
 }
 
 function checkedPipeline(value, ids, witness) {
@@ -820,11 +824,25 @@ export class PortableReceiver {
     return this.#serial(() => this.#beginFollowing())
   }
 
-  async readSourceChanges({ after, through } = {}) {
-    const { payload, cursorResetRequired } = await this.#call('read_memory_changes', {
-      space_id: this.#spaceId, after, through, limit: changePageSize,
+  async readSourceChanges({ after, through, recordIds } = {}) {
+    const ids = recordIds === undefined ? undefined : recordIdsForRequest(recordIds, maxSourceFeedRecords).sort()
+    if (ids && (!ids.length || ids.some((id) => id.length > 128))) {
+      throw new TypeError('Provide a nonempty selection of source record IDs.')
+    }
+    const { payload, cursorResetRequired, rejectedArguments } = await this.#call('read_memory_changes', {
+      space_id: this.#spaceId, after, through, limit: changePageSize, record_ids: ids,
     })
     if (cursorResetRequired) return { error: 'cursor_reset_required' }
+    if (ids) {
+      if (rejectedArguments) return { filterUnsupported: true }
+      if (!payload) return undefined
+      if (!Object.hasOwn(payload, 'record_ids')) {
+        return checkedPage(payload, after, through) && { filterUnsupported: true }
+      }
+      if (!isDeepStrictEqual(payload.record_ids, ids)) return undefined
+      const page = checkedPage(payload, after, through, changePageSize, new Set(ids))
+      return page && { ...pageIdentity(page), record_ids: ids }
+    }
     const page = checkedPage(payload, after, through)
     return page && pageIdentity(page)
   }

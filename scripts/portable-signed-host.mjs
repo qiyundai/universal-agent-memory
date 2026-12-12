@@ -159,7 +159,7 @@ async function reconcile(config, directory, { follow }) {
   const createPublicationReceiver = () => sourceReceiver(config, directory, { paceSource: true })
   const reconciler = await openPublicationReconciler({
     file: resolve(directory, stateFile), source: config.source, receiver: createPublicationReceiver(),
-    createPublicationReceiver, batchPublications: true, signing,
+    createPublicationReceiver, batchPublications: true, filterSourceChanges: true, signing,
     recordIds: sourceRecordIds, witnessAuditIntervalMs,
     witnesses: await Promise.all(witnesses.map((witness) => publicationWitness(witness, directory))),
   })
