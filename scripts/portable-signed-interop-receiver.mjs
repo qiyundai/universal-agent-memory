@@ -106,6 +106,14 @@ const schema = `
   CREATE TABLE IF NOT EXISTS scope (
     slot INTEGER PRIMARY KEY, subscription TEXT NOT NULL, membership TEXT, cursor TEXT, through TEXT, pending INTEGER NOT NULL
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS watch_progress (
+    slot INTEGER PRIMARY KEY, generation INTEGER NOT NULL, drained INTEGER NOT NULL CHECK(drained IN (0, 1))
+  ) STRICT;
+  INSERT OR IGNORE INTO watch_progress VALUES (1, 0, 0);
+  CREATE TRIGGER IF NOT EXISTS reset_watch_progress
+    AFTER UPDATE OF subscription, membership ON scope
+    WHEN old.subscription IS NOT new.subscription OR old.membership IS NOT new.membership
+    BEGIN UPDATE watch_progress SET generation = generation + 1, drained = 0 WHERE slot = 1; END;
   CREATE TABLE IF NOT EXISTS witness_handoff_pending (slot INTEGER PRIMARY KEY, payload TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS witness_handoff_activation (slot INTEGER PRIMARY KEY, payload TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS witness_handoff_checkpoints (digest TEXT PRIMARY KEY, encoded_bytes INTEGER NOT NULL) STRICT;
@@ -724,6 +732,10 @@ function currentScope(db) {
   return db.prepare('SELECT subscription, membership, cursor, through, pending FROM scope WHERE slot = 1').get()
 }
 
+function currentWatchProgress(db) {
+  return db.prepare('SELECT generation, drained FROM watch_progress WHERE slot = 1').get()
+}
+
 function checkScopeReset(reply) {
   if (reply?.error === 'cursor_reset_required' || reply?.error === 'subscription_not_found') throw new ResetScope()
 }
@@ -745,16 +757,21 @@ async function watchRecords(db, { issuer, signal, store }, { subscription, membe
     store.write(() => {
       const scope = currentScope(db)
       requireValue(scope.subscription === subscription && scope.membership === membership)
+      let added = 0
       if (intent) {
         const pending = currentWatchIntent(db)
         requireValue(pending?.subscription === subscription && pending.membership === membership && pending.record_ids === intent)
         const target = db.prepare(`INSERT INTO targets VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET subscription = excluded.subscription
           WHERE targets.subscription <> excluded.subscription`)
-        for (const id of ids) target.run(id, subscription)
+        for (const id of ids) added += target.run(id, subscription).changes
         db.exec('DELETE FROM watch_intent WHERE slot = 1')
       }
       remember(db, advancing)
       if (reply.membership !== membership) db.prepare('UPDATE scope SET membership = ? WHERE slot = 1').run(reply.membership)
+      if (added) {
+        const extendsMembership = membership !== null && reply.membership !== membership
+        db.prepare('UPDATE watch_progress SET generation = generation - ?, drained = 0 WHERE slot = 1').run(Number(extendsMembership))
+      }
     }, advancing.length ? () => remember(db, advancing) : undefined)
   } else store.assertCurrent()
   return rows
@@ -830,11 +847,16 @@ async function drain(db, { issuer, signal, store }, checkCurrent) {
       (!reply.has_more || reply.changes.length > 0) && (!reply.changes.length || reply.cursor !== cursor))
     requireValue(reply.changes.every((row) => object(row) && text(row.record_id, 128) && revision(row.revision)))
     const changed = cursor !== reply.cursor || through !== reply.through || pending !== Number(reply.has_more)
+    const finished = !reply.has_more && !pending
     const covered = () => reply.changes.every((row) => watched.get(row.record_id, subscription))
     const advance = () => {
       if (!covered()) throw new ResetScope()
       remember(db, reply.changes)
       db.prepare('UPDATE scope SET cursor = ?, through = ?, pending = ? WHERE slot = 1').run(reply.cursor, reply.through, Number(reply.has_more))
+    }
+    const accept = () => {
+      if (changed) advance()
+      if (finished) db.exec('UPDATE watch_progress SET drained = 1 WHERE slot = 1 AND drained = 0')
     }
     if (checkCurrent) {
       const accepted = store.observe(() => {
@@ -845,17 +867,17 @@ async function drain(db, { issuer, signal, store }, checkCurrent) {
           if (reply.changes.length) remember(db, reply.changes)
           return false
         }
-        if (changed) advance()
+        accept()
         return true
       })
       if (!accepted) continue
-    } else if (changed) {
-      store.write(advance, reply.changes.length ? () => {
+    } else if (changed || (finished && !currentWatchProgress(db).drained)) {
+      store.write(accept, reply.changes.length ? () => {
         const scope = currentScope(db)
         if (scope.subscription === subscription && scope.membership === membership && covered()) remember(db, reply.changes)
       } : undefined)
     } else store.assertCurrent()
-    if (!reply.has_more && !pending) return true
+    if (finished) return true
   }
   return false
 }
@@ -1217,6 +1239,7 @@ function captureQuietProof(db, config, candidates, copies, missingIds) {
   config.store.assertCurrent()
   const proof = {
     subscription, membership, candidates: new Set(candidates), copies, missingIds,
+    watch: currentWatchProgress(db),
     schemaVersion: db.prepare('PRAGMA schema_version').get().schema_version,
     ...quietDependencies(candidates, copies),
   }
@@ -1245,8 +1268,12 @@ function sameQuietCopies(db, config, proof) {
 function stillCurrentQuietResult(db, config, proof, { allowPending = false, allowLocalMembershipChange = false } = {}) {
   const { subscription, membership, pending } = currentScope(db)
   const { witness, quorum, issuer, pacing } = config
+  const watch = currentWatchProgress(db)
+  const extendsMembership = !allowPending && proof.watch.drained && watch.drained
   if (config.signal.aborted || !membership || (pending && !allowPending) || currentWatchIntent(db) ||
-    subscription !== proof.subscription || (!allowLocalMembershipChange && membership !== proof.membership) ||
+    subscription !== proof.subscription || watch.generation !== proof.watch.generation ||
+    (!allowPending && proof.watch.drained && !watch.drained) ||
+    (membership !== proof.membership && !allowLocalMembershipChange && !extendsMembership) ||
     proof.schemaVersion !== db.prepare('PRAGMA schema_version').get().schema_version || pacing.paused(issuer.scope) ||
     (quorum?.members ?? (witness ? [witness] : [])).some(({ scope }) => pacing.paused(scope))) return false
   const state = quietDependencyState(db, config, proof)
