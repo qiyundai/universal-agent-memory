@@ -19,7 +19,8 @@ import { callPortablePublisher, openPortablePublisher } from './portable-trial-f
 const { values } = parseArgs({ options: { adapter: { type: 'string' }, bundle: { type: 'string', default: '.generated/build' },
   'expect-conservative': { type: 'boolean' }, 'expect-early-retry': { type: 'boolean' },
   'expect-slow-quorum': { type: 'boolean' }, 'expect-mixed-quorum-wait': { type: 'boolean' },
-  'expect-replacement-recheck': { type: 'boolean' }, 'concurrent-writer': { type: 'string' } } })
+  'expect-replacement-recheck': { type: 'boolean' }, 'expect-replacement-replay': { type: 'boolean' },
+  'concurrent-writer': { type: 'string' } } })
 const adapter = values.adapter ? resolve(values.adapter)
   : fileURLToPath(new URL('./portable-signed-interop-receiver.mjs', import.meta.url))
 const receiverSha256 = createHash('sha256').update(await readFile(adapter)).digest('hex')
@@ -28,11 +29,13 @@ const preEarlyFenceSha256 = 'ead0c3becf0283c80d8a2ddd17aa133b94cc2745181ff07a33d
 const preQuorumFastPathSha256 = 'f93f1922af286ff9a54e09c93c3db41be71a0d2bbca34acc830a7f310fe78f54'
 const preMixedQuorumSha256 = 'd38dea30e8e92f0bf57e7717b20c7b29eb50908ce4a8b0da3ae729a085595d85'
 const preReplacementReuseSha256 = 'cfeb9f74b198572d5743b371091c40072dbb80d82ee05808cab2e2b762f8c5e9'
+const preReplacementCommitSha256 = '78a59026583614ca56e1ea1cb67978fa2dcc04ef31496698ba8f8ae80839a334'
 if (values['expect-conservative']) assert.equal(receiverSha256, archivedSha256)
 if (values['expect-early-retry']) assert.equal(receiverSha256, preEarlyFenceSha256)
 if (values['expect-slow-quorum']) assert.equal(receiverSha256, preQuorumFastPathSha256)
 if (values['expect-mixed-quorum-wait']) assert.equal(receiverSha256, preMixedQuorumSha256)
 if (values['expect-replacement-recheck']) assert.equal(receiverSha256, preReplacementReuseSha256)
+if (values['expect-replacement-replay']) assert.equal(receiverSha256, preReplacementCommitSha256)
 const waitForSlowWitness = values['expect-slow-quorum'] || values['expect-early-retry'] || values['expect-conservative']
 const concurrentWriter = values['concurrent-writer'] ? resolve(values['concurrent-writer']) : adapter
 const writerSha256 = createHash('sha256').update(await readFile(concurrentWriter)).digest('hex')
@@ -672,8 +675,14 @@ try {
   if (testMixed && !values['expect-mixed-quorum-wait']) {
     evidence.replacementProofs = []
     const replacementIds = [stable.copy.id, replacementChild.copy.id]
-    for (const [revision, ancestors] of [[2, [stable.copy]], [3, [stable.copy, westTwo.copy]]]) {
+    const newAncestor = await derive(westTwo, 'replacement-west')
+    certifyReplacement(newAncestor)
+    let installedChild
+    for (const [revision, ancestors] of [[2, [stable.copy]], [3, [stable.copy, newAncestor.copy]]]) {
       const { copy, bundle, proof } = await publishChildRevision(revision, ancestors)
+      installedChild = { copy, bundle }
+      const beforeEnrollment = receiverJournal(file, [newAncestor.copy.id])
+      assert.deepEqual(beforeEnrollment.observed, [undefined])
       phase = revision === 2 ? 'replacement-same-lineage' : 'replacement-new-ancestor'
       const gate = holdProof('slow-witness')
       const trial = { firstNonces: new Map(), sent: new Set(), peersReady: Promise.withResolvers(), heldReplyReady: Promise.withResolvers() }
@@ -702,12 +711,17 @@ try {
         gate.release()
         await bounded(trial.heldReplyReady.promise, 'The original held witness did not respond after release')
         const requests = witnessChecks.filter(({ phase: stage }) => stage === phase)
-        const rechecks = requests.filter(({ rows }) => rows.some(({ record_id }) => record_id === west.copy.id))
+        const rechecks = requests.filter(({ rows }) => rows.some(({ record_id }) => record_id === newAncestor.copy.id))
         assert.equal(requests.length, historic || revision === 3 ? 8 : 4)
         assert.equal(rechecks.length, revision === 3 ? 4 : 0)
         if (revision === 3) {
-          const westRow = { record_id: west.copy.id, revision: 2, commitment: derivedCommitment(westTwo.proof), conflict: false }
-          for (const { rows } of rechecks) assert.deepEqual(rows.find(({ record_id }) => record_id === westRow.record_id), westRow)
+          const ancestorRow = { record_id: newAncestor.copy.id, revision: newAncestor.copy.revision,
+            commitment: derivedCommitment(newAncestor.proof), conflict: false }
+          for (const { rows } of rechecks) assert.deepEqual(rows.find(({ record_id }) => record_id === ancestorRow.record_id), ancestorRow)
+          const enrolled = receiverJournal(file, [newAncestor.copy.id])
+          assert.equal(enrolled.subscription, beforeEnrollment.subscription)
+          assert.notEqual(enrolled.membership, beforeEnrollment.membership)
+          assert.deepEqual(enrolled.observed, [newAncestor.copy.revision])
         }
         const installed = stored(file, replacementChild.copy.id)
         assert.deepEqual(installed.copy, { revision, ...bundle })
@@ -724,8 +738,85 @@ try {
       }
     }
     const beforeRace = stored(file, replacementChild.copy.id)
-    const currentAncestors = [stable.copy, westTwo.copy]
+    const currentAncestors = [stable.copy, newAncestor.copy]
+    const disjointStore = join(directory, 'replacement-disjoint.sqlite')
+    if (!values['expect-replacement-recheck']) {
+      for (const artifact of [installedChild, eastTwo]) {
+        assert.deepEqual(await invoke(artifact, 'import', adapter, disjointStore), exact(artifact.copy))
+      }
+    }
     const four = await publishChildRevision(4, currentAncestors)
+    if (!values['expect-replacement-recheck']) {
+      const beforeInstall = stored(disjointStore, four.copy.id).copy
+      assert.deepEqual(beforeInstall, { revision: 3, ...installedChild.bundle })
+      const beforePhase = 'replacement-disjoint-proof'
+      const afterPhase = 'replacement-disjoint-release'
+      const childPhase = (entry) => entry.phase === beforePhase || entry.phase === afterPhase
+      const witnessStart = witnessChecks.length
+      const publisherStart = proofReads.length
+      const provesChild = ({ rows }) => rows.some(({ record_id }) => record_id === four.copy.id)
+      phase = beforePhase
+      const installed = await whileStableHeld(stable, () => invoke(replacementChild, 'recall', adapter, disjointStore), async () => {
+        assert.deepEqual(pulls.filter(childPhase), [{ phase: beforePhase, id: four.copy.id, afterRevision: 3, revision: 4 }])
+        assert.equal(witnessChecks.slice(witnessStart).filter(provesChild).length, 4)
+        const roots = [four.copy.id, east.copy.id]
+        const initialJournal = receiverJournal(disjointStore, roots)
+        assert.deepEqual(initialJournal.observed, [4, 2])
+        let lastCursor = initialJournal.cursor
+        const eastInstalls = []
+        for (const revision of [3, 4]) {
+          phase = `east-disjoint-install-${revision}`
+          const markdown = `Independent East revision ${revision}.`
+          const change = await callPortablePublisher(publisher.worker, east.scope.owner, 'update_memory',
+            { record_id: east.note.id, expected_revision: revision - 1, patch: { markdown } })
+          assert.equal(change.revision, revision)
+          assert.deepEqual((await east.source.importRecords([east.note.id])).records.map(({ id, revision }) => [id, revision]), [[east.note.id, revision]])
+          const next = await derive(east, 'east', east.copy.id)
+          assert.equal(next.copy.revision, revision)
+          assert.equal(next.copy.markdown, markdown)
+          assert.equal(receipt(next.proof).revision, revision)
+          certifyReplacement(next)
+          assert.equal(stored(disjointStore, next.copy.id).copy.revision, revision - 1)
+          assert.deepEqual(await invoke(next, 'recall', adapter, disjointStore), exact(next.copy))
+          const durable = stored(disjointStore, next.copy.id)
+          assert.deepEqual(durable.copy, { revision, ...next.bundle })
+          assert.deepEqual(durable.members, Array.from({ length: 4 }, () =>
+            ({ revision, commitment: derivedCommitment(next.proof), conflict: 0 })))
+          assert.deepEqual(pulls.filter((entry) => entry.phase === phase), [{ phase, id: next.copy.id, afterRevision: revision - 1, revision }])
+          assert.deepEqual(stored(disjointStore, four.copy.id).copy, beforeInstall)
+          const settledJournal = receiverJournal(disjointStore, roots)
+          assert.equal(settledJournal.subscription, initialJournal.subscription)
+          assert.equal(settledJournal.membership, initialJournal.membership)
+          assert.equal(settledJournal.cursor, settledJournal.through)
+          assert.notEqual(settledJournal.cursor, lastCursor)
+          assert.deepEqual(settledJournal.observed, [4, revision])
+          lastCursor = settledJournal.cursor
+          eastInstalls.push(revision)
+        }
+        return eastInstalls
+      }, { releasePhase: afterPhase })
+      assert.deepEqual(installed.reply, exact(four.copy))
+      const admitted = stored(disjointStore, four.copy.id)
+      assert.deepEqual(admitted.copy, { revision: 4, ...four.bundle })
+      assert.equal(admitted.members.filter(({ revision, commitment, conflict }) =>
+        revision === 4 && commitment === derivedCommitment(four.proof) && conflict === 0).length, 3)
+      assert.deepEqual(installed.concurrentResult, [3, 4])
+      const childPulls = pulls.filter(childPhase)
+      const childWitnesses = witnessChecks.slice(witnessStart).filter(provesChild)
+      const childProofs = proofReads.slice(publisherStart).filter(({ scope }) => scope === 'stable' || scope === 'west')
+      const attempts = values['expect-replacement-replay'] ? 2 : 1
+      evidence.replacementConcurrentWrites = { installedRevision: 4, eastRevisionsWhileHeld: installed.concurrentResult,
+        bundles: childPulls.length, witnessChecks: childWitnesses.length, publisherChecks: childProofs.length }
+      assert.equal(childPulls.length, attempts)
+      assert.ok(childPulls.every(({ id, afterRevision, revision }) => id === four.copy.id && afterRevision === 3 && revision === 4))
+      assert.deepEqual(members.map((_, member) => childWitnesses.filter((entry) => entry.member === member).length), Array(4).fill(attempts))
+      assert.equal(childProofs.length, attempts * 2)
+      for (const { scope, proof } of [stable, westTwo]) {
+        const { record_id, revision } = receipt(proof)
+        assert.deepEqual(childProofs.filter((entry) => entry.scope === scope.name).map(({ rows }) => rows),
+          Array.from({ length: attempts }, () => [{ record_id, status: 'available', revision }]))
+      }
+    }
     phase = 'replacement-proof-held'
     const raced = await whileStableHeld(stable, () => recall(replacementChild), async () => {
       assert.deepEqual(pulls.filter(({ phase: stage }) => stage === phase), [{ phase, id: four.copy.id, afterRevision: 3, revision: 4 }])
@@ -794,12 +885,13 @@ try {
   assert.deepEqual(receipt(stableTwo.proof), { ...originalReceipt, revision: 2 })
   certifyReplacement(stableTwo)
   await install(stableTwo)
+  const archiveReplacement = mixedAlias ? await publishChildRevision(6, [stableTwo.copy, westTwo.copy]) : undefined
+  const savedReplacement = archiveReplacement && stored(file, replacementChild.copy.id).copy
   const copiesBeforeArchive = [stable, alias].map(({ copy }) => stored(file, copy.id))
   const issuerFile = sourceOptions(scopes[0]).file
   const journalBeforeArchive = journalHead(issuerFile)
   const pullsBeforeArchive = pulls.length
-  phase = 'archive-old-proof'
-  const negative = await whileStableHeld(stableTwo, recall, async () => {
+  async function archiveSource() {
     phase = 'archive-proof'
     const gate = holdProof('publisher', { beforeForward: true })
     const pending = recall(alias).then((reply) => ({ reply }), (error) => ({ error }))
@@ -827,12 +919,30 @@ try {
       gate.release()
       await pending
     }
+  }
+  phase = 'archive-old-proof'
+  const negative = await whileStableHeld(stableTwo, recall, async () => {
+    if (!archiveReplacement) return archiveSource()
+    phase = 'archive-held-replacement'
+    const replacement = await whileStableHeld(stableTwo, () => recall(replacementChild), async () => {
+      assert.deepEqual(pulls.slice(pullsBeforeArchive), [{ phase, id: replacementChild.copy.id,
+        afterRevision: savedReplacement.revision, revision: archiveReplacement.copy.revision }])
+      return archiveSource()
+    }, { releasePhase: 'archive-replacement-release' })
+    assert.deepEqual(replacement.reply.records, [])
+    assert.deepEqual(replacement.reply.unavailable, [replacementChild.copy.id])
+    assert.deepEqual(stored(file, replacementChild.copy.id).copy, savedReplacement)
+    const replacementPulls = pulls.slice(pullsBeforeArchive).map(({ revision }) => revision)
+    assert.deepEqual(replacementPulls, [archiveReplacement.copy.revision, null])
+    evidence.archivedReplacement = { candidateRevision: archiveReplacement.copy.revision,
+      savedRevision: savedReplacement.revision, source: replacement.concurrentResult, withheld: true, replacementPulls }
+    return replacement.concurrentResult
   }, { releasePhase: 'archive-release' })
   if (!values['expect-conservative'] || negative.reply.records.length === 0) {
     assert.deepEqual(negative.reply.records, [])
     assert.deepEqual(negative.reply.unavailable, [stable.copy.id])
   } else assert.deepEqual(negative.reply, exact(stableTwo.copy))
-  assert.equal(pulls.length, pullsBeforeArchive)
+  assert.equal(pulls.length, pullsBeforeArchive + (archiveReplacement ? 2 : 0))
   assert.equal(journalHead(issuerFile), journalBeforeArchive)
   assert.deepEqual([stable, alias].map(({ copy }) => stored(file, copy.id)), copiesBeforeArchive)
   evidence.unavailableReceipt = { heldSourceRevision: negative.captured[0].revision, publisherFloorBeforeRelease: negative.concurrentResult,
