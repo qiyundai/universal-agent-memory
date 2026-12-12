@@ -163,6 +163,8 @@ The standalone receiver checks upstream proofs outside SQLite write transactions
 
 An unchanged pull recall can finish during another copy's update when the receiver confirms its signed copy, associated issuer and witness observations, and publisher sources still agree. It saves the newest authenticated revision for each publisher endpoint, space, and source record. A correction learned through one copy can make another copy of the same source unavailable until the receiver verifies a current replacement. A publisher response that reports a source unavailable during verification can trigger a fresh check. Each returned copy still requires live verification. An older receiver's committed copy write triggers a conservative recheck when it shares the SQLite file with the newer receiver.
 
+The receiver checks these dependencies from the witness request through the final recall. It advances the issuer journal only from the cursor and membership used to request that page. If a concurrent recall already advanced the journal, the receiver continues from the saved cursor. An authenticated issuer response that reports a copy unavailable also triggers a fresh check for an overlapping recall of that copy.
+
 Use explicit issuer, witness and publisher HTTPS URLs. Publisher URLs must match the receipt authorities exactly. The receiver verifies TLS certificates and hostnames and refuses redirects. If your services use a private CA, supply its PEM file with `NODE_EXTRA_CA_CERTS` when starting the adapter process. [Node.js certificate configuration](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
 
 ## Verify repeated corrections
