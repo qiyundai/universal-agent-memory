@@ -855,6 +855,14 @@ export class PortableReceiver {
     return this.#serial(() => this.#derivations.adoptWitnessHandoff(issuer, predecessor, handoff))
   }
 
+  stageWitnessHandoff(issuer, predecessor, page) {
+    return this.#serial(() => this.#derivations.stageWitnessHandoff(issuer, predecessor, page))
+  }
+
+  discardWitnessHandoff(issuer, predecessor, page) {
+    return this.#serial(() => this.#derivations.discardWitnessHandoff(issuer, predecessor, page))
+  }
+
   snapshot() {
     return this.#serial(() => this.#database((db) => {
       const hidden = new Set(db.prepare('SELECT id FROM receiver_hidden UNION SELECT id FROM receiver_pending').all().map(({ id }) => id))

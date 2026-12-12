@@ -32,6 +32,8 @@ jobs:
         run: node scripts/portable-signed-interop-trial.mjs --witness-agreement
       - name: Verify a signed handoff between witness rosters
         run: node scripts/portable-witness-handoff-trial.mjs
+      - name: Verify a batched handoff between witness rosters
+        run: node scripts/portable-witness-handoff-trial.mjs --staged
       - name: Verify retrieval against the previous stable release
         shell: bash
         env:

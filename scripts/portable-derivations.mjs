@@ -684,6 +684,14 @@ export class PortableDerivations {
     return this.issuerSync.adoptWitnessHandoff(issuer, predecessor, handoff)
   }
 
+  stageWitnessHandoff(issuer, predecessor, page) {
+    return this.issuerSync.stageWitnessHandoff(issuer, predecessor, page)
+  }
+
+  discardWitnessHandoff(issuer, predecessor, page) {
+    return this.issuerSync.discardWitnessHandoff(issuer, predecessor, page)
+  }
+
   readExportChanges(options, authorization) {
     return this.write((db) => readIssuerChanges(db, options, authorization))
   }

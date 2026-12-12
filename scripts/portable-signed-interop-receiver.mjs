@@ -20,6 +20,14 @@ const checkpointFields = ['version', 'issuer', 'issuer_key', 'records']
 const committedCheckpointRecordFields = [...witnessRecordFields, 'commitment']
 const handoffFields = ['version', 'issuer', 'issuer_key', 'from_epoch', 'to_epoch', 'from_policy', 'to_policy', 'snapshot']
 const maxHandoffMembers = 16
+const maxHandoffCheckpoints = 1024
+const maxStagedBytes = 32 * 1024 * 1024
+const maxStageBatchBytes = 1024 * 1024
+const handoffInputs = new Map([
+  ['stage_witness_handoff', ['checkpoints']],
+  ['discard_witness_handoff', []],
+  ['adopt_witness_handoff', ['checkpoints', 'retirement', 'installation']],
+])
 
 const schema = `
   CREATE TABLE IF NOT EXISTS authority (slot INTEGER PRIMARY KEY, binding TEXT NOT NULL) STRICT;
@@ -37,15 +45,21 @@ const schema = `
   CREATE TABLE IF NOT EXISTS scope (
     slot INTEGER PRIMARY KEY, subscription TEXT NOT NULL, membership TEXT, cursor TEXT, through TEXT, pending INTEGER NOT NULL
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS witness_handoff_pending (slot INTEGER PRIMARY KEY, payload TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS witness_handoff_activation (slot INTEGER PRIMARY KEY, payload TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS witness_handoff_checkpoints (digest TEXT PRIMARY KEY, encoded_bytes INTEGER NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS witness_handoff_rows (
+    id TEXT PRIMARY KEY, revision INTEGER NOT NULL, commitment TEXT, conflict INTEGER NOT NULL CHECK(conflict IN (0, 1))
+  ) STRICT, WITHOUT ROWID;
 `
 
 const conflictingCommitments = `previous.conflict OR excluded.conflict OR
   (previous.commitment IS NOT NULL AND excluded.commitment IS NOT NULL AND previous.commitment <> excluded.commitment)`
 
-function mergeWitnessRows(table, identity) {
+function mergeWitnessRows(table, identity, source) {
   const keys = identity.join(', ')
   const parameters = identity.map(() => '?').join(', ')
-  return `INSERT INTO ${table} AS previous (${keys}, revision, commitment, conflict) VALUES (${parameters}, ?, ?, ?)
+  return `INSERT INTO ${table} AS previous (${keys}, revision, commitment, conflict) ${source ?? `VALUES (${parameters}, ?, ?, ?)`}
   ON CONFLICT(${keys}) DO UPDATE SET revision = excluded.revision,
     commitment = CASE
       WHEN excluded.revision > previous.revision THEN excluded.commitment
@@ -56,6 +70,10 @@ function mergeWitnessRows(table, identity) {
       ELSE (${conflictingCommitments}) END
   WHERE excluded.revision >= previous.revision`
 }
+
+const clearHandoff = `DELETE FROM witness_handoff_rows;
+  DELETE FROM witness_handoff_checkpoints;
+  DELETE FROM witness_handoff_pending;`
 
 class ResetScope extends Error {}
 
@@ -201,7 +219,7 @@ function checkpointRows(envelope, issuer) {
 }
 
 function checkpointSnapshot(envelopes, issuer) {
-  requireValue(Array.isArray(envelopes) && envelopes.length <= 1024)
+  requireValue(Array.isArray(envelopes) && envelopes.length <= maxHandoffCheckpoints)
   const rows = new Map()
   for (const envelope of envelopes) {
     for (const { record_id, revision, commitment = null } of checkpointRows(envelope, issuer)) {
@@ -216,9 +234,18 @@ function checkpointSnapshot(envelopes, issuer) {
   }
   const records = [...rows.values()].map((row) => ({ key: Buffer.from(row.record_id, 'utf8'), row }))
     .sort((left, right) => Buffer.compare(left.key, right.key)).map(({ row }) => row)
-  const body = { issuer: issuer.name, issuer_key: issuer.fingerprint, records }
-  const digest = createHash('sha256').update('uam-witness-snapshot-v1.').update(JSON.stringify(body)).digest('hex')
-  return { records, digest }
+  return { records, digest: snapshotDigest(records, issuer) }
+}
+
+function snapshotDigest(records, issuer) {
+  const header = JSON.stringify({ issuer: issuer.name, issuer_key: issuer.fingerprint })
+  const hash = createHash('sha256').update(`uam-witness-snapshot-v1.${header.slice(0, -1)},"records":[`)
+  let separator = ''
+  for (const { record_id, revision, commitment, conflict } of records) {
+    hash.update(separator + JSON.stringify({ record_id, revision, commitment, conflict: Boolean(conflict) }))
+    separator = ','
+  }
+  return hash.update(']}').digest('hex')
 }
 
 function handoffQuorum(proofs, roster, payload, role) {
@@ -240,21 +267,21 @@ function handoffQuorum(proofs, roster, payload, role) {
   return verified.size >= roster.minimum
 }
 
-function verifiedHandoff(value, successor, issuer) {
+function configuredHandoff(value, successor, issuer, operation) {
   requireValue(successor?.epoch > 0)
-  const { predecessor, transition, checkpoints, retirement, installation } =
-    fields(value, ['predecessor', 'transition', 'checkpoints', 'retirement', 'installation'])
+  const adopting = operation === 'adopt_witness_handoff'
+  const staged = adopting && value?.staged === true
+  const inputs = staged ? ['staged', 'retirement', 'installation'] : handoffInputs.get(operation)
+  const { predecessor, transition, checkpoints, retirement, installation } = fields(value, ['predecessor', 'transition', ...inputs])
   const from = configuredPredecessor(predecessor, issuer)
   const handoff = fields(transition, handoffFields)
   requireValue(handoff.version === 1 && handoff.issuer === issuer.name && handoff.issuer_key === issuer.fingerprint &&
     validEpoch(handoff.from_epoch) && validEpoch(handoff.to_epoch) && handoff.from_epoch === from.epoch &&
     handoff.to_epoch === successor.epoch && successor.epoch === from.epoch + 1 && handoff.from_policy === from.digest &&
-    handoff.to_policy === successor.digest && from.digest !== successor.digest)
-  const snapshot = checkpointSnapshot(checkpoints, issuer)
-  requireValue(handoff.snapshot === snapshot.digest)
+    handoff.to_policy === successor.digest && from.digest !== successor.digest && isCommitment(handoff.snapshot))
   const payload = Buffer.from(JSON.stringify(handoff), 'utf8').toString('base64url')
-  requireValue(handoffQuorum(retirement, from, payload, 'retired') && handoffQuorum(installation, successor, payload, 'installed'))
-  return { previousBinding: from.binding, records: snapshot.records }
+  if (adopting) requireValue(handoffQuorum(retirement, from, payload, 'retired') && handoffQuorum(installation, successor, payload, 'installed'))
+  return { previousBinding: from.binding, payload, digest: handoff.snapshot, checkpoints, staged }
 }
 
 function signedRecord(value, issuer, secrets) {
@@ -654,17 +681,79 @@ async function scratchFile(value) {
   return file
 }
 
-function pinWitnessPolicy(db, binding, epoch, handoff) {
+function stageHandoff(db, pinned, handoff, issuer, pending) {
+  requireValue(pinned === undefined || pinned === handoff.previousBinding)
+  requireValue(pending === undefined || pending === handoff.payload)
+  requireValue(Array.isArray(handoff.checkpoints))
+  const { count, bytes } = db.prepare('SELECT count(*) AS count, coalesce(sum(encoded_bytes), 0) AS bytes FROM witness_handoff_checkpoints').get()
+  let checkpointCount = count
+  let totalBytes = bytes
+  let batchBytes = 0
+  const seen = db.prepare('SELECT 1 FROM witness_handoff_checkpoints WHERE digest = ?')
+  const rememberCheckpoint = db.prepare('INSERT INTO witness_handoff_checkpoints VALUES (?, ?)')
+  const mergeRows = db.prepare(mergeWitnessRows('witness_handoff_rows', ['id']))
+  db.prepare('INSERT OR IGNORE INTO witness_handoff_pending VALUES (1, ?)').run(handoff.payload)
+  for (const envelope of handoff.checkpoints) {
+    const { payload } = fields(envelope, ['payload', 'signature'])
+    requireValue(typeof payload === 'string')
+    batchBytes += payload.length
+    requireValue(batchBytes <= maxStageBatchBytes)
+    const records = checkpointRows(envelope, issuer)
+    const digest = createHash('sha256').update(payload, 'ascii').digest('hex')
+    if (seen.get(digest)) continue
+    checkpointCount++
+    totalBytes += payload.length
+    requireValue(checkpointCount <= maxHandoffCheckpoints && totalBytes <= maxStagedBytes)
+    rememberCheckpoint.run(digest, payload.length)
+    for (const { record_id, revision, commitment = null } of records) mergeRows.run(record_id, revision, commitment, 0)
+  }
+}
+
+function transferStagedHandoff(db, handoff, issuer, pending) {
+  requireValue(pending === handoff.payload)
+  const rows = db.prepare('SELECT id AS record_id, revision, commitment, conflict FROM witness_handoff_rows ORDER BY id COLLATE BINARY')
+  requireValue(snapshotDigest(rows.iterate(), issuer) === handoff.digest)
+  db.exec(mergeWitnessRows('witness_observed', ['id'], 'SELECT id, revision, commitment, conflict FROM witness_handoff_rows WHERE true'))
+  db.exec(`INSERT INTO observed (id, revision) SELECT id, revision FROM witness_handoff_rows WHERE true
+    ON CONFLICT(id) DO UPDATE SET revision = max(revision, excluded.revision)`)
+}
+
+function adoptHandoff(db, binding, pinned, handoff, issuer, pending) {
+  requireValue(pinned === undefined || pinned === handoff.previousBinding || pinned === binding)
+  const snapshot = handoff.staged ? undefined : checkpointSnapshot(handoff.checkpoints, issuer)
+  requireValue(!snapshot || snapshot.digest === handoff.digest)
+  if (pinned === binding) {
+    const receipt = db.prepare('SELECT payload FROM witness_handoff_activation WHERE slot = 1').get()
+    requireValue(!receipt || receipt.payload === handoff.payload)
+    return
+  }
+  if (handoff.staged) {
+    transferStagedHandoff(db, handoff, issuer, pending)
+  } else {
+    const write = db.prepare(mergeWitnessRows('witness_observed', ['id']))
+    for (const row of snapshot.records) write.run(row.record_id, row.revision, row.commitment, Number(row.conflict))
+    remember(db, snapshot.records)
+  }
+  db.prepare('INSERT INTO witness_authority VALUES (1, ?) ON CONFLICT(slot) DO UPDATE SET binding = excluded.binding').run(binding)
+  db.prepare('INSERT INTO witness_handoff_activation VALUES (1, ?) ON CONFLICT(slot) DO UPDATE SET payload = excluded.payload').run(handoff.payload)
+  db.exec(clearHandoff)
+}
+
+function runHandoff(db, operation, binding, handoff, issuer) {
   const pinned = db.prepare('SELECT binding FROM witness_authority WHERE slot = 1').get()?.binding
-  if (handoff) {
-    requireValue(pinned === undefined || pinned === handoff.previousBinding || pinned === binding)
-    if (pinned !== binding) {
-      const write = db.prepare(mergeWitnessRows('witness_observed', ['id']))
-      for (const row of handoff.records) write.run(row.record_id, row.revision, row.commitment, Number(row.conflict))
-      remember(db, handoff.records)
-      db.prepare('INSERT INTO witness_authority VALUES (1, ?) ON CONFLICT(slot) DO UPDATE SET binding = excluded.binding').run(binding)
-    }
-  } else if (pinned === undefined && binding !== undefined) {
+  const pending = db.prepare('SELECT payload FROM witness_handoff_pending WHERE slot = 1').get()?.payload
+  if (operation === 'stage_witness_handoff') stageHandoff(db, pinned, handoff, issuer, pending)
+  else if (operation === 'adopt_witness_handoff') adoptHandoff(db, binding, pinned, handoff, issuer, pending)
+  else if (pending !== undefined) {
+    requireValue(pending === handoff.payload)
+    db.exec(clearHandoff)
+  }
+  return { records: [], complete: true }
+}
+
+function pinWitnessPolicy(db, binding, epoch) {
+  const pinned = db.prepare('SELECT binding FROM witness_authority WHERE slot = 1').get()?.binding
+  if (pinned === undefined && binding !== undefined) {
     requireValue(epoch === undefined || epoch === 0)
     db.prepare('INSERT INTO witness_authority VALUES (1, ?)').run(binding)
   } else {
@@ -673,7 +762,8 @@ function pinWitnessPolicy(db, binding, epoch, handoff) {
 }
 
 async function execute(input, ids, secrets) {
-  requireValue(input.api_version === 1 && ['import', 'recall', 'adopt_witness_handoff'].includes(input.operation))
+  const handoffOperation = handoffInputs.has(input.operation)
+  requireValue(input.api_version === 1 && (handoffOperation || ['import', 'recall'].includes(input.operation)))
   requireValue(process.env.NODE_USE_ENV_PROXY !== '1' && !process.execArgv.includes('--use-env-proxy') &&
     !/(?:^|[\s"])--use-env-proxy(?:[\s"=]|$)/u.test(process.env.NODE_OPTIONS ?? ''))
   const issuer = { ...configuredIssuer(input.issuer), secrets }
@@ -683,9 +773,8 @@ async function execute(input, ids, secrets) {
   const witnessBinding = quorum?.binding ?? witness?.binding
   requireValue(!witness || witness.fingerprint !== issuer.fingerprint)
   requireValue(avoidsSecrets(issuer.binding, secrets) && avoidsSecrets(witnessBinding, secrets))
-  const adopting = input.operation === 'adopt_witness_handoff'
-  requireValue(adopting ? input.record_ids.length === 0 : input.witness_handoff === undefined)
-  const handoff = adopting ? verifiedHandoff(input.witness_handoff, quorum, issuer) : undefined
+  requireValue(handoffOperation ? input.record_ids.length === 0 : input.witness_handoff === undefined)
+  const handoff = handoffOperation ? configuredHandoff(input.witness_handoff, quorum, issuer, input.operation) : undefined
   const publishers = configuredPublishers(input.publishers)
   const file = await scratchFile(input.file)
   const config = { input, issuer, witness, quorum, publishers, ids, secrets, publisherHeads: new Map(),
@@ -697,13 +786,18 @@ async function execute(input, ids, secrets) {
       db.exec(schema)
       db.prepare('INSERT OR IGNORE INTO authority VALUES (1, ?)').run(issuer.binding)
       requireValue(db.prepare('SELECT binding FROM authority WHERE slot = 1').get().binding === issuer.binding)
-      pinWitnessPolicy(db, witnessBinding, quorum?.epoch, handoff)
+      if (handoff) {
+        const result = runHandoff(db, input.operation, witnessBinding, handoff, issuer)
+        db.exec('COMMIT')
+        return result
+      }
+      pinWitnessPolicy(db, witnessBinding, quorum?.epoch)
       if (witness && !db.prepare("SELECT 1 FROM pragma_table_info('witness_observed') WHERE name = 'commitment'").get()) {
         db.exec(`ALTER TABLE witness_observed ADD COLUMN commitment TEXT;
           ALTER TABLE witness_observed ADD COLUMN conflict INTEGER NOT NULL DEFAULT 0 CHECK(conflict IN (0, 1))`)
       }
       db.prepare('INSERT OR IGNORE INTO scope VALUES (1, ?, NULL, NULL, NULL, 0)').run(randomUUID())
-      const result = handoff ? { records: [], complete: true } : await scopedOperation(db, config)
+      const result = await scopedOperation(db, config)
       db.exec('COMMIT')
       return result
     } catch (error) {

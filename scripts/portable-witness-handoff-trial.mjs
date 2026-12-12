@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict'
-import { generateKeyPairSync } from 'node:crypto'
+import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { copyFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { makeFixture } from './fixture.mjs'
-import { inspectDerived, issuerFingerprint } from './portable-attestations.mjs'
+import { inspectDerived, issuerFingerprint, markdownDigest } from './portable-attestations.mjs'
 import { portableAgentClients, runPortableAgent } from './portable-live-clients.mjs'
 import { PortableReceiver } from './portable-receiver.mjs'
-import { signRevisionWitness, verifyRevisionWitness } from './portable-revision-proof.mjs'
+import { signRevisionCheckpoint, signRevisionWitness, verifyRevisionWitness } from './portable-revision-proof.mjs'
 import { PortableRevisionWitness } from './portable-revision-witness.mjs'
 import { openRevisionWitnessEndpoint, openSignedIssuerEndpoint } from './portable-signed-trial-fixture.mjs'
 import { runTrialAdapter } from './portable-trial-adapter.mjs'
@@ -20,7 +20,7 @@ import { buildWitnessSnapshot } from './portable-witness-snapshot.mjs'
 
 const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.generated/build' },
   'adapter-command': { type: 'string' }, 'adapter-arg': { type: 'string', multiple: true },
-  'live-agent': { type: 'string' }, 'codex-home': { type: 'string' } } })
+  'live-agent': { type: 'string' }, 'codex-home': { type: 'string' }, staged: { type: 'boolean' } } })
 assert.ok(values['adapter-command'] || !values['adapter-arg'], 'Use --adapter-command with --adapter-arg.')
 const client = values['live-agent']
 assert.ok(!client || portableAgentClients.includes(client), 'Select codex or claude with --live-agent.')
@@ -63,12 +63,13 @@ const connect = (file, client) => ({ file: join(directory, file), endpoint: publ
 const origin = new PortableReceiver(connect('origin.sqlite', 'codex'))
 let originChecks = 0
 let pause
-const check = async (ids) => {
+const check = async (ids, { signal } = {}) => {
   originChecks++
   const rows = await origin.checkDerivedExports(ids)
   if (pause) {
     const held = pause
     pause = undefined
+    held.signal = signal
     held.entered.resolve()
     await held.release.promise
   }
@@ -106,6 +107,54 @@ async function wirePolicy(epoch, workers) {
   return { members, max_faults: 1, epoch }
 }
 
+function handoffSnapshot(checkpoints) {
+  const state = buildWitnessSnapshot(checkpoints, signing)
+  const transition = makeWitnessHandoff({ issuer, issuer_key: issuerKey,
+    from_epoch: from.epoch, from_policy: from.digest, to_policy: to.digest, snapshot: state.digest })
+  return { transition, checkpoints }
+}
+
+function signedCheckpoint(records) {
+  return signRevisionCheckpoint({ issuer, records }, signing.privateKey)
+}
+
+function stagedSnapshot(confirmed) {
+  const rows = Array.from({ length: 20_000 }, (_, index) => ({
+    record_id: `staged-origin-${String(index).padStart(6, '0')}`, revision: (index % 7) + 1,
+    commitment: markdownDigest(`Synthetic staged origin ${index}`),
+  }))
+  const conflict = { record_id: 'staged-conflict', revision: 4, commitment: markdownDigest('Staged branch A') }
+  const opposing = { ...conflict, commitment: markdownDigest('Staged branch B') }
+  const competing = [signedCheckpoint([conflict]), signedCheckpoint([opposing])]
+  const checkpoints = [confirmed.checkpoint, competing[0]]
+  for (let offset = 0; offset < rows.length; offset += 100) checkpoints.push(signedCheckpoint(rows.slice(offset, offset + 100)))
+  checkpoints.push(competing[1])
+  const pages = []
+  for (let offset = 0; offset < checkpoints.length; offset += 32) pages.push(checkpoints.slice(offset, offset + 32))
+  const encodedBytes = (page) => page.reduce((sum, { payload }) => sum + payload.length, 0)
+  const largestPageBytes = Math.max(...pages.map((page) => Buffer.byteLength(JSON.stringify({ checkpoints: page }))))
+  const aggregateEncodedBytes = encodedBytes(checkpoints)
+  const oversized = pages.slice(0, 2).flat()
+  const oversizedPageBytes = encodedBytes(oversized)
+  assert.ok(largestPageBytes < 1024 * 1024 && aggregateEncodedBytes > 2 * 1024 * 1024)
+  assert.ok(oversizedPageBytes > 1024 * 1024 && Buffer.byteLength(JSON.stringify({ checkpoints: oversized })) < 2 * 1024 * 1024 - 16_384)
+  const expected = [rows[0], rows.at(-1)].map((row) => ({ ...row, conflict: false }))
+  expected.push({ ...conflict, commitment: null, conflict: true })
+  const corrected = { ...conflict, revision: 5, commitment: markdownDigest('Staged conflict resolved') }
+  const { transition } = handoffSnapshot(checkpoints)
+  return { transition, staged: true, pages, oversized, competing, expected, corrected,
+    metrics: { records: rows.length + 2, checkpoints: checkpoints.length, pages: pages.length,
+      largestPageBytes, aggregateEncodedBytes, oversizedPageBytes } }
+}
+
+function attestStagedRows(witness, expected) {
+  const reply = witness.check({ issuer, issuer_key: issuerKey, epoch: to.epoch, policy: to.digest,
+    nonce: randomBytes(16).toString('hex'), record_ids: expected.map(({ record_id }) => record_id) })
+  const proof = verifyRevisionWitness(reply, keys[4].publicKey)
+  assert.equal(proof.version, 3)
+  assert.deepEqual(proof.records, expected)
+}
+
 let inFlight
 let unpause
 const evidence = { passed: false, scope: 'disposable publisher and local witness stores',
@@ -141,7 +190,7 @@ try {
     file: join(directory, file), issuer: { name: issuer, endpoint: service.endpoint, bearer: service.token,
       public_key: publicKey(signing.publicKey) },
     publishers: [{ endpoint: publisher.endpoint, space_id: fixture.space, bearer: fixture.clients.claude.token }],
-    revision_witnesses, operation, record_ids: operation === 'adopt_witness_handoff' ? [] : [target], ...details,
+    revision_witnesses, operation, record_ids: operation.endsWith('_witness_handoff') ? [] : [target], ...details,
   })
   const oldWire = await wirePolicy(0, oldWorkers)
   const importWire = (file, current, { bundle, record }) => invoke(file, current, 'import', { bundle }).then((output) => {
@@ -162,42 +211,95 @@ try {
   falseOldVote = false
   await copyFile(join(directory, 'active.sqlite'), join(directory, 'copied.sqlite'))
 
+  const staged = values.staged ? stagedSnapshot(confirmed) : undefined
+  const handoff = staged ? { transition: staged.transition, staged: true } : handoffSnapshot([confirmed.checkpoint])
+  const newWorkers = new Map(newSlots.map((index) => [index, witness(index, successor)]))
+  const newWire = await wirePolicy(1, newWorkers)
+  const activeWorkers = new Map([0, 1, 4].map((index) => [index, newWorkers.get(index)]))
+  const next = receiver('active.sqlite', successor, newSlots, newWorkers)
+  const copied = receiver('copied.sqlite', successor, newSlots, newWorkers)
+  const fresh = receiver('fresh.sqlite', successor, newSlots, newWorkers)
+  const epochless = receiver('epochless.sqlite', successor, newSlots, newWorkers, true)
+  const predecessorWire = { ...oldWire, members: oldWire.members.map(({ public_key }) => ({ public_key })) }
+  const independent = ['independent.sqlite', 'independent-fresh.sqlite']
+  const independentCopy = 'independent-copied.sqlite'
+  const stageWire = (file, operation, details, complete = true) => invoke(file, newWire, operation,
+    { witness_handoff: { predecessor: predecessorWire, transition: handoff.transition, ...details } }).then((output) => {
+    assert.deepEqual(output, { records: [], unavailable: [], complete })
+  })
+  const stageReceived = (recipient, checkpoints) => recipient.stageWitnessHandoff(issuer, predecessor, { transition: handoff.transition, checkpoints })
+
+  if (staged) {
+    const { transition, pages, oversized, competing } = staged
+    const [withheld, ...remaining] = pages
+    await copyFile(join(directory, independent[0]), join(directory, independentCopy))
+    const previouslyUnpinned = 'independent-unpinned.sqlite'
+    await importWire(previouslyUnpinned, undefined, confirmed)
+    independent.push(previouslyUnpinned)
+    for (const worker of oldWorkers.values()) for (const item of competing) worker.accept(item)
+    const firstWorker = oldWorkers.get(0)
+    assert.throws(() => firstWorker.stageHandoff(issuer, transition, oversized), /page|large|limit/u)
+    await stageWire(independent[0], 'stage_witness_handoff', { checkpoints: oversized }, false)
+    for (const page of remaining.toReversed()) assert.equal(firstWorker.stageHandoff(issuer, transition, page), page.length)
+    assert.equal(firstWorker.stageHandoff(issuer, transition, remaining[0]), 0)
+    assert.throws(() => firstWorker.retire(issuer, successor, handoff), /snapshot/u)
+    assert.deepEqual((await old.recall([saved.id])).records, [saved], 'Missing staged data retired the old witnesses.')
+    assert.deepEqual(await invoke(independent[0], oldWire, 'recall'), { records: [confirmed.record], unavailable: [], complete: true })
+    assert.equal(firstWorker.stageHandoff(issuer, transition, withheld), withheld.length)
+    const replacement = newWorkers.get(4)
+    assert.equal(replacement.stageHandoff(issuer, transition, withheld), withheld.length)
+    assert.equal(replacement.discardHandoff(issuer, transition), true)
+    for (const worker of [oldWorkers.get(1), oldWorkers.get(2), replacement]) {
+      for (const page of pages.toReversed()) assert.equal(worker.stageHandoff(issuer, transition, page), page.length)
+    }
+    assert.equal(await stageReceived(fresh, withheld), withheld.length)
+    assert.equal(await fresh.discardWitnessHandoff(issuer, predecessor, { transition }), true)
+    await stageWire(independent[1], 'stage_witness_handoff', { checkpoints: withheld })
+    await stageWire(independent[1], 'discard_witness_handoff', {})
+    for (const page of pages.toReversed()) {
+      for (const recipient of [next, fresh, epochless]) assert.equal(await stageReceived(recipient, page), page.length)
+      await Promise.all(independent.map((file) => stageWire(file, 'stage_witness_handoff', { checkpoints: page })))
+      if (page === withheld) continue
+      assert.equal(await stageReceived(copied, page), page.length)
+      await stageWire(independentCopy, 'stage_witness_handoff', { checkpoints: page })
+    }
+    assert.equal(await stageReceived(next, withheld), 0)
+    await stageWire(independent[0], 'stage_witness_handoff', { checkpoints: withheld })
+    independent.push(independentCopy)
+  }
+
   const held = { entered: Promise.withResolvers(), release: Promise.withResolvers() }
   pause = held
   unpause = held.release.resolve
   inFlight = old.recall([saved.id])
   await Promise.race([held.entered.promise, inFlight.then(() => assert.fail('The old read did not reach the live issuer.'))])
+  const heldAt = performance.now()
 
-  const snapshot = (checkpoint) => {
-    const checkpoints = [checkpoint]
-    const state = buildWitnessSnapshot(checkpoints, signing)
-    return { checkpoints, transition: makeWitnessHandoff({ issuer, issuer_key: issuerKey,
-      from_epoch: from.epoch, from_policy: from.digest, to_policy: to.digest, snapshot: state.digest }) }
-  }
-  assert.throws(() => oldWorkers.get(0).retire(issuer, successor, snapshot(first.checkpoint)), /lose witnessed/u)
-  const handoff = snapshot(confirmed.checkpoint)
+  assert.throws(() => oldWorkers.get(0).retire(issuer, successor, handoffSnapshot([first.checkpoint])), /lose witnessed/u)
   handoff.retirement = [0, 1, 2].map((index) => oldWorkers.get(index).retire(issuer, successor, handoff))
-  const newWorkers = new Map(newSlots.map((index) => [index, witness(index, successor)]))
-  const newWire = await wirePolicy(1, newWorkers)
-  const activeWorkers = new Map([0, 1, 4].map((index) => [index, newWorkers.get(index)]))
   handoff.installation = [...activeWorkers.values()].map((worker) => worker.install(issuer, predecessor, handoff))
 
-  const next = receiver('active.sqlite', successor, newSlots, newWorkers)
   await assert.rejects(next.adoptWitnessHandoff(issuer, predecessor, { ...handoff, installation: handoff.installation.slice(0, 2) }), /distinct witness/u)
   assert.equal(await next.adoptWitnessHandoff(issuer, predecessor, handoff), true)
-  assert.equal(await next.adoptWitnessHandoff(issuer, predecessor, handoff), false)
   unpause()
   assert.deepEqual((await inFlight).records, [], 'An in-flight old proof crossed the receiver cutover.')
+  assert.equal(held.signal?.aborted, false, 'The issuer request timed out before the cutover could fence it.')
+  const oldReadHeldMs = Math.round(performance.now() - heldAt)
+  assert.equal(await next.adoptWitnessHandoff(issuer, predecessor, handoff), false)
 
   const copiedOld = receiver('copied.sqlite', predecessor, oldSlots, oldWorkers)
   assert.deepEqual((await copiedOld.recall([saved.id])).records, [], 'A copied pre-cutover store served an old proof.')
-  const copied = receiver('copied.sqlite', successor, newSlots, newWorkers)
   assert.deepEqual((await copied.recall([saved.id])).records, [], 'Changing configuration silently migrated a copied store.')
+  if (staged) {
+    await assert.rejects(copied.adoptWitnessHandoff(issuer, predecessor, handoff), /snapshot/u)
+    assert.deepEqual((await copied.recall([saved.id])).records, [])
+    assert.equal(await stageReceived(copied, staged.pages[0]), staged.pages[0].length)
+    attestStagedRows(newWorkers.get(4), staged.expected)
+  }
   assert.equal(await copied.adoptWitnessHandoff(issuer, predecessor, handoff), true)
   assert.deepEqual((await copied.recall([saved.id])).records, [saved])
   assert.deepEqual((await next.recall([saved.id])).records, [saved])
 
-  const fresh = receiver('fresh.sqlite', successor, newSlots, newWorkers)
   await assert.rejects(fresh.importDerived(confirmed.bundle), /unavailable/u)
   assert.equal(await fresh.adoptWitnessHandoff(issuer, predecessor, handoff), true)
   const beforeStale = originChecks
@@ -210,30 +312,46 @@ try {
   assert.deepEqual(beforeHandoff.records, [])
   const swapped = await invoke('independent.sqlite', newWire, 'recall')
   assert.deepEqual(swapped, { records: [], unavailable: [target], complete: false })
-  const transfer = { ...handoff, predecessor: { ...oldWire, members: oldWire.members.map(({ public_key }) => ({ public_key })) } }
-  for (const file of ['independent.sqlite', 'independent-fresh.sqlite']) {
+  const transfer = { ...handoff, predecessor: predecessorWire }
+  for (const file of independent) {
     const bad = await invoke(file, newWire, 'adopt_witness_handoff',
       { witness_handoff: { ...transfer, retirement: transfer.retirement.slice(0, 2) } })
     assert.deepEqual(bad, { records: [], unavailable: [], complete: false })
+    if (staged && file === independentCopy) {
+      await stageWire(file, 'adopt_witness_handoff', transfer, false)
+      assert.deepEqual(await invoke(file, newWire, 'recall'), { records: [], unavailable: [target], complete: false })
+      await stageWire(file, 'stage_witness_handoff', { checkpoints: staged.pages[0] })
+    }
     const adopted = await invoke(file, newWire, 'adopt_witness_handoff', { witness_handoff: transfer })
     assert.deepEqual(adopted, { records: [], unavailable: [], complete: true })
+    if (staged && file !== independent[1]) {
+      assert.deepEqual(await invoke(file, newWire, 'recall'), { records: [confirmed.record], unavailable: [], complete: true })
+    }
   }
   const stale = await invoke('independent-fresh.sqlite', newWire, 'import', { bundle: first.bundle })
   assert.deepEqual(stale.records, [])
   await importWire('independent-fresh.sqlite', newWire, confirmed)
 
-  const epochless = receiver('epochless.sqlite', successor, newSlots, newWorkers, true)
   assert.equal(await epochless.adoptWitnessHandoff(issuer, predecessor, handoff), true)
   await assert.rejects(epochless.importDerived(confirmed.bundle), /unavailable/u)
 
   const corrected = await publish(2, activeWorkers)
+  if (staged) {
+    const checkpoint = signedCheckpoint([staged.corrected])
+    for (const worker of activeWorkers.values()) worker.accept(checkpoint)
+    attestStagedRows(newWorkers.get(4), [...staged.expected.slice(0, 2), { ...staged.corrected, conflict: false }])
+    evidence.staging = { ...staged.metrics, omittedPageRejected: { retirement: true, nativeAdoption: true, independentAdoption: true },
+      oversizedPageRejected: true, reverseOrderAndReplay: true, discardAndRestart: true, independentCopiedStoreMigrated: true,
+      previouslyUnpinnedStoreAdopted: true, crossPageConflictCarriedAndCorrected: true, oldReadHeldMs,
+      sourceRevisions: [first.record.revision, confirmed.record.revision, corrected.record.revision] }
+  }
   assert.deepEqual((await copied.recall([saved.id])).records, [])
   for (const current of [next, copied, fresh]) {
     const copy = await current.importDerived(corrected.bundle)
     assert.equal(copy.markdown, corrected.record.markdown)
     assert.deepEqual((await current.recall([copy.id])).records, [copy])
   }
-  for (const file of ['independent.sqlite', 'independent-fresh.sqlite']) {
+  for (const file of independent) {
     await importWire(file, newWire, corrected)
     assert.deepEqual(await invoke(file, newWire, 'recall'), { records: [corrected.record], unavailable: [], complete: true })
   }

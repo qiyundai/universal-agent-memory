@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { verifyDerived } from './portable-attestations.mjs'
-import { initializeWitnessedRevisions, mergeWitnessedRevisions, readWitnessedRevisions } from './portable-revision-witness.mjs'
+import { initializeWitnessedRevisions, mergeWitnessedRevisions, readWitnessedRevisions } from './portable-witness-state.mjs'
 import { certifiedWitnessRows } from './portable-witness-agreement.mjs'
-import { configuredWitnessEpoch, verifiedHandoff } from './portable-witness-epochs.mjs'
+import { configuredWitnessEpoch, scopedWitnessHandoff, verifiedHandoff } from './portable-witness-epochs.mjs'
+import { clearStagedWitnessSnapshot, discardStagedWitnessSnapshot, mergeStagedWitnessSnapshot,
+  stageWitnessCheckpointPage } from './portable-witness-staging.mjs'
 
 const pageSize = 250
 const pagesPerSearch = 8
@@ -34,6 +36,12 @@ const schema = `
     binding TEXT NOT NULL,
     PRIMARY KEY (issuer, fingerprint)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS receiver_witness_handoff_receipts (
+    issuer TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    transition TEXT NOT NULL,
+    PRIMARY KEY (issuer, fingerprint)
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS receiver_issuer_follow_streams (
     issuer TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
@@ -56,6 +64,10 @@ const schema = `
 
 const storeObserved = `INSERT INTO receiver_issuer_observed_revisions(issuer, fingerprint, record_id, revision)
   SELECT ?, ?, json_extract(value, '$.record_id'), json_extract(value, '$.revision') FROM json_each(?) WHERE true
+  ON CONFLICT(issuer, fingerprint, record_id) DO UPDATE SET revision = max(revision, excluded.revision)`
+
+const storeStagedObserved = `INSERT INTO receiver_issuer_observed_revisions(issuer, fingerprint, record_id, revision)
+  SELECT issuer, ?, record_id, revision FROM witnessed_revisions WHERE issuer = ? AND issuer_key = ?
   ON CONFLICT(issuer, fingerprint, record_id) DO UPDATE SET revision = max(revision, excluded.revision)`
 
 const unenrolledImports = `SELECT i.derived_id, i.origin_id, i.origin_revision, i.payload, i.signature
@@ -239,25 +251,68 @@ export class PortableIssuerSync {
     })
   }
 
-  adoptWitnessHandoff(issuer, predecessor, handoff) {
+  #handoffPolicies(issuer, predecessor) {
     const pinned = this.issuers.get(issuer)
     const to = pinned?.revisionWitnesses
-    if (!to?.epoch) throw new TypeError('Configure the successor witness epoch before adopting a handoff.')
+    if (!to?.epoch) throw new TypeError('Configure the successor witness epoch before receiving a handoff.')
     const from = configuredWitnessEpoch(predecessor, pinned.fingerprint)
-    const { records } = verifiedHandoff(issuer, pinned, from, to, handoff, true)
+    return { pinned, from, to }
+  }
+
+  #withHandoffDatabase(transition, { pinned, from, to }, completed, action) {
+    const { issuer } = transition
     return this.write((db) => {
       db.exec(schema)
       initializeWitnessedRevisions(db)
       const { fingerprint } = pinned
       const binding = pinnedWitnessBinding(db, issuer, fingerprint)
-      if (binding === to.storageBinding) return false
+      const encoded = JSON.stringify(transition)
+      if (binding === to.storageBinding) {
+        const receipt = db.prepare('SELECT transition FROM receiver_witness_handoff_receipts WHERE issuer = ? AND fingerprint = ?')
+          .get(issuer, fingerprint)
+        if (receipt && receipt.transition !== encoded) throw new Error('A different handoff installed this receiver policy.')
+        return completed
+      }
       if (binding !== from.storageBinding && (binding || witnessRequired(db, issuer, fingerprint))) {
         throw new Error('The handoff predecessor does not match the pinned receiver policy.')
       }
-      storeWitnessRows(db, issuer, fingerprint, records)
+      return action(db, encoded)
+    })
+  }
+
+  stageWitnessHandoff(issuer, predecessor, { transition: candidate, checkpoints } = {}) {
+    const policies = this.#handoffPolicies(issuer, predecessor)
+    const { pinned, from, to } = policies
+    const transition = scopedWitnessHandoff(issuer, pinned, from, to, candidate)
+    return this.#withHandoffDatabase(transition, policies, 0, (db) =>
+      stageWitnessCheckpointPage(db, transition, pinned.publicKey, checkpoints))
+  }
+
+  discardWitnessHandoff(issuer, predecessor, { transition: candidate } = {}) {
+    const policies = this.#handoffPolicies(issuer, predecessor)
+    const { pinned, from, to } = policies
+    const transition = scopedWitnessHandoff(issuer, pinned, from, to, candidate)
+    return this.#withHandoffDatabase(transition, policies, false, (db) => discardStagedWitnessSnapshot(db, transition))
+  }
+
+  adoptWitnessHandoff(issuer, predecessor, handoff) {
+    const policies = this.#handoffPolicies(issuer, predecessor)
+    const { pinned, from, to } = policies
+    const { fingerprint } = pinned
+    const { transition, records, staged } = verifiedHandoff(issuer, pinned, from, to, handoff, true)
+    return this.#withHandoffDatabase(transition, policies, false, (db, encoded) => {
+      if (staged) {
+        const scope = mergeStagedWitnessSnapshot(db, transition, fingerprint)
+        db.prepare(storeStagedObserved).run(fingerprint, issuer, scope)
+      } else {
+        storeWitnessRows(db, issuer, fingerprint, records)
+      }
       db.prepare(`INSERT INTO receiver_witness_agreements VALUES (?, ?, ?)
         ON CONFLICT(issuer, fingerprint) DO UPDATE SET binding = excluded.binding`).run(issuer, fingerprint, to.storageBinding)
+      db.prepare(`INSERT INTO receiver_witness_handoff_receipts VALUES (?, ?, ?)
+        ON CONFLICT(issuer, fingerprint) DO UPDATE SET transition = excluded.transition`).run(issuer, fingerprint, encoded)
       db.prepare('INSERT OR IGNORE INTO receiver_required_revision_witnesses VALUES (?, ?)').run(issuer, fingerprint)
+      clearStagedWitnessSnapshot(db, issuer, fingerprint)
       return true
     })
   }

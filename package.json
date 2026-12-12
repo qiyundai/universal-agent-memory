@@ -23,6 +23,7 @@
     "test:portable-witness-interop": "npm run build && node scripts/portable-signed-interop-trial.mjs --revision-witness",
     "test:portable-witness-agreement": "npm run build && node scripts/portable-signed-interop-trial.mjs --witness-agreement",
     "test:portable-witness-handoff": "npm run build && node scripts/portable-witness-handoff-trial.mjs",
+    "test:portable-staged-witness-handoff": "npm run build && node scripts/portable-witness-handoff-trial.mjs --staged",
     "test:ui": "playwright test",
     "check": "npm run typecheck && npm run lint:css && npm test && npm run test:ui"
   },

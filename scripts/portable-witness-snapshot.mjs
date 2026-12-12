@@ -6,6 +6,17 @@ const domain = 'uam-witness-snapshot-v1.'
 const maxEnvelopes = 1024
 const maxEncodedBytes = 32 * 1024 * 1024
 
+export function witnessSnapshotDigest(issuer, issuer_key, records) {
+  const scope = JSON.stringify({ issuer, issuer_key }).slice(0, -1)
+  const hash = createHash('sha256').update(domain).update(scope).update(',"records":[')
+  let separator = ''
+  for (const { record_id, revision, commitment, conflict } of records) {
+    hash.update(separator + JSON.stringify({ record_id, revision, commitment, conflict }))
+    separator = ','
+  }
+  return hash.update(']}').digest('hex')
+}
+
 function validText(value, maximum) {
   return typeof value === 'string' && value.length <= maximum && value.trim().length > 0 &&
     !value.includes('\0') && value.isWellFormed()
@@ -53,7 +64,7 @@ export function buildWitnessSnapshot(envelopes, { issuer, publicKey } = {}) {
 
   const records = [...merged.values()].map((row) => ({ row, key: Buffer.from(row.record_id, 'utf8') }))
     .sort((left, right) => Buffer.compare(left.key, right.key)).map(({ row }) => row)
-  const digest = createHash('sha256').update(domain).update(JSON.stringify({ issuer, issuer_key, records })).digest('hex')
+  const digest = witnessSnapshotDigest(issuer, issuer_key, records)
   return { issuer, issuer_key, digest, records }
 }
 
