@@ -4,10 +4,12 @@ import { copyFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
+import { setTimeout as delay } from 'node:timers/promises'
 import { makeFixture } from './fixture.mjs'
 import { derivedCommitment, inspectDerived, issuerFingerprint } from './portable-attestations.mjs'
 import { portableAgentClients, runPortableAgent } from './portable-live-clients.mjs'
 import { PortableReceiver } from './portable-receiver.mjs'
+import { retryDeadline } from './portable-retry-after.mjs'
 import { signRevisionWitness, verifyRevisionWitness } from './portable-revision-proof.mjs'
 import { PortableRevisionWitness } from './portable-revision-witness.mjs'
 import { openRevisionWitnessEndpoint, openSignedIssuerEndpoint, openSignedReceiptRelay } from './portable-signed-trial-fixture.mjs'
@@ -155,11 +157,13 @@ async function runWitnessAgreement({ directory, acquire, issuer, signB, target, 
   const minority = members.at(-1)
   minority.setMode('offline')
   expectCopy(await independent('import', recovered.bundle, adapterFile), recordAtFive, 'Independent r5 with one witness offline')
+  const minorityRetryAt = retryDeadline(null, Date.now())
   const nativeAtFive = await reference(nativeFile).importDerived(recovered.bundle)
   assert.equal(nativeAtFive.markdown, recordAtFive.markdown, 'Native r5 with one witness offline was not admitted.')
   assert.ok(minority.wire.some(({ mode, status }) => mode === 'offline' && status === 503), 'One witness did not fail closed on the wire.')
 
   minority.setMode('minority')
+  await delay(Math.max(0, minorityRetryAt - Date.now()))
   expectCopy(await independent('recall', undefined, adapterFile), recordAtFive, 'Independent recall with a signed r99 minority')
   exact((await reference(nativeFile).recall([nativeAtFive.id])).records, [nativeAtFive], 'Signed r99 minority vetoed native recall.')
   assert.ok(minority.minority.length >= 2, 'Both receivers must receive a signed r99 minority reply.')
@@ -494,8 +498,10 @@ try {
     witnessed.down = true
     expectWithheld(await invoke('recall', undefined, 'witness-fresh.sqlite', witnessed.descriptor), target,
       'Independent recall with the required witness unavailable', false)
+    const witnessRetryAt = retryDeadline(null, Date.now())
     exact((await witnessed.reference().recall([local.id])).records, [], 'Native receiver exposed a copy while its required witness was unavailable.')
     witnessed.down = false
+    await delay(Math.max(0, witnessRetryAt - Date.now()))
     expectCopy(await invoke('recall', undefined, 'witness-fresh.sqlite', witnessed.descriptor), replacementRecord,
       'Independent recall after witness recovery')
     const forkFile = join(directory, 'relay-equal-revision-fork.sqlite')
