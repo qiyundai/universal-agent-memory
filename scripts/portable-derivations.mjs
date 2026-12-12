@@ -309,6 +309,25 @@ function artifactText(value, field, max) {
   return value
 }
 
+function validateArtifact(id, { path, title }) {
+  artifactText(id, 'a derived record ID', 128)
+  artifactText(path, 'a path', 512)
+  artifactText(title, 'a title', 256)
+}
+
+function publishedRecordId(authority, sourceId) {
+  return `derived:${markdownDigest(JSON.stringify(['uam-published-note-v1', authority, sourceId]))}`
+}
+
+function samePublishedMarkdown(record, source) {
+  return record.path === source.path && record.title === source.title && record.markdown === source.markdown
+}
+
+function receiptSnapshotKey({ receipts }) {
+  const snapshots = receipts.map(({ authority, witness }) => JSON.stringify([authority, witness]))
+  return JSON.stringify([...new Set(snapshots)].sort())
+}
+
 export class PortableDerivations {
   constructor({ database, write, spaceId, publishers, localRevisions, issuers }) {
     this.database = database
@@ -682,10 +701,33 @@ export class PortableDerivations {
     return { records, complete: false, primaryComplete }
   }
 
+  #exportableEntries(ids) {
+    return this.#load(ids).filter(({ imported }) => !imported)
+  }
+
   async exportDerived(id, { issuer, privateKey } = {}) {
-    const { records: [entry] } = await this.#admit(this.#load([id]).filter(({ imported }) => !imported))
+    const { records: [entry] } = await this.#admit(this.#exportableEntries([id]))
     if (!entry) throw new Error('The derived record is unavailable for export.')
     return signDerived(attestationPayload(entry, issuer), privateKey)
+  }
+
+  async exportDerivedBatch(ids, { issuer, privateKey } = {}) {
+    const groups = Map.groupBy(this.#exportableEntries(ids), receiptSnapshotKey)
+    const bundles = new Map()
+    for (const entries of groups.values()) {
+      let admitted
+      try {
+        admitted = await this.#admit(entries)
+      } catch {
+        continue
+      }
+      for (const entry of admitted.records) {
+        try {
+          bundles.set(entry.record.id, signDerived(attestationPayload(entry, issuer), privateKey))
+        } catch {}
+      }
+    }
+    return bundles
   }
 
   savePublishedBundle(bundle, { issuer, publicKey }) {
@@ -849,22 +891,24 @@ export class PortableDerivations {
     return head
   }
 
-  async copyPublishedMarkdown(source) {
-    const id = `derived:${markdownDigest(JSON.stringify(['uam-published-note-v1', this.primary, source.id]))}`
-    const existing = this.#load([id])[0]
+  #publishedCopyIsCurrent(source, existing) {
     const [receipt] = existing?.receipts ?? []
     if (existing && (existing.imported || existing.ancestors.length || existing.receipts.length !== 1 ||
       receipt.authority !== this.primary || receipt.id !== source.id || receipt.revision > source.revision)) {
       throw new Error('The published record is not bound to this source revision.')
     }
-    const sameMarkdown = (record) => record.path === source.path && record.title === source.title && record.markdown === source.markdown
-    if (receipt?.revision === source.revision) {
-      if (!sameMarkdown(existing.record)) throw new Error('The copied source changed at the same revision.')
-      return id
-    }
+    if (receipt?.revision !== source.revision) return false
+    if (!samePublishedMarkdown(existing.record, source)) throw new Error('The copied source changed at the same revision.')
+    return true
+  }
+
+  async copyPublishedMarkdown(source) {
+    const id = publishedRecordId(this.primary, source.id)
+    const existing = this.#load([id])[0]
+    if (this.#publishedCopyIsCurrent(source, existing)) return id
     await this.#derive(id, source, async ({ readCopiedNotes }) => {
       const [current] = await readCopiedNotes([source.id])
-      if (current.id !== source.id || current.revision !== source.revision || !sameMarkdown(current)) {
+      if (current.id !== source.id || current.revision !== source.revision || !samePublishedMarkdown(current, source)) {
         throw new Error('The source changed during publication.')
       }
       return current.markdown
@@ -872,14 +916,55 @@ export class PortableDerivations {
     return id
   }
 
+  async copyPublishedMarkdownBatch(imported, captured) {
+    const sourceByOutput = new Map(imported.map((source) => [publishedRecordId(this.primary, source.id), source]))
+    const existing = new Map(this.#load([...sourceByOutput.keys()]).map((entry) => [entry.record.id, entry]))
+    const capturedSources = new Map((captured?.records ?? []).map((source) => [source.id, source]))
+    const copies = new Map()
+    const pending = []
+    for (const [id, source] of sourceByOutput) {
+      try {
+        const previous = existing.get(id)
+        if (this.#publishedCopyIsCurrent(source, previous)) {
+          copies.set(source.id, id)
+          continue
+        }
+        const current = capturedSources.get(source.id)
+        if (!captured?.witness || current?.revision !== source.revision || !samePublishedMarkdown(current, source)) continue
+        validateArtifact(id, current)
+        artifactText(current.markdown, 'Markdown', 24_000)
+        pending.push({ id, source: current, previous: previous?.record.revision })
+      } catch {}
+    }
+    if (!pending.length) return copies
+    const publisher = this.byAuthority.get(this.primary)
+    let proof
+    try {
+      proof = await publisher.check(pending.map(({ source }) => source.id), captured.witness)
+    } catch {
+      return copies
+    }
+    if (!proof?.witness) return copies
+    for (const { id, source, previous } of pending) {
+      if (proof.revisions.get(source.id) !== source.revision) continue
+      try {
+        const refs = [{ id: source.id, revision: source.revision }]
+        this.#saveDerivation(id, source, { previous, parents: [], originRecords: [],
+          verified: [{ authority: this.primary, refs, witness: proof.witness }] })
+        copies.set(source.id, id)
+      } catch {
+        continue
+      }
+    }
+    return copies
+  }
+
   async derive({ id: existingId, path, title } = {}, render) {
     return this.#derive(existingId ?? `derived:${randomUUID()}`, { path, title }, render, { requireExisting: existingId !== undefined })
   }
 
   async #derive(id, { path, title }, render, { requireExisting, pinnedCopy }) {
-    artifactText(id, 'a derived record ID', 128)
-    artifactText(path, 'a path', 512)
-    artifactText(title, 'a title', 256)
+    validateArtifact(id, { path, title })
     if (typeof render !== 'function') throw new TypeError('Provide a managed Markdown renderer.')
     const existing = pinnedCopy === undefined ? this.#load([id])[0] : pinnedCopy
     const previous = existing?.record.revision
@@ -952,6 +1037,10 @@ export class PortableDerivations {
         throw new Error('A source changed during derivation.')
       }
     }
+    return this.#saveDerivation(id, { path, title, markdown }, { previous, parents, originRecords: origin.records, verified })
+  }
+
+  #saveDerivation(id, { path, title, markdown }, { previous, parents, originRecords, verified }) {
     const local = verified.find(({ authority }) => authority === this.primary)
     const hasExternalSources = verified.some(({ authority }) => authority !== this.primary)
     return this.write((db) => {
@@ -960,7 +1049,7 @@ export class PortableDerivations {
       const current = db.prepare('SELECT revision FROM receiver_derived WHERE id = ?').get(id)?.revision
       if (current !== previous || !localVersionsEqual(db, parents, this.spaceId, this.primary) ||
         (local && !copiesNotNewer(this.localRevisions(db, local.refs.map(({ id }) => id)), local.refs)) ||
-        origin.records.some(({ originInputs }) => !this.issuerSync.notSuperseded(db, originInputs)) ||
+        originRecords.some(({ originInputs }) => !this.issuerSync.notSuperseded(db, originInputs)) ||
         db.prepare('SELECT 1 FROM receiver_records WHERE id = ?').get(id)) throw new Error('An input or output changed during derivation.')
       const revision = (current ?? 0) + 1
       appendIssuerRevision(db, id, revision)

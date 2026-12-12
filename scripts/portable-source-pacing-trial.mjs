@@ -177,7 +177,7 @@ try {
   const witness = new PortableRevisionWitness({ file: join(directory, 'witness.sqlite'),
     privateKey: witnessKeys.privateKey, issuers: { [issuer]: signing.publicKey } })
   service = await openRevisionWitnessService(witness, { readToken, checkpointToken })
-  const options = { file: publisherFile, source, createPublicationReceiver: createReceiver, signing,
+  const options = { file: publisherFile, source, createPublicationReceiver: createReceiver, batchPublications: true, signing,
     recordIds: notes.map(({ id }) => id), witnesses: [{ endpoint: `${service.endpoint}/checkpoint`, token: checkpointToken }] }
   const open = () => openPublicationReconciler({ ...options, receiver: createReceiver() })
   reconciler = open()

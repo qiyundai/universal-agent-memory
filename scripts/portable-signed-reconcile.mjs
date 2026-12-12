@@ -2,18 +2,21 @@ import { createHash, createPrivateKey, createPublicKey, KeyObject, randomUUID } 
 import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
 import { issuerFingerprint } from './portable-attestations.mjs'
 import { signRevisionCheckpoint, verifyRevisionCheckpoint } from './portable-revision-proof.mjs'
 import { retryDeadline } from './portable-retry-after.mjs'
-import { publishPortableNote } from './portable-signed-publisher.mjs'
+import { publishPortableNote, publishPortableNotes } from './portable-signed-publisher.mjs'
 import { readWitnessAudit } from './portable-witness-audit.mjs'
 import { writeTransaction } from './portable-witness-state.mjs'
 
 const maxPages = 8
 const maxAuditRecords = 100
 const maxPublicationWorkers = 4
+const maxPublicationRecords = 4
 const maxDeliveryRecords = 100
 const maxDeliveryBatches = 8
+const deliveryWindowMs = 40
 const auditLeaseMs = 10_000
 const maxAcknowledgmentBytes = 4096
 const deliveryTimeout = 5_000
@@ -260,11 +263,12 @@ async function settleLanes(lanes, stop) {
 }
 
 export function openPublicationReconciler({ file, source, receiver, createPublicationReceiver, signing, recordIds, witnesses,
-  witnessAuditIntervalMs = 60_000 }) {
+  witnessAuditIntervalMs = 60_000, batchPublications = false }) {
   if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') throw new Error('Publication reconciliation requires TLS verification.')
   if (createPublicationReceiver !== undefined && typeof createPublicationReceiver !== 'function') {
     throw new TypeError('Provide a publication receiver factory.')
   }
+  if (typeof batchPublications !== 'boolean') throw new TypeError('Set batchPublications to a boolean.')
   if (!Number.isSafeInteger(witnessAuditIntervalMs) || witnessAuditIntervalMs < 1 || witnessAuditIntervalMs > 2_147_483_647) {
     throw new RangeError('Provide a positive witness audit interval in milliseconds.')
   }
@@ -339,7 +343,10 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
   async function publishPending(signal, notify, stop) {
     if (signal.aborted || sourcePaused()) return 0
     const jobs = db.prepare(pendingPublications).all(selected)
-    const workers = Math.min(jobs.length, createPublicationReceiver ? maxPublicationWorkers : 1)
+    if (!jobs.length) return 0
+    const availableWorkers = createPublicationReceiver ? maxPublicationWorkers : 1
+    const batchSize = batchPublications ? Math.min(maxPublicationRecords, Math.ceil(jobs.length / availableWorkers)) : 1
+    const workers = Math.min(Math.ceil(jobs.length / batchSize), availableWorkers)
     let next = 0
     const publish = async () => {
       if (signal.aborted) return 0
@@ -347,22 +354,32 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
       let published = 0
       while (next < jobs.length && !signal.aborted) {
         scope()
-        const job = jobs[next++]
-        let result
+        const batch = jobs.slice(next, next + batchSize)
+        next += batchSize
+        let results
         try {
-          result = await publishPortableNote(publisher, job.source_id, issuing)
+          if (batchPublications) results = await publishPortableNotes(publisher, batch.map(({ source_id }) => source_id), issuing)
+          else {
+            const [{ source_id }] = batch
+            results = new Map([[source_id, await publishPortableNote(publisher, source_id, issuing)]])
+          }
         } catch {
           if (sourcePaused()) break
           continue
         }
-        const proof = verifyRevisionCheckpoint(result.checkpoint, publicKey)
-        const [row] = proof?.records ?? []
-        if (proof?.issuer !== issuing.issuer || proof.records.length !== 1 || row.record_id !== result.record_id ||
-          row.revision !== result.revision || !row.commitment) continue
-        if (savePublication(job, result)) {
-          published++
-          notify()
+        if (signal.aborted) break
+        const before = published
+        for (const job of batch) {
+          const result = results.get(job.source_id)
+          if (!result) continue
+          const proof = verifyRevisionCheckpoint(result.checkpoint, publicKey)
+          const [row] = proof?.records ?? []
+          if (proof?.issuer !== issuing.issuer || proof.records.length !== 1 || row.record_id !== result.record_id ||
+            row.revision !== result.revision || !row.commitment) continue
+          if (savePublication(job, result)) published++
         }
+        if (published > before) notify()
+        if (sourcePaused()) break
       }
       return published
     }
@@ -507,19 +524,28 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
     const audited = await auditPending(target, signal)
     let acknowledged = 0
     let attempts = 0
+    let waitForPublication = false
     while (attempts < maxDeliveryBatches && !signal.aborted) {
+      if (batchPublications && waitForPublication && !publication.windowSignal.aborted) {
+        await delay(deliveryWindowMs, undefined, { signal: publication.windowSignal }).catch((error) => {
+          if (error.name !== 'AbortError') throw error
+        })
+        if (signal.aborted) break
+      }
       const available = publication.available.promise
       const batch = reserveDelivery(target)
       if (batch === deliveryBlocked) break
       if (!batch) {
-        if (publication.finished) break
+        if (publication.finished.signal.aborted) break
         await available
+        waitForPublication = true
         continue
       }
       attempts++
       const result = await deliverCheckpoint(target, batch, signal)
       acknowledged += completeDelivery(target, batch, result)
       if (!result.acknowledged) break
+      waitForPublication = true
     }
     return { ...audited, acknowledged }
   }
@@ -527,7 +553,8 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
   async function reconcile(signal) {
     const stop = new AbortController()
     const laneSignal = AbortSignal.any([signal, stop.signal])
-    const publication = { finished: false, available: Promise.withResolvers() }
+    const finished = new AbortController()
+    const publication = { finished, windowSignal: AbortSignal.any([laneSignal, finished.signal]), available: Promise.withResolvers() }
     const notify = () => {
       publication.available.resolve()
       publication.available = Promise.withResolvers()
@@ -537,7 +564,7 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
         const progress = await catchUp(laneSignal)
         return { ...progress, published: await publishPending(laneSignal, notify, stop) }
       } finally {
-        publication.finished = true
+        finished.abort()
         notify()
       }
     }

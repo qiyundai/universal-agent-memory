@@ -32,6 +32,7 @@
     "test:portable-signed-service-repair": "npm run build && node scripts/portable-signed-service-trial.mjs --https --pull --follow --repair",
     "test:portable-signed-batch-delivery": "node scripts/portable-signed-batch-delivery-trial.mjs",
     "test:portable-source-pacing": "npm run build && node scripts/portable-source-pacing-trial.mjs",
+    "test:portable-publication-batch": "npm run build && node scripts/portable-publication-batch-trial.mjs",
     "test:ui": "playwright test",
     "check": "npm run typecheck && npm run lint:css && npm test && npm run test:ui"
   },

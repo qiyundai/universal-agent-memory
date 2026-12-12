@@ -5,6 +5,27 @@ import { inspectRevisionCheckpoint } from './portable-revision-proof.mjs'
 export async function publishPortableNote(receiver, sourceRecordId, signing) {
   const record_id = await receiver.copyPublishedMarkdown(sourceRecordId)
   const bundle = await receiver.exportDerived(record_id, signing)
+  return commitPublication(receiver, record_id, bundle, signing)
+}
+
+export async function publishPortableNotes(receiver, sourceRecordIds, signing) {
+  const copies = await receiver.copyPublishedMarkdownBatch(sourceRecordIds)
+  if (!copies.size) return new Map()
+  const bundles = await receiver.exportDerivedBatch([...copies.values()], signing)
+  const publications = new Map()
+  for (const [sourceId, recordId] of copies) {
+    const bundle = bundles.get(recordId)
+    if (!bundle) continue
+    try {
+      publications.set(sourceId, commitPublication(receiver, recordId, bundle, signing))
+    } catch {
+      continue
+    }
+  }
+  return publications
+}
+
+function commitPublication(receiver, record_id, bundle, signing) {
   const checkpoint = receiver.exportDerivedRevisionCheckpoint([record_id], signing)
   const signed = inspectDerived(bundle)
   const { records: [floor] } = inspectRevisionCheckpoint(checkpoint)

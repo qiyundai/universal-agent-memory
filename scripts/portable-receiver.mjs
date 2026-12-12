@@ -871,9 +871,21 @@ export class PortableReceiver {
     return this.#derivations.copyPublishedMarkdown(source)
   }
 
+  copyPublishedMarkdownBatch(sourceIds) {
+    return this.#serial(async () => {
+      const { records: imported } = await this.#recall(sourceIds, true)
+      const captured = await this.#recall(imported.map(({ id }) => id), false, 'capture')
+      return this.#derivations.copyPublishedMarkdownBatch(imported, captured)
+    })
+  }
+
   exportDerived(id, options) {
     recordIdsForRequest([id])
     return this.#derivations.exportDerived(id, options)
+  }
+
+  exportDerivedBatch(ids, options) {
+    return this.#derivations.exportDerivedBatch(recordIdsForRequest(ids), options)
   }
 
   savePublishedBundle(bundle, signer) {
