@@ -2,6 +2,14 @@
 
 The signed host runs separately from the UAM Worker. The issuer serves revision metadata from its copy database. A local command reads a source Markdown note, preserves its text and assigns a stable signed copy ID. A separate witness persists issuer-signed checkpoints and answers nonce-bound revision challenges. Both services bind to loopback. Use an HTTPS reverse proxy for remote readers and checkpoint senders.
 
+## Can a retry teach the next agent?
+
+After `npm ci`, `npm run build` and `npm ci --prefix integrations/mcp-memory --ignore-scripts`, run `node integrations/mcp-memory/outcome-trial.mjs`. CI uses scripted choices to check the signed delivery path, including a second change to v2 and a rollback to the original field. Add `--live-agent` to run four fresh sessions with an authenticated Claude CLI. This uses the configured account and sends synthetic task data to the model. Results go to `.generated/outcome-*/evidence.json`.
+
+The first session searches plain Markdown copied into an MCP memory graph and tries a dispatch lookup and a Friday room preview. A host records failures and recoveries. The trial applies proposed exceptions only in a disposable vault and refreshes the graph twice. Three new sessions get identical tasks with the untouched graph, the untouched graph plus a note of raw tool results, or the corrected graph. Each gets new confirmation codes. Compare first attempts, whether search returned the journal before each attempt, and whether the original choices survived for v1 and Design. The pass condition checks the corrected copy against the untouched copy. A tie with the journal counts as **no demonstrated advantage over logging**.
+
+The experiment requires a trusted host to provide a complete operation context, exact public choices, hashes of notes returned before the failure, and a safe read-only check. The proposer looks for a unique literal mention, repeats both checks twice, and appends an observation scoped to the tested context. For subsequent retries, the host must retain the proposal state and actual revision after a confirmed write. Only an exact match of that revision and body allows the proposer to replace or retire the previous exception in the same scope. Missing history or a human edit requires review. A match cannot establish that the note caused a failure. Paraphrases, private arguments and actions with side effects are outside this trial. The proposer makes no writes and must never replay a real booking or other consequential action.
+
 ## Issuer
 
 Install the repository dependencies with `npm ci`. Configuration paths resolve relative to the JSON file. `UAM_SOURCE_TOKEN` needs read access to the source space. Allocate a separate bearer and stable subscription principal to each issuer reader.
