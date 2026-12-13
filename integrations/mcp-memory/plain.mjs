@@ -1,10 +1,17 @@
-import { createHash, createHmac } from 'node:crypto'
+import { createHmac } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
+import { markdownFingerprint } from '../../scripts/portable-signed-interop-receiver.mjs'
 
-const withheld = 'UAM/withheld/1 '
-const digest = (text) => createHash('sha256').update(text).digest('hex')
+function renderMarkdown(source, style) {
+  if (source.style === 'raw') return source.body
+  if (style === 'raw') style = source.style
+  const body = (style.startsWith('bom-') ? '\uFEFF' : '') + source.body + (style.endsWith('-final') ? '\n' : '')
+  return style.includes('crlf') ? body.replaceAll('\n', '\r\n') : body
+}
 
-export function openMarkdownHistory(db, type) {
+export function openMarkdownHistory(db, type, { portableText = false } = {}) {
+  const withheld = portableText ? 'UAM/withheld/2 ' : 'UAM/withheld/1 '
+  const domain = portableText ? 'portable-text-v1' : 'body'
   db.exec(`CREATE TABLE IF NOT EXISTS markdown_key (
     slot INTEGER PRIMARY KEY CHECK(slot = 1),
     secret BLOB NOT NULL
@@ -16,7 +23,10 @@ export function openMarkdownHistory(db, type) {
   ) STRICT, WITHOUT ROWID`)
   const key = db.prepare('SELECT secret FROM markdown_key WHERE slot = 1').get().secret
   const fingerprint = (...parts) => createHmac('sha256', key).update(JSON.stringify(parts)).digest('base64url')
-  const placeholder = (node, owner) => withheld + owner + '.' + fingerprint('hold', type, node.name, owner)
+  function placeholder(node, owner, style) {
+    if (!portableText) return withheld + owner + '.' + fingerprint('hold', type, node.name, owner)
+    return withheld + owner + '.' + style + '.' + fingerprint('hold-v2', type, node.name, owner, style)
+  }
   const remember = db.prepare(`INSERT INTO markdown_history (body, owner) VALUES (?, ?)
     ON CONFLICT(body) DO UPDATE SET owner = NULL
     WHERE owner IS NOT NULL AND owner != excluded.owner`)
@@ -24,14 +34,15 @@ export function openMarkdownHistory(db, type) {
 
   function indexBody(id, bodyDigest) {
     const owner = fingerprint('owner', id)
-    remember.run(fingerprint('body', bodyDigest), owner)
+    remember.run(fingerprint(domain, bodyDigest), owner)
     return owner
   }
 
   function match(records) {
     const current = new Map()
     for (const { id, markdown } of records) {
-      current.set(indexBody(id, digest(markdown)), markdown)
+      const source = markdownFingerprint(markdown, portableText)
+      current.set(indexBody(id, source.digest), source)
     }
 
     function replace(graph, removeOnly) {
@@ -40,28 +51,36 @@ export function openMarkdownHistory(db, type) {
         if (node.entityType !== type) continue
         const replacements = new Map()
         for (const text of node.observations) {
+          if (!text.isWellFormed()) continue
           let owner
+          let style
           if (text.startsWith(withheld)) {
-            owner = text.slice(withheld.length, withheld.length + 43)
-            if (text !== placeholder(node, owner)) continue
-          } else {
-            const match = find.get(fingerprint('body', digest(text)))
+            const parts = text.slice(withheld.length).split('.', 3)
+            owner = parts[0]
+            style = portableText ? parts[1] : 'raw'
+            if (text !== placeholder(node, owner, style)) owner = undefined
+          }
+          if (!owner) {
+            const copy = markdownFingerprint(text, portableText)
+            const match = find.get(fingerprint(domain, copy.digest))
             if (!match) continue
             if (match.owner === null) {
               counts.ambiguous++
               continue
             }
             owner = match.owner
+            style = copy.style
           }
           counts.matched++
-          let next = current.get(owner)
+          const source = current.get(owner)
+          let next = source && renderMarkdown(source, style)
           if (next === text) continue
-          if (next && find.get(fingerprint('body', digest(next)))?.owner !== owner) {
+          if (source && find.get(fingerprint(domain, source.digest))?.owner !== owner) {
             counts.ambiguous++
             next = undefined
           }
           if (!next || removeOnly) {
-            next = placeholder(node, owner)
+            next = placeholder(node, owner, style)
             counts.held++
           }
           if (text !== next) replacements.set(text, next)
@@ -90,14 +109,14 @@ export function openMarkdownHistory(db, type) {
   return { onStoredDigests, match }
 }
 
-export async function withMarkdownHistory(file, identity, type, read, apply) {
+export async function withMarkdownHistory(file, identity, type, read, apply, options) {
   const db = new DatabaseSync(file)
   try {
     db.exec('PRAGMA busy_timeout=3000; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE')
     if (db.prepare('SELECT identity FROM projection WHERE slot = 1').get()?.identity !== identity) {
       throw new TypeError('The graph projection binding changed.')
     }
-    const history = openMarkdownHistory(db, type)
+    const history = openMarkdownHistory(db, type, options)
     const result = await read((copies) => {
       history.onStoredDigests(copies)
       db.exec('COMMIT; BEGIN EXCLUSIVE')

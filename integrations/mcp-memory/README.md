@@ -68,13 +68,31 @@ node integrations/mcp-memory/project.mjs --store-root /var/lib/uam --graph /var/
 
 This mode updates existing observations in place. It creates no new entities. The option authorizes updates of **every exact match** in that type. Keep archives and local quotations in other types. Two identical observations in the same type are indistinguishable. The connector cannot infer the intent of a copy from its text.
 
-The connector compares entire Markdown strings, including whitespace. It learns fingerprints from previously stored copies after checking their issuer signatures, and from newly verified recalls. It can recognize the last stored revision even when the source changed before the first refresh. A late copy of an earlier observed revision can also be corrected. Versions that were never observed, partial excerpts, reformatted copies and local edits have no exact match. The connector leaves them alone. A match against multiple known copy IDs stays ambiguous even if only one of those IDs is now selected.
+By default the connector compares entire Markdown strings, including whitespace. It learns fingerprints from previously stored copies after checking their issuer signatures, and from newly verified recalls. It can recognize the last stored revision even when the source changed before the first refresh. A late copy of an earlier observed revision can also be corrected. Versions that were never observed, partial excerpts, reformatted copies and local edits have no exact match. The connector leaves them alone. A match against multiple known copy IDs stays ambiguous even if only one of those IDs is now selected.
 
 A unique match identifies a candidate. Only fresh verified content can replace it. When unavailable, a matching observation becomes an opaque `UAM/withheld/1 ` marker tied to the graph key, type and entity name. When verification recovers the connector can restore it in place. Deleting or changing the marker prevents that restoration. Duplicate observations that would become identical within one entity collapse to one. The graph may still return historical and locally edited notes on broad searches.
 
 The sidecar pins the mode and type and retains a random key and keyed fingerprints for observed bodies and copy IDs. Protect and back it up with the graph. It grows with distinct observed text. Losing it loses earlier matches and the ability to restore held observations. Keep each graph within one access boundary.
 
 Results also report `matched`, `ambiguous` and `held` observation counts. An ambiguous match makes the round incomplete. Check `matched` even if all selected records are available. An available record can have no matching plain observation.
+
+### Copies moved between text editors
+
+Add `--portable-text` to the `--follow-plain-type` command when the import process can change the following details.
+
+- One leading UTF-8 byte-order mark
+- Uniform LF or CRLF line endings
+- One optional final newline
+
+Enable this option at initial setup. The sidecar pins the choice. Use a dedicated type where these differences are safe to ignore. The receiver still verifies the original signed payload. Matching uses the whole body after accounting for these three differences. If two observed IDs match under these rules, even a byte-identical copy remains ambiguous.
+
+Corrections retain the destination's recognizable format. A line with no newline gives no evidence about line endings, so new lines use LF. Mixed line endings, bare carriage returns, multiple leading marks and multiple final newlines fall back to exact matching and the source format. Spaces, Unicode composition, headings and command text remain significant. The `UAM/withheld/2 ` marker authenticates the format so a recovery can restore it after a restart.
+
+## When an archive appears first
+
+The stock search returns matching entities in file order. If an archive comes first, a client reading just one hit can still use old guidance. For clients that should see only the selected records, run the default connector against a separate, initially empty JSONL file using the same signed recall request. Point that client's `MEMORY_FILE_PATH` at the separate file. Keep other writers out of it. This trades access to local notes and relationships for a narrower search. It still has the usual polling delay.
+
+Run `node integrations/mcp-memory/scale.mjs` to reproduce the difference on a temporary local graph. The fixture projects two successive changes for 100 synthetic records onto 5,000 Windows-formatted copies among 50,000 entities. It checks all other entities and a quiet refresh. The query for one record deliberately puts 50 archives before the first corrected copy. The script checks rank 51 there and rank 1 in the dedicated graph. This measures local writes and search behavior. It skips signature checks, network calls and model sessions.
 
 ## Ownership and limits
 

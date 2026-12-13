@@ -251,3 +251,111 @@ test('a failed first write retains the prior signed fingerprint without releasin
     contender.close()
   }
 })
+
+const portable = { portableText: true }
+
+function formats(text) {
+  const variants = []
+  for (const prefix of ['', '\uFEFF']) {
+    for (const end of ['\n', '\r\n']) {
+      for (const suffix of ['', end]) variants.push(prefix + text.replaceAll('\n', end) + suffix)
+    }
+  }
+  return variants
+}
+
+test('portable matching keeps every destination format through a hold, restart and source format change', async (t) => {
+  const { storeRoot, manager } = await fixture(t)
+  const file = join(storeRoot, 'formats.sqlite')
+  const original = 'Version 1\n\nKeep this command.'
+  const revised = 'Version 2\n\nReplace this command.'
+  const copies = (body) => formats(body).map((text, i) => node('copy-' + i, text))
+  await manager.createEntities(copies(original))
+  const first = new DatabaseSync(file)
+  try {
+    const history = openMarkdownHistory(first, plainType, portable)
+    const save = (records) => saveChanges(manager, history.match(records))
+    assert.deepEqual(await save([{ id: 'a', markdown: original }]), { matched: 8, changed: 0, ambiguous: 0, held: 0 })
+    assert.deepEqual(await save([]), { matched: 8, changed: 8, ambiguous: 0, held: 8 })
+  } finally {
+    first.close()
+  }
+  const marker = (await manager.readGraph()).entities.at(-1).observations[0]
+  assert.match(marker, /^UAM\/withheld\/2 [\w-]{43}\.bom-crlf-final\.[\w-]{43}$/u)
+  const altered = marker.replace('bom-crlf-final', 'lf')
+  await manager.addObservations([{ entityName: 'copy-7', contents: [altered] }])
+  await manager.createEntities([node('other', marker)])
+  const next = new DatabaseSync(file)
+  try {
+    const history = openMarkdownHistory(next, plainType, portable)
+    const save = (markdown) => saveChanges(manager, history.match([{ id: 'a', markdown }]))
+    assert.deepEqual(await save(formats(revised).at(-1)), { matched: 8, changed: 8, ambiguous: 0, held: 0 })
+    assert.deepEqual(await save(revised), { matched: 8, changed: 0, ambiguous: 0, held: 0 })
+    const expected = copies(revised)
+    expected.at(-1).observations.push(altered)
+    assert.deepEqual((await manager.readGraph()).entities, [...expected, node('other', marker)])
+  } finally {
+    next.close()
+  }
+})
+
+test('only portable mode follows format variants, and neither mode rewrites edits', () => {
+  const old = 'Café 15\nUse the command.\nLine \uFFFD'
+  const edits = [old.normalize('NFD'), old.replace('15', '16'), old.replace('Use', 'Never use'),
+    old.replace('Use', 'use'), old.replace('\n', '  \n'), old.replace('\n', '\r\n'), old.replace('\n', '\r'),
+    old.replace('\uFFFD', '\uD800'), old + '\n\n', old + ' ', old + '\nLocal caveat', old.slice(0, 7),
+    '# Added heading\n' + old, '\uFEFF\uFEFF' + old]
+  for (const portableText of [false, true]) {
+    const db = new DatabaseSync(':memory:')
+    try {
+      const history = openMarkdownHistory(db, plainType, { portableText })
+      history.match([{ id: 'a', markdown: old }])
+      const graph = { entities: [node('copies', ...formats(old), ...edits)] }
+      const result = history.match([{ id: 'a', markdown: 'Corrected\nGuide' }])(graph)
+      const count = portableText ? 8 : 1
+      assert.deepEqual(result, { matched: count, changed: count, ambiguous: 0, held: 0 })
+      const expected = portableText ? formats('Corrected\nGuide') : ['Corrected\nGuide', ...formats(old).slice(1)]
+      assert.deepEqual(graph.entities, [node('copies', ...expected, ...edits)])
+    } finally {
+      db.close()
+    }
+  }
+})
+
+test('a collision between formats defeats even a byte-identical match across later selections', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    const history = openMarkdownHistory(db, plainType, portable)
+    const variants = formats('Shared\nText')
+    history.match([{ id: 'a', markdown: variants[0] }, { id: 'b', markdown: variants.at(-1) }])
+    const graph = { entities: [node('copies', ...variants)] }
+    const changes = history.match([{ id: 'a', markdown: 'New' }])(graph)
+    assert.deepEqual(changes, { matched: 0, changed: 0, ambiguous: 8, held: 0 })
+    assert.deepEqual(graph.entities, [node('copies', ...variants)])
+  } finally {
+    db.close()
+  }
+})
+
+test('portable matching requires a dedicated plain type and pins its mode', async (t) => {
+  const config = await fixture(t)
+  await assert.rejects(openProjection({ ...config, ...portable }))
+  const projection = await openProjection({ ...config, ...portable, plainType })
+  projection.close()
+  await assert.rejects(openProjection({ ...config, plainType }))
+})
+
+test('a signed guide describing the placeholder prefix remains trackable', () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    const history = openMarkdownHistory(db, plainType, portable)
+    const guide = 'UAM/withheld/2 describes a pending observation.'
+    history.match([{ id: 'a', markdown: guide }])
+    const graph = { entities: [node('guide', guide + '\r\n')] }
+    assert.equal(history.match([])(graph).held, 1)
+    assert.equal(history.match([{ id: 'a', markdown: 'New guide' }])(graph).changed, 1)
+    assert.deepEqual(graph.entities, [node('guide', 'New guide\r\n')])
+  } finally {
+    db.close()
+  }
+})

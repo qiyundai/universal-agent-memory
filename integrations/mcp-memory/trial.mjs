@@ -15,12 +15,14 @@ const plainType = 'Synced reference'
 const plainName = 'Request API notes'
 const lateName = 'Recovered laptop copy'
 
-async function seedPlainGraph(manager, original) {
+const windowsCopy = (text) => '\uFEFF' + text.replaceAll(/\r?\n/gu, '\r\n') + '\r\n'
+
+async function seedPlainGraph(manager, original, format) {
   const archive = { name: 'Historical snapshot', entityType: 'Archive', observations: [original] }
   const edited = { name: 'Local variation', entityType: plainType, observations: [original + '\nLocal changes for the legacy demo.'] }
   const relation = { from: plainName, relationType: 'mentions', to: neighbor.name }
   await manager.createEntities([
-    { name: plainName, entityType: plainType, observations: [original, annotation] },
+    { name: plainName, entityType: plainType, observations: [format(original), annotation] },
     neighbor, archive, edited,
   ])
   await manager.createRelations([relation])
@@ -34,18 +36,23 @@ async function seedPlainGraph(manager, original) {
     assert.equal(first.observations[1], annotation)
     assert.equal(first.observations.length, 2)
     if (record) {
-      assert.equal(first.observations[0], record.markdown)
+      assert.equal(first.observations[0], format(record.markdown))
       const hits = await manager.searchNodes('cookies', { limit: 1 })
       assert.deepEqual(hits.entities, [first])
+    } else if (format === windowsCopy) {
+      assert.match(first.observations[0], /^UAM\/withheld\/2 [\w-]{43}\.bom-crlf-final\.[\w-]{43}$/u)
     } else assert.match(first.observations[0], /^UAM\/withheld\/1 [\w-]{43}\.[\w-]{43}$/u)
   }
 }
 
-export async function startGraphTrial({ directory, storeRoot, request, env, until, assertPublic, original }) {
+export async function startGraphTrial({ directory, storeRoot, request, env, until, assertPublic, original, portableText }) {
   const file = join(directory, 'memory.jsonl')
   const manager = new KnowledgeGraphManager(file)
-  const checkPlain = original && await seedPlainGraph(manager, original)
+  const format = portableText ? windowsCopy : (text) => text
+  const lateCopy = (text) => portableText ? text.replaceAll('\r\n', '\n') + '\n' : text
+  const checkPlain = original && await seedPlainGraph(manager, original, format)
   const options = checkPlain ? ['--follow-plain-type', plainType] : []
+  if (portableText) options.push('--portable-text')
   const events = []
   let errors = ''
   let child
@@ -91,7 +98,7 @@ export async function startGraphTrial({ directory, storeRoot, request, env, unti
       assert.ok(!event.error)
       if (event.available !== Number(Boolean(record))) return false
       if (checkPlain) {
-        if (record && latest && !(await manager.readGraph()).entities[0].observations.includes(record.markdown)) return false
+        if (record && latest && !(await manager.readGraph()).entities[0].observations.includes(format(record.markdown))) return false
         assert.equal(event.ambiguous, 0)
         assert.equal(event.matched, 1)
         await checkPlain(record)
@@ -130,12 +137,12 @@ export async function startGraphTrial({ directory, storeRoot, request, env, unti
 
   async function finish() {
     if (checkPlain) {
-      await manager.createEntities([{ name: lateName, entityType: plainType, observations: [original] }])
+      await manager.createEntities([{ name: lateName, entityType: plainType, observations: [lateCopy(original)] }])
       await until(async () => {
         const event = JSON.parse(events.at(-1))
         if (event.matched !== 2) return false
         const { entities } = await manager.openNodes([lateName])
-        assert.deepEqual(entities[0].observations, [latest])
+        assert.deepEqual(entities[0].observations, [lateCopy(latest)])
         return true
       }, 'A late copy of the first revision stayed stale.')
     }
@@ -149,7 +156,7 @@ export async function startGraphTrial({ directory, storeRoot, request, env, unti
     await close()
     assertPublic(await readFile(file, 'utf8'))
     return { revisions, quietRewrite: false, localGraphPreserved: true, processPolls: events.length,
-      ...(checkPlain ? { plain: { archivePreserved: true, localEditPreserved: true, firstHitCurrent: true,
+      ...(checkPlain ? { plain: { portableText: Boolean(portableText), archivePreserved: true, localEditPreserved: true, firstHitCurrent: true,
         firstRefreshWithoutQuorum: true, lateOriginalRepaired: true } } : {}) }
   }
 

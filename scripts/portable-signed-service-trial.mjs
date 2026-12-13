@@ -22,7 +22,8 @@ const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.g
   'adapter-command': { type: 'string' }, 'adapter-arg': { type: 'string', multiple: true },
   'live-agent': { type: 'string' }, 'codex-home': { type: 'string' }, https: { type: 'boolean' },
   pull: { type: 'boolean' }, follow: { type: 'boolean' }, repair: { type: 'boolean' },
-  'plain-copies': { type: 'boolean' }, 'memory-graph': { type: 'boolean' }, 'operator-receipts': { type: 'boolean' }, 'operator-receipt-kit': { type: 'string' } } })
+  'portable-text': { type: 'boolean' }, 'plain-copies': { type: 'boolean' }, 'memory-graph': { type: 'boolean' }, 'operator-receipts': { type: 'boolean' }, 'operator-receipt-kit': { type: 'string' } } })
+assert.ok(!values['portable-text'] || values['plain-copies'], '--portable-text requires --plain-copies.')
 const testGraph = values['memory-graph'] || values['plain-copies']
 assert.ok(!testGraph || (values.follow && !values['adapter-command'] && !values['operator-receipts'] && !values.repair),
   'Use --memory-graph with --https --pull --follow and the installed receiver.')
@@ -45,6 +46,7 @@ const inheritedEnvironment = Object.fromEntries(['PATH', 'HOME', 'USERPROFILE', 
   .map((key) => [key, process.env[key]]))
 const issuer = 'pilot-issuer'
 const phases = cookiesCorrectionPhases()
+if (values['portable-text']) phases[0].markdown = phases[0].markdown.replaceAll('\n', '\r\n')
 const confidential = []
 const resources = []
 const evidence = { passed: false, scope: 'disposable publisher, separate local issuer and witness processes',
@@ -742,7 +744,7 @@ try {
       if (testGraph) {
         const { startGraphTrial } = await import('../integrations/mcp-memory/trial.mjs')
         graph = await startGraphTrial({ directory, storeRoot: installation.data, request: receiverRequest('recall'),
-          original: values['plain-copies'] ? proof.record.markdown : undefined,
+          portableText: values['portable-text'], original: values['plain-copies'] ? proof.record.markdown : undefined,
           env: { ...inheritedEnvironment, ...tlsEnvironment }, until, assertPublic })
         resources.push(graph)
         await graph.observe(proof.record)
