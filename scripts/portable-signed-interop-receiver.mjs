@@ -1625,7 +1625,7 @@ async function execute(input, ids, secrets, storeRoot) {
   }
 }
 
-async function inputCommand() {
+export async function readReceiverRequest() {
   const chunks = []
   let size = 0
   for await (const chunk of process.stdin) {
@@ -1647,20 +1647,10 @@ async function configuredStoreRoot() {
   return root
 }
 
-async function main() {
-  let storeRoot
-  try {
-    storeRoot = await configuredStoreRoot()
-  } catch {
-    console.error('Usage: node portable-signed-interop-receiver.mjs [--store-root <existing absolute directory>]')
-    process.exitCode = 2
-    return
-  }
-
+export async function receiveSignedCopies(input, storeRoot) {
   let ids = []
   let outcome = { records: [], complete: false }
   try {
-    const input = await inputCommand()
     requireValue(object(input))
     const configs = Array.isArray(input.publishers) ? input.publishers : []
     const members = Array.isArray(input.revision_witnesses?.members) ? input.revision_witnesses.members : []
@@ -1671,7 +1661,21 @@ async function main() {
     outcome = await execute(input, ids, secrets, storeRoot)
   } catch {}
   const returned = new Set(outcome.records.map(({ id }) => id))
-  console.log(JSON.stringify({ records: outcome.records, unavailable: ids.filter((id) => !returned.has(id)), complete: outcome.complete }))
+  return { records: outcome.records, unavailable: ids.filter((id) => !returned.has(id)), complete: outcome.complete }
+}
+
+async function main() {
+  let storeRoot
+  try {
+    storeRoot = await configuredStoreRoot()
+  } catch {
+    console.error('Usage: node portable-signed-interop-receiver.mjs [--store-root <existing absolute directory>]')
+    process.exitCode = 2
+    return
+  }
+
+  const input = await readReceiverRequest().catch(() => undefined)
+  console.log(JSON.stringify(await receiveSignedCopies(input, storeRoot)))
 }
 
 if (import.meta.main) await main()

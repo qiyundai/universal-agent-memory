@@ -203,6 +203,8 @@ On recall, set `operation` to `recall` and omit `bundle`. Keep the record ID and
 
 Set `pull` to `true` inside `issuer` to enable automatic replacement on recall. Supply the first signed bundle using `import` to establish the copy in this store. After another publication and witness delivery, repeat `recall` with the same copy ID. The receiver can fetch the new signed bundle from the configured issuer and uses its issuer key, publisher grants and witness policy to verify it before replacing the stored copy.
 
+For a local `@modelcontextprotocol/server-memory` graph, use the [background connector](../integrations/mcp-memory/README.md). It can refresh the graph even when no assistant is running. A client with graph search alone can then read the corrected note.
+
 An operator can schedule the same `recall` request for already imported copy IDs to refresh them before an assistant reads them. Use a single writer for each downstream projection and atomically update the requested IDs, including removing unavailable copies. A direct reader of an external snapshot sees the last applied result until its next update. Historical copies can still exist in the destination.
 
 With `pull` enabled, a recall shares issuer status checks across unchanged copies and groups publisher checks by configured authority. Each request checks at most 100 IDs and each returned copy retains its own revision, commitment and source witnesses. Older publishers that lack grouped witness support are checked using their original single-witness requests. New replacements still pass their individual admission checks. Raw downstream reads use no upstream quota. Each scheduled refresh still contacts the authorized services, including when nothing has changed.
@@ -252,6 +254,8 @@ Run `node scripts/portable-destination-concurrency-trial.mjs` after building to 
 Run `node scripts/portable-destination-receipt-concurrency-trial.mjs` after building to verify that unrelated corrections can land while a live proof is pending and that an observed source revision invalidates a stale derived copy even when the correction was installed through another copy.
 
 Run `npm run test:portable-signed-service-follow -- --adapter-command node --adapter-arg /path/to/your-adapter.mjs` to exercise source-driven corrections through your own adapter. The runner supplies disposable credentials and uses the [signed receiver protocol](./portability.md#test-a-signed-receiver-across-two-issuers).
+
+Install the connector dependencies with `npm ci --prefix integrations/mcp-memory --ignore-scripts`. Run `node scripts/portable-signed-service-trial.mjs --https --pull --follow --memory-graph` after building. The trial checks the graph before foreground recall at both corrections, including an interval without witness agreement. Add `--live-agent claude` to run a separate restricted Claude Code session at each of the three revisions. These sessions can search the stock graph only. The trial checks the version guidance and a random verification code from each revision.
 
 Use `npm run test:portable-signed-service-repair` to replace two acknowledged witness stores at the same endpoints and verify that the quiet follower restores quorum on the same receiving store.
 

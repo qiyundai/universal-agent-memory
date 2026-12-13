@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { makeFixture } from './fixture.mjs'
 import { derivedCommitment, issuerFingerprint, signDerived, verifyDerived } from './portable-attestations.mjs'
-import { portableAgentClients, runPortableAgent } from './portable-live-clients.mjs'
+import { portableAgentClients, runClaudeMemorySearch, runPortableAgent } from './portable-live-clients.mjs'
 import { openOperatorReceiptTrial } from './portable-operator-receipt-trial.mjs'
 import { signRevisionCheckpoint, verifyRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
 import { createPortableTestTls } from './portable-test-tls.mjs'
@@ -22,9 +22,13 @@ const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.g
   'adapter-command': { type: 'string' }, 'adapter-arg': { type: 'string', multiple: true },
   'live-agent': { type: 'string' }, 'codex-home': { type: 'string' }, https: { type: 'boolean' },
   pull: { type: 'boolean' }, follow: { type: 'boolean' }, repair: { type: 'boolean' },
-  'operator-receipts': { type: 'boolean' }, 'operator-receipt-kit': { type: 'string' } } })
+  'memory-graph': { type: 'boolean' }, 'operator-receipts': { type: 'boolean' }, 'operator-receipt-kit': { type: 'string' } } })
+const testGraph = values['memory-graph']
+assert.ok(!testGraph || (values.follow && !values['adapter-command'] && !values['operator-receipts'] && !values.repair),
+  'Use --memory-graph with --https --pull --follow and the installed receiver.')
 const testExchange = values.https && values.pull && !values.follow && !values['adapter-command']
 const client = values['live-agent']
+assert.ok(!testGraph || !client || client === 'claude', 'The direct MCP graph test uses Claude Code.')
 assert.ok(values['adapter-command'] || !values['adapter-arg'], 'Use --adapter-command with --adapter-arg.')
 assert.ok(!values.follow || (values.https && values.pull), 'Use --follow with --https --pull.')
 assert.ok(!values.repair || (values.https && values.pull && values.follow), 'Use --repair with --https --pull --follow.')
@@ -475,15 +479,21 @@ try {
   let follower
   let deliveryRestart
   let importRequests = 0
+  let graph
+  const graphSessions = new Set()
+  const graphAnswers = []
+  const receiverRequest = (operation, bundle, file = storeFile) => ({
+    operation, file, issuer: { name: issuer, endpoint: issuerEndpoint,
+      bearer: readIssuer, public_key: publicWire(signer.publicKey), ...(values.pull ? { pull: true } : {}) },
+    publishers: [{ endpoint: publisherEndpoint, space_id: fixture.space, bearer: fixture.clients.claude.token }],
+    revision_witnesses: { members: witnesses.map(({ endpoint, reader, keys }) => ({ endpoint: endpoint + '/check',
+      bearer: reader, public_key: publicWire(keys.publicKey) })), max_faults: 1 },
+    record_ids: [recordId], ...(bundle ? { bundle } : {}),
+  })
   const invoke = (operation, bundle, { trusted = true, file = storeFile } = {}) => {
     if (operation === 'import' && file === storeFile) importRequests++
     return runTrialAdapter(adapter, adapterArgs,
-      { operation, file, issuer: { name: issuer, endpoint: issuerEndpoint,
-        bearer: readIssuer, public_key: publicWire(signer.publicKey), ...(values.pull ? { pull: true } : {}) }, publishers: [{ endpoint: publisherEndpoint,
-        space_id: fixture.space, bearer: fixture.clients.claude.token }], revision_witnesses: {
-        members: witnesses.map(({ endpoint, reader, keys }) => ({ endpoint: endpoint + '/check',
-          bearer: reader, public_key: publicWire(keys.publicKey) })), max_faults: 1 },
-      record_ids: [recordId], ...(bundle ? { bundle } : {}) }, { cwd: installation?.root, tlsCaFile: trusted ? tls?.caFile : undefined }).then((result) => {
+      receiverRequest(operation, bundle, file), { cwd: installation?.root, tlsCaFile: trusted ? tls?.caFile : undefined }).then((result) => {
       assertPublic(JSON.stringify(result))
       return result
     })
@@ -663,6 +673,7 @@ try {
         const status = await witnessStatuses()
         assert.deepEqual(status.map(({ revision }) => revision), [2, 2, 1, 1])
         assert.deepEqual(status.map(({ commitment }) => commitment), [proof, proof, current, current].map(derivedCommitment))
+        if (graph) await graph.observe(null)
         staleRecall = await invoke('recall')
         assertWithheld(staleRecall, recordId)
         await follower.close()
@@ -717,15 +728,32 @@ try {
         }
         pull.rejectedResponse = index === 1 ? 'older-signed-bundle' : 'tampered-signature'
       }
+      if (graph) await graph.observe(proof.record)
       const beforePull = bundleRequests
       assert.deepEqual(await invoke('recall'), exactCopy(proof.record))
       if (issuerProxy) {
         pull.bundleRequests = bundleRequests - beforePull
-        assert.ok(pull.bundleRequests > 0, 'The replacement recall did not fetch a bundle from the issuer.')
+        if (graph) assert.equal(pull.bundleRequests, 0, 'The graph did not refresh the copy before foreground recall.')
+        else assert.ok(pull.bundleRequests > 0, 'The replacement recall did not fetch a bundle from the issuer.')
       }
       pulls.push(pull)
     } else {
       assert.deepEqual(await invoke('import', artifact.bundle), exactCopy(proof.record))
+      if (testGraph) {
+        const { startGraphTrial } = await import('../integrations/mcp-memory/trial.mjs')
+        graph = startGraphTrial({ directory, storeRoot: installation.data, request: receiverRequest('recall'),
+          env: { ...inheritedEnvironment, ...tlsEnvironment }, until, assertPublic })
+        resources.push(graph)
+        await graph.observe(proof.record)
+      }
+    }
+    if (graph && client) {
+      const model = await runClaudeMemorySearch({ directory, prompt: cookiesPrompt, graphFile: graph.file })
+      assert.ok(model.session && !graphSessions.has(model.session))
+      graphSessions.add(model.session)
+      const answer = responseObject(model.answer.trim().replace(/^\x60{3}(?:json)?\s*\n([\s\S]*?)\n\x60{3}$/iu, '$1'))
+      assert.deepEqual(answer, phase.answer)
+      graphAnswers.push({ revision: proof.record.revision, searches: model.searches, answer })
     }
     const beforeQuiet = bundleRequests
     const recall = await invoke('recall')
@@ -753,6 +781,10 @@ try {
       evidence.restarted = { issuer: true, witnesses: witnesses.length, sameStore: true,
         ...(values.follow ? { servedBundleIdentical: true } : { publicationReplayIdentical: true }) }
     }
+  }
+  if (graph) {
+    evidence.memoryGraph = await graph.finish()
+    if (client) evidence.memoryGraph.direct = { client, sessions: graphSessions.size, answers: graphAnswers }
   }
   if (receiptTrial) evidence.operatorReceipts = await receiptTrial.verify()
   if (values.pull) {
@@ -884,7 +916,7 @@ try {
         ...(values.pull ? { outOfRootRecallWithheld: true } : { outOfRootImportWithheld: true }), outOfRootFileCreated: false, outOfRootHttpRequests: 0 }
     }
   }
-  if (client) {
+  if (client && !graph) {
     let observed = false
     const recipient = await openPortableRecipient(new Map([[client, async () => {
       const recall = await invoke('recall')

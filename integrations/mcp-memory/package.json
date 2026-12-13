@@ -1,0 +1,8 @@
+{
+  "name": "uam-mcp-memory",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/server-memory": "2.2.3"
+  }
+}

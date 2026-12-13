@@ -38,6 +38,24 @@ jobs:
         run: node scripts/portable-signed-service-trial.mjs --https --pull
       - name: Verify source edits and capture operator receipts from live services
         run: node scripts/portable-signed-service-trial.mjs --https --pull --follow --operator-receipts
+      - name: Verify background corrections in the MCP memory server graph
+        run: |
+          npm ci --prefix integrations/mcp-memory --ignore-scripts --no-audit --no-fund
+          node --test integrations/mcp-memory/project.test.mjs
+          node scripts/portable-signed-service-trial.mjs --https --pull --follow --memory-graph
+      - name: Upload the MCP memory connector
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: portable-mcp-memory
+          path: |
+            integrations/mcp-memory/README.md
+            integrations/mcp-memory/package.json
+            integrations/mcp-memory/package-lock.json
+            integrations/mcp-memory/project.mjs
+            integrations/mcp-memory/project.test.mjs
+            scripts/portable-signed-interop-receiver.mjs
+            LICENSE
+          if-no-files-found: error
       - name: Verify quiet destination refresh under a shared source quota
         run: node scripts/portable-destination-refresh-trial.mjs
       - name: Verify scoped destination retry pacing across receiver restart

@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { stat, unlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 export const portableAgentClients = Object.freeze(['codex', 'claude'])
 
@@ -41,11 +42,11 @@ function codexArgs(endpoint) {
     '-c', 'mcp_servers.recipient.required=true', '-c', 'model_reasoning_effort="low"']
 }
 
-function claudeArgs(config) {
+function claudeArgs(config, allowed = 'mcp__recipient__read_copied_notes') {
   return ['--print', '--restricted', '--strict-mcp-config', '--mcp-config', config, '--no-session-persistence',
     '--settings', '{"autoMemoryEnabled":false,"disableClaudeAiConnectors":true,"syncClaudeAiSkills":false,"syncClaudeAiPlugins":false}',
     '--disable-slash-commands', '--output-format', 'stream-json', '--verbose', '--tools', '',
-    '--allowedTools', 'mcp__recipient__read_copied_notes', '--permission-prompts', 'none', '--effort', 'low']
+    '--allowedTools', allowed, '--permission-prompts', 'none', '--effort', 'low']
 }
 
 function captureAgent(executable, args, cwd, env) {
@@ -89,7 +90,7 @@ function captureAgent(executable, args, cwd, env) {
 }
 
 function stripCredentials(text, token) {
-  return text.replaceAll(token, '[redacted]')
+  return (token ? text.replaceAll(token, '[redacted]') : text)
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/giu, 'Bearer [redacted]')
     .replace(/\b((?:(?:access|refresh|id)[_ -]?token|api[_ -]?key)["']?\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{12,}/giu,
       '$1[redacted]')
@@ -115,7 +116,7 @@ function readOutcome(output, token) {
     }
   }
   return { session: typeof session === 'string' && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/iu.test(session) &&
-      !session.includes(token) ? session : '',
+      (!token || !session.includes(token)) ? session : '',
     answer: typeof answer === 'string' ? stripCredentials(answer, token) : '' }
 }
 
@@ -148,5 +149,27 @@ export async function runPortableAgent(client, { endpoint, token, directory, pro
       (outcome.session && outcome.answer ? '' : 'The client returned no completed answer.') }
   } finally {
     if (config) await unlink(config)
+  }
+}
+
+export async function runClaudeMemorySearch({ directory, prompt, graphFile }) {
+  const tool = 'mcp__graph__search_nodes'
+  const server = fileURLToPath(new URL('../integrations/mcp-memory/node_modules/@modelcontextprotocol/server-memory/dist/index.js', import.meta.url))
+  const config = join(directory, `graph-mcp-${randomUUID()}.json`)
+  const env = Object.fromEntries(environmentKeys.filter((key) => process.env[key] !== undefined)
+    .map((key) => [key, process.env[key]]))
+  await writeFile(config, JSON.stringify({ mcpServers: { graph: { command: process.execPath,
+    args: [server], env: { MEMORY_FILE_PATH: graphFile } } } }), { flag: 'wx', mode: 0o600 })
+  try {
+    const executable = process.platform === 'win32' ? 'claude.exe' : 'claude'
+    const { exitCode, output } = await captureAgent(executable, [...claudeArgs(config, tool), '--', prompt], directory, env)
+    const calls = output.split(/\r?\n/u).filter((line) => line.startsWith('{'))
+      .flatMap((line) => JSON.parse(line).message?.content ?? []).filter((item) => item.type === 'tool_use')
+    if (exitCode !== 0 || !calls.length || calls.some(({ name }) => name !== tool)) {
+      throw new Error('Expected the fresh session to use only graph search.')
+    }
+    return { ...readOutcome(output), searches: calls.length }
+  } finally {
+    await unlink(config)
   }
 }
