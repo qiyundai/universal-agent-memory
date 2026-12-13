@@ -131,9 +131,12 @@ async function fetchProof(url, options) {
   return response
 }
 
+const observerOptions = Object.freeze({ readOnly: true, timeout: 1000 })
+
 function stored(file, id) {
-  const database = new DatabaseSync(file, { readOnly: true })
+  const database = new DatabaseSync(file, observerOptions)
   try {
+    database.exec('BEGIN')
     const copy = database.prepare('SELECT revision, payload, signature FROM copies WHERE id = ?').get(id)
     const floor = database.prepare('SELECT revision FROM observed WHERE id = ?').get(id)
     const target = database.prepare('SELECT subscription FROM targets WHERE id = ?').get(id)
@@ -151,7 +154,7 @@ function receipt(proof) {
 }
 
 function publisherFloor(file, { endpoint, space_id, record_id }) {
-  const database = new DatabaseSync(file, { readOnly: true })
+  const database = new DatabaseSync(file, observerOptions)
   try {
     const floor = database.prepare('SELECT revision, unavailable FROM publisher_observed WHERE authority = ? AND record_id = ?')
       .get(JSON.stringify([endpoint, space_id]), record_id)
@@ -162,7 +165,7 @@ function publisherFloor(file, { endpoint, space_id, record_id }) {
 }
 
 function journalHead(file) {
-  const database = new DatabaseSync(file, { readOnly: true })
+  const database = new DatabaseSync(file, observerOptions)
   try {
     return database.prepare('SELECT max(sequence) AS head FROM receiver_issuer_revisions').get().head
   } finally {
@@ -171,8 +174,9 @@ function journalHead(file) {
 }
 
 function receiverJournal(file, ids) {
-  const db = new DatabaseSync(file, { readOnly: true })
+  const db = new DatabaseSync(file, observerOptions)
   try {
+    db.exec('BEGIN')
     const scope = db.prepare('SELECT subscription, membership, cursor, through, pending FROM scope WHERE slot = 1').get()
     const observed = db.prepare('SELECT revision FROM observed WHERE id = ?')
     return { ...scope, observed: ids.map((id) => observed.get(id)?.revision) }
@@ -182,7 +186,7 @@ function receiverJournal(file, ids) {
 }
 
 function watchedTargets(file) {
-  const db = new DatabaseSync(file, { readOnly: true })
+  const db = new DatabaseSync(file, observerOptions)
   try {
     return new Map(db.prepare('SELECT id, subscription FROM targets').all().map(({ id, subscription }) => [id, subscription]))
   } finally {
@@ -195,7 +199,7 @@ function exact(record) {
 }
 
 async function waitForWitnessFloor(file, member, id, expected) {
-  const db = new DatabaseSync(file, { readOnly: true })
+  const db = new DatabaseSync(file, observerOptions)
   try {
     const read = db.prepare('SELECT revision, commitment, conflict FROM quorum_observed WHERE member_key = ? AND id = ?')
     for (let attempt = 0; attempt < 80; attempt++) {
