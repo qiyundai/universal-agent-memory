@@ -123,9 +123,11 @@ export async function openProjection({ graphFile, storeRoot, request: input, pla
     throw error
   }
 
+  const pendingPages = new Map()
   async function withPlainCopies(apply, prior = []) {
     requireValid(plainType && db.isOpen && await regularFile(state) === state)
     return withMarkdownHistory(state, identity, plainType, async (onStoredDigests, issuerCache) => {
+      if (issuerCache) issuerCache.pendingPages = pendingPages
       const result = await receiveSignedCopies(request, root, { onStoredDigests, portableText, history: issuerCache })
       if (prior.length) {
         requireValid(result.complete && result.records.length === request.record_ids.length)
@@ -164,7 +166,11 @@ export async function openProjection({ graphFile, storeRoot, request: input, pla
       if (db.isTransaction) db.exec('ROLLBACK')
     }
   }
-  return { refresh, readCurrent, close: () => db.close() }
+  function close() {
+    pendingPages.clear()
+    db.close()
+  }
+  return { refresh, readCurrent, close }
 }
 
 async function main() {

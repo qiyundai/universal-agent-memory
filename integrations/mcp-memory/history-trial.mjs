@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { copyFile, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { KnowledgeGraphManager } from '@modelcontextprotocol/server-memory/dist/index.js'
 import { derivedCommitment, inspectDerived } from '../../scripts/portable-attestations.mjs'
@@ -99,9 +100,9 @@ try {
   const before = await readFile(graphFile)
   assert.equal((await manager.searchNodes(query)).entities[0].name, 'Old archive')
 
-  async function check(label, expectedPages, expectedCalls) {
+  async function check(label, expectedPages, expectedCalls, session) {
     transfers.length = 0
-    const projection = await openProjection({ graphFile, storeRoot: directory, request, plainType, issuerHistory: true })
+    const projection = session ?? await openProjection({ graphFile, storeRoot: directory, request, plainType, issuerHistory: true })
     try {
       const read = projection.readCurrent((graph, lookup, count) =>
         searchCurrent(graph, lookup, { query, limit: 1, observationLimit: 1 }, count))
@@ -115,7 +116,7 @@ try {
       assert.equal(transfers.reduce((sum, row) => sum + row.pages, 0), expectedPages)
       phases.push({ label, revision: current.revision, withheld: Boolean(fault), transfers: transfers.slice() })
     } finally {
-      projection.close()
+      if (!session) projection.close()
     }
   }
 
@@ -160,8 +161,28 @@ try {
   await check('cold', 4, 2)
   await check('restart', 0, 0)
   await agent(migration)
-  await advance(301)
-  witness.accept(current.checkpoint)
+  const retryGraph = join(directory, 'retry.jsonl')
+  await copyFile(graphFile, retryGraph)
+  const retry = await openProjection({ graphFile: retryGraph, storeRoot: directory, request, plainType, issuerHistory: true })
+  try {
+    fault = 'tampered'
+    await check('partial', 4, 2, retry)
+    const db = new DatabaseSync(retryGraph + '.uam.sqlite', { readOnly: true })
+    try {
+      for (const table of ['markdown_heads', 'markdown_pages']) {
+        assert.equal(db.prepare('SELECT count(*) AS n FROM ' + table).get().n, 0)
+      }
+      assert.equal(db.prepare('SELECT count(*) AS n FROM markdown_history').get().n, 1)
+    } finally {
+      db.close()
+    }
+    fault = undefined
+    await advance(301)
+    witness.accept(current.checkpoint)
+    await check('resume-after-edit', 1, 2, retry)
+  } finally {
+    retry.close()
+  }
   assert.deepEqual(await post('/history-pages', page, bearer), { pages: null })
   await check('next', 0, 1)
   await agent(corrected)

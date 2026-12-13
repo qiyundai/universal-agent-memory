@@ -1394,6 +1394,8 @@ export function verifiedMarkdownHistory(envelope, authority, head) {
 async function collectMarkdownHistory(config, copies) {
   const entries = []
   const pending = []
+  const staged = config.history.pendingPages
+  const reusable = new Set()
   const column = config.portableText ? 2 : 1
   const needed = copies.map(({ origins }) => origins[0]).filter((head) => !config.history.has(head.id, head.commitment))
   for (const batch of batches(needed, 16)) {
@@ -1406,9 +1408,20 @@ async function collectMarkdownHistory(config, copies) {
       const entry = { id: head.id, commitment: head.commitment, digests: prior.map((row) => row[column]), pages }
       entries.push(entry)
       for (const ref of pages) {
-        if (!config.history.hasPage?.(head.id, ref)) pending.push({ record: records[index], ref, entry })
+        if (config.history.hasPage?.(head.id, ref)) continue
+        const key = JSON.stringify([head.id, ref])
+        const cached = staged?.get(key)
+        if (cached === undefined) pending.push({ record: records[index], ref, entry, key })
+        else {
+          const rows = verifiedMarkdownPage(JSON.parse(cached), ref)
+          entry.digests.push(...rows.map((row) => row[column]))
+          reusable.add(key)
+        }
       }
     }
+  }
+  if (staged) {
+    for (const key of staged.keys()) if (!reusable.has(key)) staged.delete(key)
   }
   for (const batch of batches(pending, 100)) {
     const groups = new Map()
@@ -1419,8 +1432,9 @@ async function collectMarkdownHistory(config, copies) {
     const reply = await issuerCall(config, 'history-pages', { records: [...groups.values()] })
     const { pages } = fields(reply, ['pages'])
     requireValue(Array.isArray(pages) && pages.length === batch.length)
-    for (const [index, { entry, ref }] of batch.entries()) {
+    for (const [index, { entry, ref, key }] of batch.entries()) {
       const rows = verifiedMarkdownPage(pages[index], ref)
+      staged?.set(key, JSON.stringify(rows))
       entry.digests.push(...rows.map((row) => row[column]))
     }
   }
@@ -1783,6 +1797,7 @@ export async function receiveSignedCopies(input, storeRoot, { onStoredDigests, p
       return { records: [], unavailable: ids, complete: false }
     }
     history.save(outcome.history)
+    history.pendingPages?.clear()
   }
   const returned = new Set(outcome.records.map(({ id }) => id))
   return { records: outcome.records, unavailable: ids.filter((id) => !returned.has(id)), complete: outcome.complete }
