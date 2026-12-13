@@ -28,6 +28,8 @@ jobs:
       - run: npm test
       - name: Verify two corrections through an independent receiver
         run: node scripts/portable-interop-trial.mjs
+      - name: Check local Markdown copy review and summary privacy
+        run: python3 -I -B test/test_portable_copy_review.py
       - name: Verify two Markdown corrections from a Git publisher
         run: python3 -B scripts/portable-git-publisher-trial.py
       - name: Verify correction delivery through separate signed services

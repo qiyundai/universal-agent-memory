@@ -2,6 +2,8 @@
 
 The signed host runs separately from the UAM Worker. The issuer serves revision metadata from its copy database. A local command reads a source Markdown note, preserves its text and assigns a stable signed copy ID. A separate witness persists issuer-signed checkpoints and answers nonce-bound revision challenges. Both services bind to loopback. Use an HTTPS reverse proxy for remote readers and checkpoint senders.
 
+For a local first pass, [review copied Markdown](./portable-copy-review.md) against a source edit and check for missing linked files using only Python.
+
 ## Can a retry teach the next agent?
 
 After `npm ci`, `npm run build` and `npm ci --prefix integrations/mcp-memory --ignore-scripts`, run `node integrations/mcp-memory/outcome-trial.mjs`. CI uses scripted choices to check the signed delivery path, including a second change to v2 and a rollback to the original field. Add `--live-agent` to run four fresh sessions with an authenticated Claude CLI. This uses the configured account and sends synthetic task data to the model. Results go to `.generated/outcome-*/evidence.json`.
