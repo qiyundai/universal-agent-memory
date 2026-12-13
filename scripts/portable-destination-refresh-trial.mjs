@@ -163,7 +163,7 @@ try {
       const calls = issuerRequests.filter((row) => row.phase === phase && row.method === 'readPublishedHistories')
       const source = sourceRequests.filter((row) => row.phase === phase)
       assert.equal(calls.length, expected)
-      assert.equal(source.length, expected + 2)
+      assert.equal(source.length, expected ? expected + 4 : 2)
       assert.ok(source.every(({ status }) => status === 200))
       output.push({ phase, available: result.records.length, historyRequests: calls.length, sourceRequests: source.length })
     }

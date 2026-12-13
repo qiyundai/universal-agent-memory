@@ -143,7 +143,7 @@ export function openMarkdownHistory(db, type, { portableText = false } = {}) {
           const owner = fingerprint('owner', id)
           clear.run(owner)
           for (const ref of pages) insert.run(owner, fingerprint('page', domain, id, ref))
-          for (const digest of digests) indexBody(id, digest)
+          for (const digest of digests) remember.run(fingerprint(domain, digest), owner)
           update.run(owner, fingerprint('head', domain, id, commitment))
         }
       },

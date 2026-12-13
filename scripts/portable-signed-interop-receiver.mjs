@@ -1391,6 +1391,34 @@ export function verifiedMarkdownHistory(envelope, authority, head) {
   return manifest.prior
 }
 
+async function* historyReplies(config, operation, items, batchSize, requestRecords) {
+  for (const group of batches(batches(items, batchSize), 8)) {
+    config.signal.throwIfAborted()
+    const outcomes = await Promise.allSettled(group.map(async (batch) => {
+      const records = requestRecords(batch)
+      const reply = await issuerCall(config, operation, { records })
+      return { batch, records, reply }
+    }))
+    for (const outcome of outcomes) {
+      if (outcome.status === 'rejected') throw outcome.reason
+      yield outcome.value
+    }
+  }
+}
+
+function historyHeads(batch) {
+  return batch.map(({ id, revision, commitment }) => ({ record_id: id, revision, commitment }))
+}
+
+function historyPageRequests(batch) {
+  const groups = new Map()
+  for (const { record, ref } of batch) {
+    if (!groups.has(record)) groups.set(record, { ...record, digests: [] })
+    groups.get(record).digests.push(ref[2])
+  }
+  return [...groups.values()]
+}
+
 async function collectMarkdownHistory(config, copies) {
   const entries = []
   const pending = []
@@ -1398,9 +1426,7 @@ async function collectMarkdownHistory(config, copies) {
   const reusable = new Set()
   const column = config.portableText ? 2 : 1
   const needed = copies.map(({ origins }) => origins[0]).filter((head) => !config.history.has(head.id, head.commitment))
-  for (const batch of batches(needed, 16)) {
-    const records = batch.map(({ id, revision, commitment }) => ({ record_id: id, revision, commitment }))
-    const reply = await issuerCall(config, 'history', { records })
+  for await (const { batch, records, reply } of historyReplies(config, 'history', needed, 16, historyHeads)) {
     const { histories } = fields(reply, ['histories'])
     requireValue(Array.isArray(histories) && histories.length === batch.length)
     for (const [index, head] of batch.entries()) {
@@ -1423,13 +1449,7 @@ async function collectMarkdownHistory(config, copies) {
   if (staged) {
     for (const key of staged.keys()) if (!reusable.has(key)) staged.delete(key)
   }
-  for (const batch of batches(pending, 100)) {
-    const groups = new Map()
-    for (const { record, ref } of batch) {
-      if (!groups.has(record)) groups.set(record, { ...record, digests: [] })
-      groups.get(record).digests.push(ref[2])
-    }
-    const reply = await issuerCall(config, 'history-pages', { records: [...groups.values()] })
+  for await (const { batch, reply } of historyReplies(config, 'history-pages', pending, 100, historyPageRequests)) {
     const { pages } = fields(reply, ['pages'])
     requireValue(Array.isArray(pages) && pages.length === batch.length)
     for (const [index, { entry, ref, key }] of batch.entries()) {
@@ -1502,6 +1522,12 @@ async function recallAndPull(db, config) {
     const result = { records: current.map(({ record }) => record), complete: complete && current.length === retained.length }
     if (config.history && result.complete && current.length === config.ids.length) {
       result.history = await collectMarkdownHistory(config, current)
+      if (result.history.length) {
+        const latest = await verifyQuietOrigins(db, config, current)
+        requireValue(latest.complete && latest.verified.length === current.length)
+        const final = await verifyQuietPublishers(db, { ...config, publisherHeads: new Map() }, current)
+        requireValue(final.complete && final.verified.size === current.length && !config.signal.aborted)
+      }
     }
     if (replacements.size) {
       const remainingCopies = copies.filter(({ record }) => !replacements.has(record.id))
