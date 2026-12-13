@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { copyFile, readFile, stat } from 'node:fs/promises'
+import { copyFile, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
@@ -45,7 +45,65 @@ async function seedPlainGraph(manager, original, format) {
   }
 }
 
-export async function startGraphTrial({ directory, storeRoot, request, env, until, assertPublic, original, portableText }) {
+async function startSearchTrial({ directory, storeRoot, request, env, assertPublic, original }) {
+  const file = join(directory, 'mixed.jsonl')
+  const manager = new KnowledgeGraphManager(file)
+  const archives = Array.from({ length: 50 }, (_, i) => ({
+    name: 'Historical snapshot ' + i, entityType: 'Archive', observations: [original],
+  }))
+  const copy = { name: plainName, entityType: plainType, observations: [annotation, windowsCopy(original)] }
+  const edited = { name: 'Local variation', entityType: plainType, observations: [original + '\nKeep my local caveat.'] }
+  const relation = { from: plainName, relationType: 'mentions', to: neighbor.name }
+  await manager.createEntities([...archives, neighbor, edited, copy])
+  await manager.createRelations([relation])
+  const before = await readFile(file)
+  const raw = await manager.searchNodes('cookies', { limit: 50 })
+  assert.deepEqual(raw.entities, archives)
+  const config = join(storeRoot, 'graph-search-request.json')
+  const probe = fileURLToPath(new URL('../../scripts/portable-search-probe.py', import.meta.url))
+  const search = fileURLToPath(new URL('./search.mjs', import.meta.url))
+  const args = [search, '--graph', file, '--store-root', storeRoot, '--request', config, '--follow-plain-type', plainType,
+    '--portable-text', '--max-results', '1', '--max-observations', '1']
+  await writeFile(config, JSON.stringify({ api_version: 1, ...request }), { flag: 'wx', mode: 0o600 })
+  const revisions = []
+  async function observe(record) {
+    const queries = [{ query: 'cookies', limit: 1, observationLimit: 1 }]
+    if (record) queries.push({ query: 'In the Next.js 14 App Router', limit: 100, observationLimit: 100 }, { query: 'Kitchen' })
+    const results = await new Promise((resolve, reject) => {
+      const python = process.platform === 'win32' ? 'python' : 'python3'
+      const child = execFile(python, ['-B', probe, process.execPath, ...args],
+        { env, windowsHide: true, timeout: 90000 }, (error, stdout, stderr) => {
+          if (error || stderr) reject(new Error('Independent MCP search failed.'))
+          else resolve(stdout)
+        })
+      child.stdin.on('error', () => {})
+      child.stdin.end(JSON.stringify(queries))
+    })
+    assertPublic(results)
+    const [current, former, local] = JSON.parse(results)
+    if (record) {
+      assert.deepEqual(current, { entities: [{ ...copy, observations: [windowsCopy(record.markdown)], observationCount: 2 }],
+        relations: [relation] })
+      assert.deepEqual(former, current)
+      assert.deepEqual(local, { entities: [{ ...neighbor, observationCount: 1 }], relations: [relation] })
+    } else {
+      assert.deepEqual(current, { error: [{ type: 'text', text: 'Current memory could not be verified.' }] })
+    }
+    assert.deepEqual(await readFile(file), before)
+    revisions.push({ revision: record?.revision ?? null, queries: queries.length })
+  }
+  async function finish() {
+    assert.deepEqual(await readFile(file), before)
+    return { revisions, boundedSearch: { archivesFirst: archives.length, localEditBeforeImport: true, rawGraphUnchanged: true,
+      client: 'python-stdio', priorWording: true, maxResults: 1, maxObservations: 1 } }
+  }
+  return { file, searchServer: { args, env: { NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS } }, observe, finish,
+    close: () => unlink(config) }
+}
+
+export async function startGraphTrial(config) {
+  if (config.boundedSearch) return startSearchTrial(config)
+  const { directory, storeRoot, request, env, until, assertPublic, original, portableText } = config
   const file = join(directory, 'memory.jsonl')
   const manager = new KnowledgeGraphManager(file)
   const format = portableText ? windowsCopy : (text) => text

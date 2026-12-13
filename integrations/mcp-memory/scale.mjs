@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { KnowledgeGraphManager } from '@modelcontextprotocol/server-memory/dist/index.js'
 import { withMarkdownHistory } from './plain.mjs'
 import { saveChanges, updateGraph } from './project.mjs'
+import { searchCurrent } from './search.mjs'
 
 const directory = await mkdtemp(join(tmpdir(), 'uam-graph-scale-'))
 const graph = new KnowledgeGraphManager(join(directory, 'mixed.jsonl'))
@@ -65,16 +66,24 @@ async function measure() {
   assert.equal(hits.entities.length, rank)
   assert.ok(hits.entities.slice(0, -1).every((entity) => entity.entityType === 'Archive'))
   assert.deepEqual(hits.entities.at(-1).observations, [windows(target.markdown)])
+  const begin = performance.now()
+  const { changes: bounded } = await withMarkdownHistory(file, 'local', type, async () => ({ records: latest }),
+    async (_, resolve) => searchCurrent(await graph.readGraph(), resolve, { query: target.id, limit: 1, observationLimit: 1 }),
+    { portableText: true })
+  const searchMs = Math.round(performance.now() - begin)
+  assert.equal(bounded.entities.length, 1)
+  assert.deepEqual(bounded.entities[0].observations, [windows(target.markdown)])
+  assert.equal((await stat(graph.memoryFilePath, { bigint: true })).mtimeNs, saved.mtimeNs)
   for (const selection of [original, corrected, latest]) {
     assert.equal(await updateGraph(dedicated, 'uam:trial:', selection), selection.length)
   }
   const current = await dedicated.searchNodes(target.id, { limit: 1 })
   assert.equal(current.entities.length, 1)
   assert.equal(JSON.parse(current.entities[0].observations[0].slice(6)).markdown, target.markdown)
-  return { scope: 'synthetic local graph writes and stock search, excluding verification and network',
+  return { scope: 'synthetic local writes, stock and bounded searches, excluding verification and network',
     entities: entities.length, sources: latest.length, archives: copies, edited: copies, eligibleCopies: copies,
     graphBytes: Number(saved.size), initial, first, second, quiet,
-    archiveFirstSearch: { query: target.id, firstCorrectedRank: rank, dedicatedGraphRank: 1 } }
+    archiveFirstSearch: { query: target.id, firstCorrectedRank: rank, dedicatedGraphRank: 1, boundedRank: 1, searchMs } }
 }
 
 try {

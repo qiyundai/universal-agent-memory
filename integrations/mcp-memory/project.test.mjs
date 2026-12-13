@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { KnowledgeGraphManager } from '@modelcontextprotocol/server-memory/dist/index.js'
 import { openMarkdownHistory, withMarkdownHistory } from './plain.mjs'
 import { openProjection, saveChanges, updateGraph } from './project.mjs'
+import { searchCurrent } from './search.mjs'
 
 const prefix = 'uam:test:'
 const note = (id, revision = 1) => ({ id, revision, title: 'Note ' + id, markdown: 'Guidance ' + revision })
@@ -357,5 +358,80 @@ test('a signed guide describing the placeholder prefix remains trackable', () =>
     assert.deepEqual(graph.entities, [node('guide', 'New guide\r\n')])
   } finally {
     db.close()
+  }
+})
+
+function historyForSearch(t) {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  return openMarkdownHistory(db, plainType, portable)
+}
+
+test('a query for retired terminology reaches the approved body even if only an archive has the old wording', (t) => {
+  const history = historyForSearch(t)
+  const original = 'Install with npm'
+  const current = 'Install with pnpm'
+  history.match([{ id: 'guide', markdown: original }])
+  const { resolve } = history.prepare([{ id: 'guide', markdown: current }])
+  const archive = { ...node('snapshot', original), entityType: 'Archive' }
+  const local = node('local', 'a personal note', 'Install with npm for legacy demos')
+  const active = node('live', 'personal annotation', current + '\r\n')
+  const relation = { from: 'live', to: 'local', relationType: 'mentions' }
+  const graph = { entities: [local, active, archive], relations: [relation] }
+  const before = structuredClone(graph)
+  const result = searchCurrent(graph, resolve, { query: 'with npm', limit: 1, observationLimit: 1 })
+  assert.deepEqual(result, { entities: [{ ...node('live', current + '\r\n'), observationCount: 2 }], relations: [relation] })
+  const all = searchCurrent(graph, resolve, { query: 'Install' })
+  assert.deepEqual(all.entities.map((row) => row.name), ['live', 'local'])
+  assert.deepEqual(all.entities[1].observations, [...local.observations].reverse())
+  assert.deepEqual(searchCurrent(graph, resolve, { query: 'annotation' }).entities, [active])
+  assert.deepEqual(searchCurrent(graph, resolve, { query: 'PNPM', observationLimit: 0 }).entities,
+    [{ ...node('live'), observationCount: 2 }])
+  assert.deepEqual(graph, before)
+  assert.deepEqual(searchCurrent({ entities: [archive], relations: [] }, resolve, { query: 'with npm' }).entities, [])
+})
+
+test('two search slots cover the Friday preference and Finance exception before duplicate copies', (t) => {
+  const history = historyForSearch(t)
+  const preference = 'Friday demos are usually in the morning.'
+  const exception = 'On Friday when Finance attends use the afternoon.'
+  const { resolve } = history.prepare([{ id: 'a', markdown: preference }, { id: 'b', markdown: exception }])
+  const duplicates = Array.from({ length: 50 }, (_, i) => node('copy-' + i, preference))
+  for (const extra of [[], [preference]]) {
+    const graph = { entities: [...duplicates, node('other', ...extra, exception)], relations: [] }
+    const result = searchCurrent(graph, resolve, { query: 'Friday', limit: 2, observationLimit: 1 })
+    assert.deepEqual(result.entities.map(({ observations }) => observations), [[preference], [exception]])
+    assert.equal(searchCurrent(graph, resolve, { query: 'Friday' }).entities.length, 51)
+  }
+})
+
+test('ambiguous, deselected and held observations stay hidden while unrelated notes remain available', (t) => {
+  const history = historyForSearch(t)
+  const guide = { id: 'a', markdown: 'Install the obsolete version' }
+  const graph = { entities: [node('guide', guide.markdown)], relations: [] }
+  history.match([guide])
+  history.match([])(graph)
+  const marker = graph.entities[0].observations[0]
+  graph.entities.push(node('copy', marker), node('local', 'Install my local version'), node('duplicate', guide.markdown))
+  const search = (records) => searchCurrent(graph, history.prepare(records).resolve, { query: 'Install' }).entities
+  assert.deepEqual(search([]), [graph.entities[2]])
+  const latest = { id: 'a', markdown: 'Install the current version' }
+  assert.deepEqual(search([latest]).map(({ name }) => name), ['guide', 'duplicate', 'local'])
+  assert.deepEqual(search([latest, { id: 'b', markdown: latest.markdown }]), [graph.entities[2]])
+  assert.deepEqual(search([latest]), [graph.entities[2]])
+  assert.deepEqual(graph.entities[0].observations, [marker])
+})
+
+test('incomplete recall cannot fall back to searching unverified graph contents', async (t) => {
+  const config = await fixture(t)
+  await config.manager.createEntities([node('guide', 'old command')])
+  const projection = await openProjection({ ...config, plainType })
+  try {
+    let called = false
+    await assert.rejects(projection.readCurrent(() => { called = true }))
+    assert.equal(called, false)
+    assert.deepEqual((await config.manager.readGraph()).entities, [node('guide', 'old command')])
+  } finally {
+    projection.close()
   }
 })

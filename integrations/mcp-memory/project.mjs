@@ -114,12 +114,27 @@ export async function openProjection({ graphFile, storeRoot, request: input, pla
     throw error
   }
 
+  async function withPlainCopies(apply) {
+    requireValid(plainType && db.isOpen && await regularFile(state) === state)
+    return withMarkdownHistory(state, identity, plainType,
+      (onStoredDigests) => receiveSignedCopies(request, root, { onStoredDigests, portableText }),
+      apply, { portableText })
+  }
+
+  async function readCurrent(read) {
+    const { changes } = await withPlainCopies(async (_, resolve, result) => {
+      requireValid(result.complete && result.records.length === request.record_ids.length)
+      requireValid(await regularFile(path) === path)
+      const { graph, unreadable } = await manager.loadGraphWithUnreadable()
+      requireValid(!unreadable.length)
+      return read(graph, resolve)
+    })
+    return changes
+  }
+
   async function refresh() {
     if (plainType) {
-      requireValid(db.isOpen && await regularFile(state) === state)
-      const { result, changes } = await withMarkdownHistory(state, identity, plainType,
-        (onStoredDigests) => receiveSignedCopies(request, root, { onStoredDigests, portableText }),
-        (replace) => saveChanges(manager, replace), { portableText })
+      const { result, changes } = await withPlainCopies((replace) => saveChanges(manager, replace))
       return { complete: result.complete && !changes.ambiguous, available: result.records.length,
         withheld: request.record_ids.length - result.records.length, ...changes }
     }
@@ -133,7 +148,7 @@ export async function openProjection({ graphFile, storeRoot, request: input, pla
       if (db.isTransaction) db.exec('ROLLBACK')
     }
   }
-  return { refresh, close: () => db.close() }
+  return { refresh, readCurrent, close: () => db.close() }
 }
 
 async function main() {

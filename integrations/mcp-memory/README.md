@@ -92,7 +92,24 @@ Corrections retain the destination's recognizable format. A line with no newline
 
 The stock search returns matching entities in file order. If an archive comes first, a client reading just one hit can still use old guidance. For clients that should see only the selected records, run the default connector against a separate, initially empty JSONL file using the same signed recall request. Point that client's `MEMORY_FILE_PATH` at the separate file. Keep other writers out of it. This trades access to local notes and relationships for a narrower search. It still has the usual polling delay.
 
-Run `node integrations/mcp-memory/scale.mjs` to reproduce the difference on a temporary local graph. The fixture projects two successive changes for 100 synthetic records onto 5,000 Windows-formatted copies among 50,000 entities. It checks all other entities and a quiet refresh. The query for one record deliberately puts 50 archives before the first corrected copy. The script checks rank 51 there and rank 1 in the dedicated graph. This measures local writes and search behavior. It skips signature checks, network calls and model sessions.
+Run `node integrations/mcp-memory/scale.mjs` to reproduce the difference on a temporary local graph. The fixture projects two successive changes for 100 synthetic records onto 5,000 Windows-formatted copies among 50,000 entities. It checks all other entities and a quiet refresh. The query for one record deliberately puts 50 archives before the first corrected copy. The script checks rank 51 there and rank 1 in both the dedicated graph and the mixed graph through the search view below. This measures local writes and search behavior. It skips signature checks, network calls and model sessions.
+
+## Search a mixed graph without changing it
+
+To keep local notes searchable alongside verified guidance, point a client at this optional stdio MCP server. It exposes one tool, `search_nodes`. Use absolute paths in the client's process configuration.
+
+```sh
+node /opt/uam/integrations/mcp-memory/search.mjs --store-root /var/lib/uam --graph /var/lib/uam/imports.jsonl --request /var/lib/uam/recall.json --follow-plain-type "Synced reference" --portable-text --max-results 5 --max-observations 3
+```
+
+Use the private recall file described above with a nonempty selection. The path goes on the command line. Keep the grants inside the file and restrict its permissions. Give this process the same access as the background connector. Match its type and text mode if sharing a graph. This server can run alone after the signed import. Each search checks the source, updates receiver and sidecar state, and reads the graph. It never writes the graph. If it cannot verify the entire selection or read the graph, the call returns an error. Even local searches depend on verification being available.
+
+The client supplies `query` and optionally `limit` and `observationLimit`. The two optional command-line maxima are positive integers and cap the corresponding values even if the client omits them. An observation limit of zero requests counts without text. Entity and observation limits do not cap the number of related edges or response bytes.
+
+- Matching uses case-insensitive substrings. Current verified matches rank first. A query for an old command can find the current instructions while a recognized older body is still present anywhere in the graph. The replacement must have an eligible observation in the selected type. Fingerprints alone cannot reconstruct a removed phrase.
+- The view hides recognized copies outside that type, ambiguous bodies and withheld markers. It prefers different verified sources before repeating the same source. It applies both limits after ranking. One slot can still omit a second relevant source.
+- Other local text, including edited copies and unknown older versions, remains unverified and searchable. Names and relations can also contain stale information. Use the original graph separately for archive access. Clients using stock search directly still see the original file order.
+- Every call scans the graph. Calls in one process run serially. Measure verification latency, graph size and concurrent load before choosing this mode for frequent searches.
 
 ## Ownership and limits
 

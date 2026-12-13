@@ -46,6 +46,7 @@ jobs:
           node scripts/portable-signed-service-trial.mjs --https --pull --follow --memory-graph
           node scripts/portable-signed-service-trial.mjs --https --pull --follow --plain-copies
           node scripts/portable-signed-service-trial.mjs --https --pull --follow --plain-copies --portable-text
+          node scripts/portable-signed-service-trial.mjs --https --pull --follow --plain-copies --portable-text --bounded-search
       - name: Upload the MCP memory connector
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -58,6 +59,7 @@ jobs:
             integrations/mcp-memory/plain.mjs
             integrations/mcp-memory/project.test.mjs
             integrations/mcp-memory/scale.mjs
+            integrations/mcp-memory/search.mjs
             scripts/portable-signed-interop-receiver.mjs
             LICENSE
           if-no-files-found: error

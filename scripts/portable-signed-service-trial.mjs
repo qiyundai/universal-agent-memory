@@ -22,7 +22,9 @@ const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.g
   'adapter-command': { type: 'string' }, 'adapter-arg': { type: 'string', multiple: true },
   'live-agent': { type: 'string' }, 'codex-home': { type: 'string' }, https: { type: 'boolean' },
   pull: { type: 'boolean' }, follow: { type: 'boolean' }, repair: { type: 'boolean' },
+  'bounded-search': { type: 'boolean' },
   'portable-text': { type: 'boolean' }, 'plain-copies': { type: 'boolean' }, 'memory-graph': { type: 'boolean' }, 'operator-receipts': { type: 'boolean' }, 'operator-receipt-kit': { type: 'string' } } })
+assert.ok(!values['bounded-search'] || values['portable-text'], '--bounded-search requires --plain-copies --portable-text.')
 assert.ok(!values['portable-text'] || values['plain-copies'], '--portable-text requires --plain-copies.')
 const testGraph = values['memory-graph'] || values['plain-copies']
 assert.ok(!testGraph || (values.follow && !values['adapter-command'] && !values['operator-receipts'] && !values.repair),
@@ -735,7 +737,7 @@ try {
       assert.deepEqual(await invoke('recall'), exactCopy(proof.record))
       if (issuerProxy) {
         pull.bundleRequests = bundleRequests - beforePull
-        if (graph) assert.equal(pull.bundleRequests, 0, 'The graph did not refresh the copy before foreground recall.')
+        if (graph) assert.equal(pull.bundleRequests, 0, 'The graph trial did not pick up the correction before foreground recall.')
         else assert.ok(pull.bundleRequests > 0, 'The replacement recall did not fetch a bundle from the issuer.')
       }
       pulls.push(pull)
@@ -744,14 +746,14 @@ try {
       if (testGraph) {
         const { startGraphTrial } = await import('../integrations/mcp-memory/trial.mjs')
         graph = await startGraphTrial({ directory, storeRoot: installation.data, request: receiverRequest('recall'),
-          portableText: values['portable-text'], original: values['plain-copies'] ? proof.record.markdown : undefined,
+          boundedSearch: values['bounded-search'], portableText: values['portable-text'], original: values['plain-copies'] ? proof.record.markdown : undefined,
           env: { ...inheritedEnvironment, ...tlsEnvironment }, until, assertPublic })
         resources.push(graph)
         await graph.observe(proof.record)
       }
     }
     if (graph && client) {
-      const model = await runClaudeMemorySearch({ directory, prompt: cookiesPrompt, graphFile: graph.file,
+      const model = await runClaudeMemorySearch({ directory, prompt: cookiesPrompt, graphFile: graph.file, searchServer: graph.searchServer,
         responseFields: ['14', '15', '16', 'verification'] })
       assert.ok(model.session && !graphSessions.has(model.session))
       graphSessions.add(model.session)

@@ -38,11 +38,40 @@ export function openMarkdownHistory(db, type, { portableText = false } = {}) {
     return owner
   }
 
-  function match(records) {
+  function prepare(records) {
     const current = new Map()
     for (const { id, markdown } of records) {
       const source = markdownFingerprint(markdown, portableText)
       current.set(indexBody(id, source.digest), source)
+    }
+
+    const ambiguousOwners = new Set()
+    for (const [owner, source] of current) {
+      if (find.get(fingerprint(domain, source.digest))?.owner !== owner) ambiguousOwners.add(owner)
+    }
+
+    function resolve(node, text) {
+      if (!text.isWellFormed()) return
+      let owner
+      let style
+      if (node.entityType === type && text.startsWith(withheld)) {
+        const parts = text.slice(withheld.length).split('.', 3)
+        owner = parts[0]
+        style = portableText ? parts[1] : 'raw'
+        if (text !== placeholder(node, owner, style)) owner = undefined
+      }
+      if (!owner) {
+        const copy = markdownFingerprint(text, portableText)
+        const match = find.get(fingerprint(domain, copy.digest))
+        if (!match) return
+        if (match.owner === null) return { ambiguous: true }
+        owner = match.owner
+        style = copy.style
+      }
+      const source = current.get(owner)
+      const ambiguous = ambiguousOwners.has(owner)
+      const approved = source && !ambiguous && node.entityType === type
+      return { owner, style, ambiguous, current: approved ? renderMarkdown(source, style) : undefined }
     }
 
     function replace(graph, removeOnly) {
@@ -51,34 +80,14 @@ export function openMarkdownHistory(db, type, { portableText = false } = {}) {
         if (node.entityType !== type) continue
         const replacements = new Map()
         for (const text of node.observations) {
-          if (!text.isWellFormed()) continue
-          let owner
-          let style
-          if (text.startsWith(withheld)) {
-            const parts = text.slice(withheld.length).split('.', 3)
-            owner = parts[0]
-            style = portableText ? parts[1] : 'raw'
-            if (text !== placeholder(node, owner, style)) owner = undefined
-          }
-          if (!owner) {
-            const copy = markdownFingerprint(text, portableText)
-            const match = find.get(fingerprint(domain, copy.digest))
-            if (!match) continue
-            if (match.owner === null) {
-              counts.ambiguous++
-              continue
-            }
-            owner = match.owner
-            style = copy.style
-          }
+          const resolved = resolve(node, text)
+          if (!resolved) continue
+          const { owner, style, current, ambiguous } = resolved
+          if (ambiguous) counts.ambiguous++
+          if (!owner) continue
           counts.matched++
-          const source = current.get(owner)
-          let next = source && renderMarkdown(source, style)
-          if (next === text) continue
-          if (source && find.get(fingerprint(domain, source.digest))?.owner !== owner) {
-            counts.ambiguous++
-            next = undefined
-          }
+          if (current === text) continue
+          let next = current
           if (!next || removeOnly) {
             next = placeholder(node, owner, style)
             counts.held++
@@ -101,12 +110,12 @@ export function openMarkdownHistory(db, type, { portableText = false } = {}) {
       }
       return counts
     }
-    return replace
+    return { replace, resolve }
   }
   function onStoredDigests(copies) {
     for (const copy of copies) indexBody(copy.id, copy.digest)
   }
-  return { onStoredDigests, match }
+  return { onStoredDigests, prepare, match: (records) => prepare(records).replace }
 }
 
 export async function withMarkdownHistory(file, identity, type, read, apply, options) {
@@ -121,9 +130,9 @@ export async function withMarkdownHistory(file, identity, type, read, apply, opt
       history.onStoredDigests(copies)
       db.exec('COMMIT; BEGIN EXCLUSIVE')
     })
-    const replace = history.match(result.records)
+    const { replace, resolve } = history.prepare(result.records)
     db.exec('COMMIT')
-    const changes = await apply(replace)
+    const changes = await apply(replace, resolve, result)
     return { result, changes }
   } finally {
     db.close()

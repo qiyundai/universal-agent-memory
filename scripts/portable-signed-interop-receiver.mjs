@@ -1648,10 +1648,10 @@ async function execute(input, ids, secrets, storeRoot, { onStoredDigests, portab
   }
 }
 
-export async function readReceiverRequest() {
+export async function readReceiverRequest(stream = process.stdin) {
   const chunks = []
   let size = 0
-  for await (const chunk of process.stdin) {
+  for await (const chunk of stream) {
     size += chunk.length
     requireValue(size <= maxInput)
     chunks.push(chunk)

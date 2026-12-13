@@ -152,14 +152,15 @@ export async function runPortableAgent(client, { endpoint, token, directory, pro
   }
 }
 
-export async function runClaudeMemorySearch({ directory, prompt, graphFile, responseFields }) {
+export async function runClaudeMemorySearch({ directory, prompt, graphFile, searchServer, responseFields }) {
   const tool = 'mcp__graph__search_nodes'
   const server = fileURLToPath(new URL('../integrations/mcp-memory/node_modules/@modelcontextprotocol/server-memory/dist/index.js', import.meta.url))
   const config = join(directory, `graph-mcp-${randomUUID()}.json`)
   const env = Object.fromEntries(environmentKeys.filter((key) => process.env[key] !== undefined)
     .map((key) => [key, process.env[key]]))
-  await writeFile(config, JSON.stringify({ mcpServers: { graph: { command: process.execPath,
-    args: [server], env: { MEMORY_FILE_PATH: graphFile } } } }), { flag: 'wx', mode: 0o600 })
+  const graph = searchServer ?? { args: [server], env: { MEMORY_FILE_PATH: graphFile } }
+  await writeFile(config, JSON.stringify({ mcpServers: { graph: { command: process.execPath, ...graph } } }),
+    { flag: 'wx', mode: 0o600 })
   try {
     const executable = process.platform === 'win32' ? 'claude.exe' : 'claude'
     const schema = { type: 'object', additionalProperties: false, required: responseFields,
