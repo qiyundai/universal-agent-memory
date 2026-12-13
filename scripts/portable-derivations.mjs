@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { derivedCommitment, inspectDerived, markdownDigest, signDerived, verifyDerived } from './portable-attestations.mjs'
 import { appendIssuerRevision, appendObservedIssuerRevision, issuerRevisionFloors, readIssuerChanges, watchIssuerChanges } from './portable-issuer-journal.mjs'
 import { excludeObservedIssuerRevisions, PortableIssuerSync, requestIssuer } from './portable-issuer-sync.mjs'
-import { signMarkdownHistory } from './portable-markdown-history.mjs'
+import { rotateMarkdownHistory } from './portable-markdown-history.mjs'
 import { reportedRetryDuration } from './portable-retry-after.mjs'
 import { signRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
 import { witnessAgreement } from './portable-witness-agreement.mjs'
@@ -122,6 +122,14 @@ const publishedSchema = `
     payload TEXT NOT NULL,
     signature TEXT NOT NULL,
     PRIMARY KEY (issuer, record_id),
+    FOREIGN KEY (issuer, record_id) REFERENCES receiver_published_bundles(issuer, record_id) ON DELETE CASCADE
+  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS receiver_markdown_pages (
+    issuer TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (issuer, record_id, digest),
     FOREIGN KEY (issuer, record_id) REFERENCES receiver_published_bundles(issuer, record_id) ON DELETE CASCADE
   ) STRICT, WITHOUT ROWID;
 `
@@ -777,13 +785,21 @@ export class PortableDerivations {
           commitment = excluded.commitment, payload = excluded.payload, signature = excluded.signature
         WHERE excluded.revision > receiver_published_bundles.revision`)
         .run(issuer, id, revision, commitment, envelope.payload, envelope.signature)
-      if (signing.retainMarkdownHistory === true) {
+      if (signing.retainMarkdownHistory === true || signing.retainMarkdownHistory === 'paged') {
         const previous = db.prepare('SELECT payload, signature FROM receiver_markdown_history WHERE issuer = ? AND record_id = ?')
           .get(issuer, id)
-        const history = signMarkdownHistory(signing, { id, revision, commitment }, existing, previous)
+        const { envelope: history, added, pages } = rotateMarkdownHistory(signing, { id, revision, commitment }, existing, previous,
+          (digest) => JSON.parse(db.prepare('SELECT body FROM receiver_markdown_pages WHERE issuer = ? AND record_id = ? AND digest = ?')
+            .get(issuer, id, digest).body))
+        db.prepare(`DELETE FROM receiver_markdown_pages WHERE issuer = ? AND record_id = ?
+          AND digest NOT IN (SELECT value FROM json_each(?))`).run(issuer, id, JSON.stringify(pages.map((ref) => ref[2])))
+        for (const { digest, rows } of added) {
+          db.prepare('INSERT INTO receiver_markdown_pages VALUES (?, ?, ?, ?)').run(issuer, id, digest, JSON.stringify(rows))
+        }
         db.prepare('INSERT OR REPLACE INTO receiver_markdown_history VALUES (?, ?, ?, ?, ?, ?)')
           .run(issuer, id, revision, commitment, history.payload, history.signature)
       } else {
+        db.prepare('DELETE FROM receiver_markdown_pages WHERE issuer = ? AND record_id = ?').run(issuer, id)
         db.prepare('DELETE FROM receiver_markdown_history WHERE issuer = ? AND record_id = ?').run(issuer, id)
       }
     })
@@ -805,7 +821,7 @@ export class PortableDerivations {
     return records.length ? bundle : null
   }
 
-  async readPublishedHistories(issuer, heads) {
+  async readPublishedHistories(issuer, heads, pages = false) {
     const byId = new Map(heads.map((head) => [head.record_id, head]))
     const entries = this.#load([...byId.keys()]).filter((entry) => isPublishedRevision(entry, byId.get(entry.record.id)))
     if (entries.length !== heads.length) return null
@@ -816,7 +832,22 @@ export class PortableDerivations {
       const read = db.prepare(`SELECT payload, signature FROM receiver_markdown_history
         WHERE issuer = ? AND record_id = ? AND revision = ? AND commitment = ?`)
       const rows = heads.map(({ record_id, revision, commitment }) => read.get(issuer, record_id, revision, commitment))
-      return rows.every(Boolean) ? rows : null
+      if (!rows.every(Boolean)) return null
+      if (!pages) return rows
+      const lookup = db.prepare('SELECT body FROM receiver_markdown_pages WHERE issuer = ? AND record_id = ? AND digest = ?')
+      const result = []
+      for (const [index, { record_id, digests }] of heads.entries()) {
+        const manifest = JSON.parse(Buffer.from(rows[index].payload, 'base64url'))
+        if (manifest.version !== 2) return null
+        const allowed = new Set(manifest.pages.map((ref) => ref[2]))
+        for (const digest of digests) {
+          if (!allowed.has(digest)) return null
+          const page = lookup.get(issuer, record_id, digest)
+          if (!page) return null
+          result.push(JSON.parse(page.body))
+        }
+      }
+      return result
     })
   }
 

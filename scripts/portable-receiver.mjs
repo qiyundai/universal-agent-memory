@@ -1120,6 +1120,11 @@ export class PortableReceiver {
     return this.#derivations.readPublishedHistories(issuer, heads)
   }
 
+  readPublishedHistoryPages(issuer, heads) {
+    recordIdsForRequest(heads.map(({ record_id }) => record_id), 100)
+    return this.#derivations.readPublishedHistories(issuer, heads, true)
+  }
+
   checkDerivedExports(recordIds, options) {
     return this.#derivations.checkExports(recordIdsForRequest(recordIds), options)
   }

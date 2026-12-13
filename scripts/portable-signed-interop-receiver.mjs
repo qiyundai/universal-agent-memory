@@ -1343,24 +1343,58 @@ export function priorMarkdownFingerprint(bundle, issuerConfig, portableText) {
 }
 
 export const maxMarkdownHistory = 256
+export const markdownPageSize = 64
+export const maxMarkdownPages = 16
 
-export function verifiedMarkdownHistory(envelope, { name, key }, head) {
-  const { decoded, json } = signedPayload(envelope, key, 'uam-markdown-history', 128 * 1024, [1])
-  const data = fields(decoded, ['version', 'issuer', 'record_id', 'revision', 'commitment', 'prior'])
-  requireValue(data.issuer === name && data.record_id === head.id && data.revision === head.revision &&
-    data.commitment === head.commitment && isCommitment(data.commitment) && JSON.stringify(data) === json)
-  requireValue(Array.isArray(data.prior) && data.prior.length <= maxMarkdownHistory)
-  let previous = 0
-  for (const row of data.prior) {
+function checkHistoryRows(rows, previous, before) {
+  for (const row of rows) {
     requireValue(Array.isArray(row) && row.length === 3 && revision(row[0]) &&
-      row[0] > previous && row[0] < head.revision && isCommitment(row[1]) && isCommitment(row[2]))
+      row[0] > previous && row[0] < before && isCommitment(row[1]) && isCommitment(row[2]))
     previous = row[0]
   }
-  return data.prior
+}
+
+export function markdownPageDigest(rows) {
+  return createHash('sha256').update('uam-markdown-page-v1.').update(JSON.stringify(rows)).digest('hex')
+}
+
+export function verifiedMarkdownPage(rows, [first, last, digest]) {
+  requireValue(Array.isArray(rows) && rows.length === markdownPageSize && rows[0]?.[0] === first &&
+    rows.at(-1)?.[0] === last && markdownPageDigest(rows) === digest)
+  checkHistoryRows(rows, 0, Infinity)
+  return rows
+}
+
+export function verifiedMarkdownManifest(envelope, { name, key }, head) {
+  const { decoded, json } = signedPayload(envelope, key, 'uam-markdown-history', 128 * 1024)
+  const names = ['version', 'issuer', 'record_id', 'revision', 'commitment', 'prior']
+  if (decoded.version === 2) names.push('pages')
+  const data = fields(decoded, names)
+  requireValue(data.issuer === name && data.record_id === head.id && data.revision === head.revision &&
+    data.commitment === head.commitment && isCommitment(data.commitment) && JSON.stringify(data) === json)
+  const paged = data.version === 2
+  requireValue(Array.isArray(data.prior) && data.prior.length <= (paged ? markdownPageSize - 1 : maxMarkdownHistory))
+  if (paged) requireValue(Array.isArray(data.pages) && data.pages.length <= maxMarkdownPages)
+  let previous = 0
+  for (const ref of data.pages ?? []) {
+    requireValue(Array.isArray(ref) && ref.length === 3 && revision(ref[0]) && revision(ref[1]) &&
+      ref[0] > previous && ref[1] - ref[0] >= markdownPageSize - 1 && ref[1] < head.revision && isCommitment(ref[2]))
+    previous = ref[1]
+  }
+  checkHistoryRows(data.prior, previous, head.revision)
+  return data
+}
+
+export function verifiedMarkdownHistory(envelope, authority, head) {
+  const manifest = verifiedMarkdownManifest(envelope, authority, head)
+  requireValue(manifest.version === 1)
+  return manifest.prior
 }
 
 async function collectMarkdownHistory(config, copies) {
   const entries = []
+  const pending = []
+  const column = config.portableText ? 2 : 1
   const needed = copies.map(({ origins }) => origins[0]).filter((head) => !config.history.has(head.id, head.commitment))
   for (const batch of batches(needed, 16)) {
     const records = batch.map(({ id, revision, commitment }) => ({ record_id: id, revision, commitment }))
@@ -1368,8 +1402,26 @@ async function collectMarkdownHistory(config, copies) {
     const { histories } = fields(reply, ['histories'])
     requireValue(Array.isArray(histories) && histories.length === batch.length)
     for (const [index, head] of batch.entries()) {
-      const rows = verifiedMarkdownHistory(histories[index], config.issuer, head)
-      entries.push({ id: head.id, commitment: head.commitment, digests: rows.map((row) => row[config.portableText ? 2 : 1]) })
+      const { prior, pages = [] } = verifiedMarkdownManifest(histories[index], config.issuer, head)
+      const entry = { id: head.id, commitment: head.commitment, digests: prior.map((row) => row[column]), pages }
+      entries.push(entry)
+      for (const ref of pages) {
+        if (!config.history.hasPage?.(head.id, ref)) pending.push({ record: records[index], ref, entry })
+      }
+    }
+  }
+  for (const batch of batches(pending, 100)) {
+    const groups = new Map()
+    for (const { record, ref } of batch) {
+      if (!groups.has(record)) groups.set(record, { ...record, digests: [] })
+      groups.get(record).digests.push(ref[2])
+    }
+    const reply = await issuerCall(config, 'history-pages', { records: [...groups.values()] })
+    const { pages } = fields(reply, ['pages'])
+    requireValue(Array.isArray(pages) && pages.length === batch.length)
+    for (const [index, { entry, ref }] of batch.entries()) {
+      const rows = verifiedMarkdownPage(pages[index], ref)
+      entry.digests.push(...rows.map((row) => row[column]))
     }
   }
   return entries

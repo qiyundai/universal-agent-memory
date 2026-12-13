@@ -14,8 +14,8 @@ class MissingCoverage extends Error {
   }
 }
 
-function gatherCandidates(entities, resolve, matches, requiredSources) {
-  const covered = new Set()
+function gatherCandidates(entities, resolve, matches, requiredSources, verifiedOnly) {
+  const covered = new Map()
   const aliases = new Set()
   const candidates = []
   for (const node of entities) {
@@ -26,19 +26,27 @@ function gatherCandidates(entities, resolve, matches, requiredSources) {
     for (const text of node.observations) {
       const copy = resolve(node, text)
       if (!copy) {
-        if (!text.startsWith('UAM/withheld/')) local.push(text)
+        if (!verifiedOnly && !text.startsWith('UAM/withheld/')) local.push(text)
         continue
       }
       if (copy.ambiguous) continue
       if (!text.startsWith('UAM/withheld/') && matches(text)) aliases.add(copy.owner)
       if (copy.current) {
         approved.set(copy.owner, copy.current)
-        covered.add(copy.owner)
+        covered.set(copy.owner, copy.signedText)
       }
     }
-    if (approved.size || metadata || local.some(matches)) candidates.push({ name, entityType, metadata, approved, local })
+    if (!verifiedOnly && (approved.size || metadata || local.some(matches))) {
+      candidates.push({ name, entityType, metadata, approved, local })
+    }
   }
   if (covered.size < requiredSources) throw new MissingCoverage()
+  if (verifiedOnly) {
+    for (const [owner, text] of covered) {
+      candidates.push({ name: 'verified:' + owner, entityType: 'Verified reference', metadata: false,
+        approved: new Map([[owner, text]]), local: [] })
+    }
+  }
   return { candidates, aliases }
 }
 
@@ -85,22 +93,25 @@ function preferDistinctSources(rows, observationLimit) {
   return [...distinct, ...repeated, ...locals]
 }
 
-export function searchCurrent(graph, resolve, { query, limit, observationLimit }, requiredSources = 0) {
+export function searchCurrent(graph, resolve, { query, limit, observationLimit, verifiedOnly = false }, requiredSources = 0) {
   const needle = query.toLowerCase()
   const matches = (text) => text.toLowerCase().includes(needle)
-  const candidates = gatherCandidates(graph.entities, resolve, matches, requiredSources)
+  const candidates = gatherCandidates(graph.entities, resolve, matches, requiredSources, verifiedOnly)
   const rows = orderMatches(candidates, matches)
   const entities = preferDistinctSources(rows, observationLimit).slice(0, limit)
+  if (verifiedOnly) return { entities, relations: [] }
   const names = new Set(entities.map((entity) => entity.name))
   const relations = graph.relations.filter(({ from, to }) => names.has(from) || names.has(to))
     .map(({ from, to, relationType }) => ({ from, to, relationType }))
   return { entities, relations }
 }
 
-function createSearchServer(search) {
+function createSearchServer(search, verifiedOnly) {
   const server = new McpServer({ name: 'uam-memory-search', version: '1.0.0' })
   server.registerTool('search_nodes', {
-    description: 'Search the local graph. Current copies rank first. Matches on known earlier text can return the corrected wording. Other local notes can be unverified.',
+    description: verifiedOnly
+      ? 'Search current verified references only. Known prior wording can match. Unknown or expired notes may have no match.'
+      : 'Search the local graph. Current copies rank first. Matches on known earlier text can return the corrected wording. Other local notes can be unverified.',
     inputSchema: {
       query: SearchNodesQuerySchema,
       limit: z.number().int().positive().optional(),
@@ -129,12 +140,13 @@ function cap(value) {
 async function main() {
   const { values } = parseArgs({ options: {
     graph: { type: 'string' }, 'store-root': { type: 'string' }, request: { type: 'string' },
-    'issuer-history': { type: 'boolean' },
+    'issuer-history': { type: 'boolean' }, 'verified-only': { type: 'boolean' },
     'prior-import': { type: 'string', multiple: true, default: [] },
     'max-results': { type: 'string' }, 'max-observations': { type: 'string' },
     'follow-plain-type': { type: 'string' }, 'portable-text': { type: 'boolean' },
   } })
   if (!isAbsolute(values.request) || !values['follow-plain-type']) throw new TypeError()
+  const verifiedOnly = values['verified-only'] === true
   const maxResults = cap(values['max-results'])
   const maxObservations = cap(values['max-observations'])
   const request = await readReceiverRequest(createReadStream(values.request))
@@ -146,11 +158,11 @@ async function main() {
     if (maxResults) options.limit = Math.min(options.limit ?? maxResults, maxResults)
     if (maxObservations) options.observationLimit = Math.min(options.observationLimit ?? maxObservations, maxObservations)
     const result = pending.then(() => projection.readCurrent(
-      (graph, resolve, count) => searchCurrent(graph, resolve, options, count)))
+      (graph, resolve, count) => searchCurrent(graph, resolve, { ...options, verifiedOnly }, count)))
     pending = result.then(() => {}, () => {})
     return result
   }
-  serveStdio(() => createSearchServer(search), { onerror: () => { process.exitCode = 1 } })
+  serveStdio(() => createSearchServer(search, verifiedOnly), { onerror: () => { process.exitCode = 1 } })
 }
 
 if (import.meta.main) {

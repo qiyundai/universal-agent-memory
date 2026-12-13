@@ -47,6 +47,8 @@ jobs:
           node scripts/portable-signed-service-trial.mjs --https --pull --follow --plain-copies
           node scripts/portable-signed-service-trial.mjs --https --pull --follow --plain-copies --portable-text
           node scripts/portable-signed-service-trial.mjs --https --pull --follow --plain-copies --portable-text --bounded-search --issuer-history
+      - name: Verify authenticated history pages across 321 publications
+        run: node integrations/mcp-memory/history-trial.mjs
       - name: Upload the MCP memory connector
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

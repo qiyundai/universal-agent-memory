@@ -29,9 +29,9 @@ const configuration = z.discriminatedUnion('role', [
   z.strictObject({
     role: z.literal('issuer'), ...listener,
     source: z.strictObject({ endpoint: text, spaceId: recordId, tokenEnv: envName }),
-    issuer: issuerName, signingKeyFile: text.optional(), retainMarkdownHistory: z.boolean().optional(),
+    issuer: issuerName, signingKeyFile: text.optional(), retainMarkdownHistory: z.union([z.boolean(), z.literal('paged')]).optional(),
     readers: z.array(z.strictObject({ tokenEnv: envName, principal: text, bundleRecordIds: z.array(recordId).optional(),
-      historyRecordIds: z.array(recordId).optional() })).min(1),
+      historyRecordIds: z.array(recordId).optional(), pagedHistoryRecordIds: z.array(recordId).optional() })).min(1),
     publication: publication.optional(),
   }),
   z.strictObject({
@@ -113,8 +113,8 @@ function sourceReceiver(config, directory, { paceSource = false } = {}) {
 
 async function serveIssuer(config, directory) {
   const receiver = sourceReceiver(config, directory, { paceSource: true })
-  const readers = config.readers.map(({ tokenEnv, principal, bundleRecordIds, historyRecordIds }) =>
-    ({ token: credential(tokenEnv), principal, bundleRecordIds, historyRecordIds }))
+  const readers = config.readers.map(({ tokenEnv, principal, bundleRecordIds, historyRecordIds, pagedHistoryRecordIds }) =>
+    ({ token: credential(tokenEnv), principal, bundleRecordIds, historyRecordIds, pagedHistoryRecordIds }))
   return openSignedIssuerService(receiver, { port: config.port, issuer: config.issuer, readers })
 }
 

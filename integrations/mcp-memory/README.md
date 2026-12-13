@@ -111,6 +111,10 @@ The client supplies `query` and optionally `limit` and `observationLimit`. The t
 - Other local text, including edited copies and unknown older versions, remains unverified and searchable. Names and relations can also contain stale information. Use the original graph separately for archive access. Clients using stock search directly still see the original file order.
 - Every call scans the graph. Calls in one process run serially. Measure verification latency, graph size and concurrent load before choosing this mode for frequent searches.
 
+### Restrict search to verified guidance
+
+Add `--verified-only` to the search server command to exclude all unverified observations, local names, types and relations. This is a server setting. Clients cannot turn it off through tool arguments. Results use opaque names scoped to this graph and return the current signed Markdown once per matching source. Known old wording can still redirect to that body. An unknown or expired phrase alone yields no result. A missing eligible copy still blocks the selection. Use this mode when leaving unrelated local notes out of the results is acceptable.
+
 ### Recover missing copy history
 
 An installation that first saw revision 3 cannot identify an untagged copy of revision 1 from the current signature alone. The server checks for at least one recognized observation per selected ID before returning any results. An incomplete selection can block even unrelated searches. Check the graph path, designated type, text mode and selected IDs before attempting recovery.
@@ -118,6 +122,8 @@ An installation that first saw revision 3 cannot identify an untagged copy of re
 If the issuer retained and shared history, add `--issuer-history` to the search command or to `project.mjs` with `--follow-plain-type`. This requires a current import and a separate issuer grant. The connector sends batches of up to 16 selected IDs, revisions and commitments. Matching takes place locally. A missing or invalid history response blocks that refresh. The sidecar caches verified mappings, so unchanged records do not need another history fetch. Normal live checks still apply.
 
 The operator sets `retainMarkdownHistory` to true in the signing configuration and grants the same published ID in both `historyRecordIds` and `bundleRecordIds` for the reader. This lets that reader test guesses about prior text against SHA-256 hashes. Enable it only within the intended access boundary. New installations can recognize up to 256 previous signed publications recorded while retention was enabled. Previously learned matches can outlive that window and the grant.
+
+For longer retention, set `retainMarkdownHistory` to `"paged"` and add the ID to `pagedHistoryRecordIds` alongside both existing grants. Upgrade the issuer service and receiver first. This keeps up to 16 pages of 64 prior publications plus an inline tail of up to 63. The oldest full page expires on rollover. The receiver verifies each page against the signed manifest and asks only for missing pages, in groups of up to 100. The issuer can observe which page hashes it requests. New installations still cannot recognize copies that predate enrollment or have expired.
 
 If you kept the original signed import, add `--prior-import /var/lib/uam/import-v1.json` to the search command for one successful lookup. Use a private, absolute path to the original import request or its signed bundle. Repeat the option for up to 100 files. The server verifies the signature with the configured issuer name and key. Every supplied revision must be older than the corresponding currently approved record in the selection. A recovery file never supplies the answer or replaces the current stored revision. The sidecar learns keyed fingerprints and subsequent sessions can omit the files. Keep the originals private. They may contain old text and grants.
 

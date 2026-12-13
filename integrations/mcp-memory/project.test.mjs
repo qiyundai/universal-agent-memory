@@ -392,6 +392,31 @@ test('a query for retired terminology reaches the approved body even if only an 
   assert.deepEqual(searchCurrent({ entities: [archive], relations: [] }, resolve, { query: 'with npm' }).entities, [])
 })
 
+test('verified-only search never returns expired text, graph metadata, edges or local annotations', (t) => {
+  const history = historyForSearch(t)
+  const current = 'Current guidance'
+  history.match([{ id: 'guide', markdown: 'Retained wording' }])
+  const { resolve } = history.prepare([{ id: 'guide', markdown: current }])
+  const expired = 'Expired instruction'
+  const graph = { entities: [
+    { ...node('snapshot', expired, 'Retained wording'), entityType: 'Archive' },
+    node(expired, 'Local caveat', current + '\r\n'), node('duplicate', current),
+  ], relations: [{ from: expired, to: 'snapshot', relationType: 'obsolete' }] }
+  const search = (query, observationLimit) => searchCurrent(graph, resolve, { query, verifiedOnly: true, observationLimit }, 1)
+  assert.equal(searchCurrent(graph, resolve, { query: expired }).entities[0].name, 'snapshot')
+  for (const query of [expired, 'Local', 'snapshot', 'duplicate']) {
+    assert.deepEqual(search(query), { entities: [], relations: [] })
+  }
+  const result = search('Retained')
+  assert.deepEqual(result, search('Current'))
+  assert.equal(result.entities.length, 1)
+  const [{ name }] = result.entities
+  assert.match(name, /^verified:[A-Za-z0-9_-]{43}$/u)
+  assert.deepEqual(result, { entities: [{ name, entityType: 'Verified reference', observations: [current] }], relations: [] })
+  assert.deepEqual(search('Current', 0).entities, [{ ...result.entities[0], observations: [], observationCount: 1 }])
+  assert.throws(() => searchCurrent(graph, resolve, { query: expired, verifiedOnly: true }, 2), /Missing a recognized copy/u)
+})
+
 test('two search slots cover the Friday preference and Finance exception before duplicate copies', (t) => {
   const history = historyForSearch(t)
   const preference = 'Friday demos are usually in the morning.'
@@ -470,12 +495,17 @@ test('issuer history recognizes late copies, caches only the matching version an
   const cache = history.issuerHistory()
   const retired = 'Retired text for imports'
   const digest = createHash('sha256').update(retired).digest('hex')
-  const entry = { id: 'opaque-id', commitment: 'a'.repeat(64), digests: [digest] }
+  const ref = [1, 64, 'c'.repeat(64)]
+  const entry = { id: 'opaque-id', commitment: 'a'.repeat(64), digests: [digest], pages: [ref] }
   const updated = { id: entry.id, markdown: 'Current guidance' }
   const graph = () => ({ entities: [node('late', retired + '\r\n')] })
   assert.equal(cache.has(entry.id, entry.commitment), false)
   cache.save([entry])
   assert.equal(cache.has(entry.id, entry.commitment), true)
+  assert.equal(openMarkdownHistory(db, plainType, portable).issuerHistory().hasPage(entry.id, ref), true)
+  assert.equal(openMarkdownHistory(db, plainType).issuerHistory().hasPage(entry.id, ref), false)
+  assert.equal(cache.hasPage('other', ref), false)
+  assert.equal(cache.hasPage(entry.id, [2, 65, ref[2]]), false)
   assert.equal(cache.has(entry.id, 'b'.repeat(64)), false)
   assert.equal(cache.has('other', entry.commitment), false)
   const copy = graph()
@@ -485,6 +515,7 @@ test('issuer history recognizes late copies, caches only the matching version an
   const ambiguous = graph()
   assert.equal(history.match([updated])(ambiguous).ambiguous, 1)
   assert.deepEqual(ambiguous, graph())
-  const ledger = JSON.stringify([db.prepare('SELECT * FROM markdown_history').all(), db.prepare('SELECT * FROM markdown_heads').all()])
-  for (const value of [retired, digest, entry.id, entry.commitment, updated.markdown]) assert.equal(ledger.includes(value), false)
+  const ledger = JSON.stringify([db.prepare('SELECT * FROM markdown_history').all(), db.prepare('SELECT * FROM markdown_heads').all(),
+    db.prepare('SELECT * FROM markdown_pages').all()])
+  for (const value of [retired, digest, ref[2], entry.id, entry.commitment, updated.markdown]) assert.equal(ledger.includes(value), false)
 })

@@ -42,7 +42,7 @@ export function openMarkdownHistory(db, type, { portableText = false } = {}) {
     const current = new Map()
     for (const { id, markdown } of records) {
       const source = markdownFingerprint(markdown, portableText)
-      current.set(indexBody(id, source.digest), source)
+      current.set(indexBody(id, source.digest), { ...source, markdown })
     }
 
     const ambiguousOwners = new Set()
@@ -71,7 +71,8 @@ export function openMarkdownHistory(db, type, { portableText = false } = {}) {
       const source = current.get(owner)
       const ambiguous = ambiguousOwners.has(owner)
       const approved = source && !ambiguous && node.entityType === type
-      return { owner, style, ambiguous, current: approved ? renderMarkdown(source, style) : undefined }
+      return { owner, style, ambiguous, signedText: approved ? source.markdown : undefined,
+        current: approved ? renderMarkdown(source, style) : undefined }
     }
 
     function replace(graph, removeOnly) {
@@ -119,17 +120,31 @@ export function openMarkdownHistory(db, type, { portableText = false } = {}) {
     db.exec(`CREATE TABLE IF NOT EXISTS markdown_heads (
       owner TEXT PRIMARY KEY,
       head TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS markdown_pages (
+      owner TEXT NOT NULL,
+      receipt TEXT NOT NULL,
+      PRIMARY KEY (owner, receipt)
     ) STRICT, WITHOUT ROWID`)
     const lookup = db.prepare('SELECT head FROM markdown_heads WHERE owner = ?')
     const update = db.prepare('INSERT OR REPLACE INTO markdown_heads VALUES (?, ?)')
+    const page = db.prepare('SELECT 1 FROM markdown_pages WHERE owner = ? AND receipt = ?')
+    const clear = db.prepare('DELETE FROM markdown_pages WHERE owner = ?')
+    const insert = db.prepare('INSERT INTO markdown_pages VALUES (?, ?)')
     return {
+      hasPage(id, ref) {
+        return Boolean(page.get(fingerprint('owner', id), fingerprint('page', domain, id, ref)))
+      },
       has(id, commitment) {
         return lookup.get(fingerprint('owner', id))?.head === fingerprint('head', domain, id, commitment)
       },
       save(entries) {
-        for (const { id, commitment, digests } of entries) {
+        for (const { id, commitment, digests, pages = [] } of entries) {
+          const owner = fingerprint('owner', id)
+          clear.run(owner)
+          for (const ref of pages) insert.run(owner, fingerprint('page', domain, id, ref))
           for (const digest of digests) indexBody(id, digest)
-          update.run(fingerprint('owner', id), fingerprint('head', domain, id, commitment))
+          update.run(owner, fingerprint('head', domain, id, commitment))
         }
       },
     }

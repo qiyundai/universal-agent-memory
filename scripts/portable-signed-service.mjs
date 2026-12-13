@@ -28,6 +28,10 @@ const bundleRequest = z.strictObject({ record_id: usableText(recordId),
 const historyHead = z.strictObject({ record_id: usableText(recordId), revision, commitment: digest })
 const historyRequest = z.strictObject({ records: z.array(historyHead).min(1).max(16)
   .refine((records) => records.length === new Set(records.map(({ record_id }) => record_id)).size) })
+const pageRequest = z.strictObject({ records: z.array(historyHead.extend({ digests: uniqueIds(digest, 16) })).min(1).max(100)
+  .refine((records) => records.length === new Set(records.map(({ record_id }) => record_id)).size &&
+    records.reduce((total, record) => total + record.digests.length, 0) <= 100) })
+const historyPage = z.array(z.tuple([revision, digest, digest])).length(64)
 const retryAfter = z.int().min(1).max(maxReportedRetryMs)
 const bundleResult = z.union([
   z.strictObject({ bundle: signedEnvelope(maxBundlePayload).nullable() }),
@@ -65,7 +69,9 @@ const identityName = usableText(text(256))
 const readerSchema = z.array(z.strictObject({ token: tokenSchema, principal: identityName,
   bundleRecordIds: z.array(usableText(recordId)).refine((ids) => ids.length === new Set(ids).size).optional(),
   historyRecordIds: z.array(usableText(recordId)).refine((ids) => ids.length === new Set(ids).size).optional(),
-}).refine(({ historyRecordIds, bundleRecordIds }) => !historyRecordIds || historyRecordIds.every((id) => bundleRecordIds?.includes(id)))).min(1)
+  pagedHistoryRecordIds: z.array(usableText(recordId)).refine((ids) => ids.length === new Set(ids).size).optional(),
+}).refine(({ pagedHistoryRecordIds, historyRecordIds }) => !pagedHistoryRecordIds || pagedHistoryRecordIds.every((id) => historyRecordIds?.includes(id)))
+  .refine(({ historyRecordIds, bundleRecordIds }) => !historyRecordIds || historyRecordIds.every((id) => bundleRecordIds?.includes(id)))).min(1)
 const portSchema = z.int().min(0).max(65535)
 
 class RequestError extends Error {
@@ -169,9 +175,9 @@ export async function openSignedIssuerService(receiver, { port = 0, issuer, read
     throw new TypeError('Provide one distinct token per distinct issuer principal.')
   }
   if (configured.some(({ bundleRecordIds }) => bundleRecordIds?.length)) identityName.parse(issuer)
-  const grants = configured.map(({ token, principal, bundleRecordIds, historyRecordIds }) => grant(token,
+  const grants = configured.map(({ token, principal, bundleRecordIds, historyRecordIds, pagedHistoryRecordIds }) => grant(token,
     Object.freeze({ authorization: Object.freeze({ principal }), bundleRecordIds: new Set(bundleRecordIds),
-      historyRecordIds: new Set(historyRecordIds) })))
+      historyRecordIds: new Set(historyRecordIds), pagedHistoryRecordIds: new Set(pagedHistoryRecordIds) })))
   return openService(port, new Map([
     ['/check', { grants, input: checkRequest, output: checkResult,
       run: ({ record_ids }) => receiver.checkDerivedExports(record_ids, { reportDeferred: true }) }],
@@ -180,9 +186,17 @@ export async function openSignedIssuerService(receiver, { port = 0, issuer, read
     ['/changes', { grants, input: changesRequest, output: changesResult,
       run: (input, { authorization }) => receiver.readDerivedExportChanges(input, authorization) }],
     ['/history', { grants, input: historyRequest, output: z.strictObject({ histories: z.array(envelope).max(16).nullable() }),
-      async run({ records }, { historyRecordIds }) {
+      async run({ records }, { historyRecordIds, pagedHistoryRecordIds }) {
         if (!records.every(({ record_id }) => historyRecordIds.has(record_id))) return { histories: null }
-        return { histories: await receiver.readPublishedHistories(issuer, records) }
+        const histories = await receiver.readPublishedHistories(issuer, records)
+        if (histories?.some(({ payload }, i) => !pagedHistoryRecordIds.has(records[i].record_id) &&
+          JSON.parse(Buffer.from(payload, 'base64url')).version !== 1)) return { histories: null }
+        return { histories }
+      } }],
+    ['/history-pages', { grants, input: pageRequest, output: z.strictObject({ pages: z.array(historyPage).max(100).nullable() }),
+      async run({ records }, { pagedHistoryRecordIds }) {
+        if (!records.every(({ record_id }) => pagedHistoryRecordIds.has(record_id))) return { pages: null }
+        return { pages: await receiver.readPublishedHistoryPages(issuer, records) }
       } }],
     ['/bundle', { grants, input: bundleRequest, output: bundleResult,
       async run({ record_id, after_revision }, { bundleRecordIds }) {
