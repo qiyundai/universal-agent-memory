@@ -746,7 +746,7 @@ try {
       if (testGraph) {
         const { startGraphTrial } = await import('../integrations/mcp-memory/trial.mjs')
         graph = await startGraphTrial({ directory, storeRoot: installation.data, request: receiverRequest('recall'),
-          boundedSearch: values['bounded-search'], portableText: values['portable-text'], original: values['plain-copies'] ? proof.record.markdown : undefined,
+          initialBundle: artifact.bundle, boundedSearch: values['bounded-search'], portableText: values['portable-text'], original: values['plain-copies'] ? proof.record.markdown : undefined,
           env: { ...inheritedEnvironment, ...tlsEnvironment }, until, assertPublic })
         resources.push(graph)
         await graph.observe(proof.record)

@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import { lstat, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { graphLimitsFromEnv, KnowledgeGraphManager } from '@modelcontextprotocol/server-memory/dist/index.js'
-import { readReceiverRequest, receiveSignedCopies } from '../../scripts/portable-signed-interop-receiver.mjs'
+import { priorMarkdownFingerprint, readReceiverRequest, receiveSignedCopies } from '../../scripts/portable-signed-interop-receiver.mjs'
 import { withMarkdownHistory } from './plain.mjs'
 
 const entityType = 'uam.signed-copy.v1'
@@ -77,7 +78,7 @@ export async function saveChanges(manager, replace) {
   })
 }
 
-export async function openProjection({ graphFile, storeRoot, request: input, plainType, portableText = false }) {
+export async function openProjection({ graphFile, storeRoot, request: input, plainType, portableText = false, priorImports = [] }) {
   requireValid(typeof portableText === 'boolean' && (!portableText || plainType !== undefined))
   requireValid(plainType === undefined || (typeof plainType === 'string' && plainType.length <= 128 &&
     plainType.trim().length > 0 && plainType !== entityType && plainType.isWellFormed()))
@@ -98,6 +99,12 @@ export async function openProjection({ graphFile, storeRoot, request: input, pla
   const { name, public_key, endpoint } = request.issuer
   requireValid([name, public_key, endpoint, request.issuer.bearer].every((item) => typeof item === 'string' && item.trim()) &&
     Array.isArray(request.publishers) && (request.revision_witness || request.revision_witnesses))
+  requireValid(Array.isArray(priorImports) && priorImports.length <= 100 && (!priorImports.length || plainType))
+  const history = []
+  for (const path of priorImports) {
+    const archive = await readReceiverRequest(createReadStream(await regularFile(path)))
+    history.push(priorMarkdownFingerprint(archive.bundle ?? archive, request.issuer, portableText))
+  }
   const identity = digest([file, name, public_key, endpoint, ...(plainType ? [plainType] : []),
     ...(portableText ? ['portable-text-v1'] : [])])
   const prefix = 'uam:' + digest([name, public_key]) + ':'
@@ -114,11 +121,18 @@ export async function openProjection({ graphFile, storeRoot, request: input, pla
     throw error
   }
 
-  async function withPlainCopies(apply) {
+  async function withPlainCopies(apply, prior = []) {
     requireValid(plainType && db.isOpen && await regularFile(state) === state)
-    return withMarkdownHistory(state, identity, plainType,
-      (onStoredDigests) => receiveSignedCopies(request, root, { onStoredDigests, portableText }),
-      apply, { portableText })
+    return withMarkdownHistory(state, identity, plainType, async (onStoredDigests) => {
+      const result = await receiveSignedCopies(request, root, { onStoredDigests, portableText })
+      if (prior.length) {
+        requireValid(result.complete && result.records.length === request.record_ids.length)
+        const revisions = new Map(result.records.map(({ id, revision }) => [id, revision]))
+        requireValid(prior.every(({ id, revision }) => revisions.get(id) > revision))
+        onStoredDigests(prior)
+      }
+      return result
+    }, apply, { portableText })
   }
 
   async function readCurrent(read) {
@@ -127,8 +141,8 @@ export async function openProjection({ graphFile, storeRoot, request: input, pla
       requireValid(await regularFile(path) === path)
       const { graph, unreadable } = await manager.loadGraphWithUnreadable()
       requireValid(!unreadable.length)
-      return read(graph, resolve)
-    })
+      return read(graph, resolve, result.records.length)
+    }, history)
     return changes
   }
 

@@ -1335,6 +1335,13 @@ export function markdownFingerprint(markdown, portableText = false) {
   return { body, style, digest: createHash('sha256').update(body).digest('hex') }
 }
 
+export function priorMarkdownFingerprint(bundle, issuerConfig, portableText) {
+  const issuer = configuredIssuer(issuerConfig)
+  const { record } = signedRecord(bundle, issuer, [issuerConfig.bearer])
+  const { id, revision } = record
+  return { id, revision, digest: markdownFingerprint(record.markdown, portableText).digest }
+}
+
 async function recallAndPull(db, config) {
   const copies = [...savedCopies(db, config)]
   if (!copies.length) return { records: [], complete: true }

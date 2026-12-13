@@ -45,7 +45,7 @@ async function seedPlainGraph(manager, original, format) {
   }
 }
 
-async function startSearchTrial({ directory, storeRoot, request, env, assertPublic, original }) {
+async function startSearchTrial({ directory, storeRoot, request, env, assertPublic, original, initialBundle }) {
   const file = join(directory, 'mixed.jsonl')
   const manager = new KnowledgeGraphManager(file)
   const archives = Array.from({ length: 50 }, (_, i) => ({
@@ -66,12 +66,11 @@ async function startSearchTrial({ directory, storeRoot, request, env, assertPubl
     '--portable-text', '--max-results', '1', '--max-observations', '1']
   await writeFile(config, JSON.stringify({ api_version: 1, ...request }), { flag: 'wx', mode: 0o600 })
   const revisions = []
-  async function observe(record) {
-    const queries = [{ query: 'cookies', limit: 1, observationLimit: 1 }]
-    if (record) queries.push({ query: 'In the Next.js 14 App Router', limit: 100, observationLimit: 100 }, { query: 'Kitchen' })
+  let latest
+  async function runProbe(serverArgs, queries) {
     const results = await new Promise((resolve, reject) => {
       const python = process.platform === 'win32' ? 'python' : 'python3'
-      const child = execFile(python, ['-B', probe, process.execPath, ...args],
+      const child = execFile(python, ['-B', probe, process.execPath, ...serverArgs],
         { env, windowsHide: true, timeout: 90000 }, (error, stdout, stderr) => {
           if (error || stderr) reject(new Error('Independent MCP search failed.'))
           else resolve(stdout)
@@ -80,10 +79,17 @@ async function startSearchTrial({ directory, storeRoot, request, env, assertPubl
       child.stdin.end(JSON.stringify(queries))
     })
     assertPublic(results)
-    const [current, former, local] = JSON.parse(results)
+    return JSON.parse(results)
+  }
+
+  async function observe(record) {
+    const queries = [{ query: 'cookies', limit: 1, observationLimit: 1 }]
+    if (record) queries.push({ query: 'In the Next.js 14 App Router', limit: 100, observationLimit: 100 }, { query: 'Kitchen' })
+    const [current, former, local] = await runProbe(args, queries)
     if (record) {
       assert.deepEqual(current, { entities: [{ ...copy, observations: [windowsCopy(record.markdown)], observationCount: 2 }],
         relations: [relation] })
+      latest = current
       assert.deepEqual(former, current)
       assert.deepEqual(local, { entities: [{ ...neighbor, observationCount: 1 }], relations: [relation] })
     } else {
@@ -94,7 +100,28 @@ async function startSearchTrial({ directory, storeRoot, request, env, assertPubl
   }
   async function finish() {
     assert.deepEqual(await readFile(file), before)
-    return { revisions, boundedSearch: { archivesFirst: archives.length, localEditBeforeImport: true, rawGraphUnchanged: true,
+    const cold = join(directory, 'new-installation.jsonl')
+    await copyFile(file, cold)
+    const coldArgs = args.map((value) => value === file ? cold : value)
+    const query = [{ query: 'In the Next.js 14 App Router' }]
+    const [missing] = await runProbe(coldArgs, query)
+    assert.deepEqual(missing, { error: [{ type: 'text',
+      text: 'Missing a recognized copy for the selection. Check the graph, type and signed import history.' }] })
+    const previous = join(storeRoot, 'first-bundle.json')
+    const recovery = [...coldArgs, '--prior-import', previous]
+    await writeFile(previous, JSON.stringify({ ...initialBundle, signature: 'A'.repeat(86) }), { flag: 'wx', mode: 0o600 })
+    try {
+      await assert.rejects(runProbe(recovery, query), /Independent MCP search failed/u)
+      assert.deepEqual(await runProbe(coldArgs, query), [missing])
+      await writeFile(previous, JSON.stringify({ bundle: initialBundle }))
+      assert.deepEqual(await runProbe(recovery, query), [latest])
+    } finally {
+      await unlink(previous)
+    }
+    assert.deepEqual(await runProbe(coldArgs, query), [latest])
+    assert.deepEqual(await readFile(cold), before)
+    return { revisions, boundedSearch: { missingHistoryWithheld: true, tamperedImportRejected: true,
+      signedHistoryRestoredAcrossRestart: true, archivesFirst: archives.length, localEditBeforeImport: true, rawGraphUnchanged: true,
       client: 'python-stdio', priorWording: true, maxResults: 1, maxObservations: 1 } }
   }
   return { file, searchServer: { args, env: { NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS } }, observe, finish,

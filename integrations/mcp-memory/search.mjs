@@ -8,7 +8,14 @@ import { z } from 'zod'
 import { readReceiverRequest } from '../../scripts/portable-signed-interop-receiver.mjs'
 import { openProjection } from './project.mjs'
 
-function gatherCandidates(entities, resolve, matches) {
+class MissingCoverage extends Error {
+  constructor() {
+    super('Missing a recognized copy for the selection. Check the graph, type and signed import history.')
+  }
+}
+
+function gatherCandidates(entities, resolve, matches, requiredSources) {
+  const covered = new Set()
   const aliases = new Set()
   const candidates = []
   for (const node of entities) {
@@ -24,10 +31,14 @@ function gatherCandidates(entities, resolve, matches) {
       }
       if (copy.ambiguous) continue
       if (!text.startsWith('UAM/withheld/') && matches(text)) aliases.add(copy.owner)
-      if (copy.current) approved.set(copy.owner, copy.current)
+      if (copy.current) {
+        approved.set(copy.owner, copy.current)
+        covered.add(copy.owner)
+      }
     }
     if (approved.size || metadata || local.some(matches)) candidates.push({ name, entityType, metadata, approved, local })
   }
+  if (covered.size < requiredSources) throw new MissingCoverage()
   return { candidates, aliases }
 }
 
@@ -74,10 +85,10 @@ function preferDistinctSources(rows, observationLimit) {
   return [...distinct, ...repeated, ...locals]
 }
 
-export function searchCurrent(graph, resolve, { query, limit, observationLimit }) {
+export function searchCurrent(graph, resolve, { query, limit, observationLimit }, requiredSources = 0) {
   const needle = query.toLowerCase()
   const matches = (text) => text.toLowerCase().includes(needle)
-  const candidates = gatherCandidates(graph.entities, resolve, matches)
+  const candidates = gatherCandidates(graph.entities, resolve, matches, requiredSources)
   const rows = orderMatches(candidates, matches)
   const entities = preferDistinctSources(rows, observationLimit).slice(0, limit)
   const names = new Set(entities.map((entity) => entity.name))
@@ -100,8 +111,9 @@ function createSearchServer(search) {
     try {
       const graph = await search(options)
       return { content: [{ type: 'text', text: JSON.stringify(graph) }], structuredContent: graph }
-    } catch {
-      return { isError: true, content: [{ type: 'text', text: 'Current memory could not be verified.' }] }
+    } catch (error) {
+      const text = error instanceof MissingCoverage ? error.message : 'Current memory could not be verified.'
+      return { isError: true, content: [{ type: 'text', text }] }
     }
   })
   return server
@@ -117,6 +129,7 @@ function cap(value) {
 async function main() {
   const { values } = parseArgs({ options: {
     graph: { type: 'string' }, 'store-root': { type: 'string' }, request: { type: 'string' },
+    'prior-import': { type: 'string', multiple: true, default: [] },
     'max-results': { type: 'string' }, 'max-observations': { type: 'string' },
     'follow-plain-type': { type: 'string' }, 'portable-text': { type: 'boolean' },
   } })
@@ -126,12 +139,13 @@ async function main() {
   const request = await readReceiverRequest(createReadStream(values.request))
   if (!request.record_ids?.length) throw new TypeError()
   const projection = await openProjection({ graphFile: values.graph, storeRoot: values['store-root'], request,
-    plainType: values['follow-plain-type'], portableText: values['portable-text'] })
+    plainType: values['follow-plain-type'], priorImports: values['prior-import'], portableText: values['portable-text'] })
   let pending = Promise.resolve()
   function search(options) {
     if (maxResults) options.limit = Math.min(options.limit ?? maxResults, maxResults)
     if (maxObservations) options.observationLimit = Math.min(options.observationLimit ?? maxObservations, maxObservations)
-    const result = pending.then(() => projection.readCurrent((graph, resolve) => searchCurrent(graph, resolve, options)))
+    const result = pending.then(() => projection.readCurrent(
+      (graph, resolve, count) => searchCurrent(graph, resolve, options, count)))
     pending = result.then(() => {}, () => {})
     return result
   }

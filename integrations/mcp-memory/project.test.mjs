@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { createHash, generateKeyPairSync } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { once } from 'node:events'
 import { link, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -10,6 +10,7 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { KnowledgeGraphManager } from '@modelcontextprotocol/server-memory/dist/index.js'
+import { priorMarkdownFingerprint } from '../../scripts/portable-signed-interop-receiver.mjs'
 import { openMarkdownHistory, withMarkdownHistory } from './plain.mjs'
 import { openProjection, saveChanges, updateGraph } from './project.mjs'
 import { searchCurrent } from './search.mjs'
@@ -434,4 +435,30 @@ test('incomplete recall cannot fall back to searching unverified graph contents'
   } finally {
     projection.close()
   }
+})
+
+test('partial history blocks local fallback even when several copies of another source are present', (t) => {
+  const history = historyForSearch(t)
+  const { resolve } = history.prepare([{ id: 'a', markdown: 'First' }, { id: 'b', markdown: 'Second' }])
+  const graph = { entities: [node('a', 'First'), node('duplicate', 'First'), node('unlinked', 'Older text')], relations: [] }
+  assert.throws(() => searchCurrent(graph, resolve, { query: 'Older' }, 2), /Missing a recognized copy/u)
+  graph.entities.push(node('b', 'Second'))
+  assert.deepEqual(searchCurrent(graph, resolve, { query: 'First' }, 2).entities, graph.entities.slice(0, 2))
+})
+
+test('historical matching accepts only the configured issuer and retains a digest without old text', () => {
+  const { privateKey, publicKey: verifier } = generateKeyPairSync('ed25519')
+  const issuer = { name: 'team', endpoint: 'https://issuer.example', bearer: 'read-grant',
+    public_key: verifier.export({ type: 'spki', format: 'der' }).toString('base64url') }
+  const record = { id: 'copy', space_id: 'project', path: 'copy.md', title: 'Guide', markdown: '\uFEFFOld\r\nGuide\r\n',
+    revision: 1, status: 'active', derived: true }
+  const receipts = [{ endpoint: 'https://publisher.example/mcp', space_id: 'origin', record_id: 'source',
+    revision: 1, witness: 'source-witness' }]
+  const payload = Buffer.from(JSON.stringify({ version: 2, issuer: issuer.name, record, receipts, ancestors: [] })).toString('base64url')
+  const bundle = { payload, signature: sign(null, Buffer.from('uam-derived-v2.' + payload), privateKey).toString('base64url') }
+  assert.deepEqual(priorMarkdownFingerprint(bundle, issuer, true), { id: record.id, revision: 1,
+    digest: createHash('sha256').update('Old\nGuide').digest('hex') })
+  assert.throws(() => priorMarkdownFingerprint(bundle, { ...issuer, name: 'other' }, true))
+  assert.throws(() => priorMarkdownFingerprint(bundle, { ...issuer, public_key: publicKey() }, true))
+  assert.throws(() => priorMarkdownFingerprint({ ...bundle, signature: 'A'.repeat(86) }, issuer, true))
 })

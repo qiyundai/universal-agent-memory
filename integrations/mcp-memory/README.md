@@ -102,7 +102,7 @@ To keep local notes searchable alongside verified guidance, point a client at th
 node /opt/uam/integrations/mcp-memory/search.mjs --store-root /var/lib/uam --graph /var/lib/uam/imports.jsonl --request /var/lib/uam/recall.json --follow-plain-type "Synced reference" --portable-text --max-results 5 --max-observations 3
 ```
 
-Use the private recall file described above with a nonempty selection. The path goes on the command line. Keep the grants inside the file and restrict its permissions. Give this process the same access as the background connector. Match its type and text mode if sharing a graph. This server can run alone after the signed import. Each search checks the source, updates receiver and sidecar state, and reads the graph. It never writes the graph. If it cannot verify the entire selection or read the graph, the call returns an error. Even local searches depend on verification being available.
+Use the private recall file described above with a nonempty selection. The path goes on the command line. Keep the grants inside the file and restrict its permissions. Give this process the same access as the background connector. Match its type and text mode if sharing a graph. This server can run alone after the signed import. Each search checks the source, updates receiver and sidecar state, and reads the graph. It never writes the graph. If it cannot verify the entire selection, read the graph or locate an eligible observation for every selected record, the call returns an error. Even local searches depend on verification being available.
 
 The client supplies `query` and optionally `limit` and `observationLimit`. The two optional command-line maxima are positive integers and cap the corresponding values even if the client omits them. An observation limit of zero requests counts without text. Entity and observation limits do not cap the number of related edges or response bytes.
 
@@ -110,6 +110,14 @@ The client supplies `query` and optionally `limit` and `observationLimit`. The t
 - The view hides recognized copies outside that type, ambiguous bodies and withheld markers. It prefers different verified sources before repeating the same source. It applies both limits after ranking. One slot can still omit a second relevant source.
 - Other local text, including edited copies and unknown older versions, remains unverified and searchable. Names and relations can also contain stale information. Use the original graph separately for archive access. Clients using stock search directly still see the original file order.
 - Every call scans the graph. Calls in one process run serially. Measure verification latency, graph size and concurrent load before choosing this mode for frequent searches.
+
+### Recover missing copy history
+
+An installation that first saw revision 3 cannot identify an untagged copy of revision 1 from the current signature alone. The server checks for at least one recognized observation per selected ID before returning any results. An incomplete selection can block even unrelated searches. Check the graph path, designated type, text mode and selected IDs before attempting recovery.
+
+If you kept the original signed import, add `--prior-import /var/lib/uam/import-v1.json` to the search command for one successful lookup. Use a private, absolute path to the original import request or its signed bundle. Repeat the option for up to 100 files. The server verifies the signature with the configured issuer name and key. Every supplied revision must be older than the corresponding currently approved record in the selection. A recovery file never supplies the answer or replaces the current stored revision. The sidecar learns keyed fingerprints and subsequent sessions can omit the files. Keep the originals private. They may contain old text and grants.
+
+The coverage check counts recognized sources. An unrecognized older version can still appear as local text when another copy of that source is recognized. If neither a matching signed import nor the original sidecar survives, this server cannot prove which note an untagged old body came from.
 
 ## Ownership and limits
 
