@@ -11,26 +11,63 @@ const connector = fileURLToPath(new URL('./project.mjs', import.meta.url))
 const annotation = 'Leave this local annotation about cookies in place.'
 const neighbor = { name: 'Kitchen', entityType: 'recipe', observations: ['Recipe for cookies'] }
 
-export function startGraphTrial({ directory, storeRoot, request, env, until, assertPublic }) {
+const plainType = 'Synced reference'
+const plainName = 'Request API notes'
+const lateName = 'Recovered laptop copy'
+
+async function seedPlainGraph(manager, original) {
+  const archive = { name: 'Historical snapshot', entityType: 'Archive', observations: [original] }
+  const edited = { name: 'Local variation', entityType: plainType, observations: [original + '\nLocal changes for the legacy demo.'] }
+  const relation = { from: plainName, relationType: 'mentions', to: neighbor.name }
+  await manager.createEntities([
+    { name: plainName, entityType: plainType, observations: [original, annotation] },
+    neighbor, archive, edited,
+  ])
+  await manager.createRelations([relation])
+  return async (record) => {
+    const { entities, relations } = await manager.readGraph()
+    assert.equal(entities.length, 4)
+    const [first, ...other] = entities
+    assert.deepEqual(other, [neighbor, archive, edited])
+    assert.deepEqual(relations, [relation])
+    assert.equal(first.name, plainName)
+    assert.equal(first.observations[1], annotation)
+    assert.equal(first.observations.length, 2)
+    if (record) {
+      assert.equal(first.observations[0], record.markdown)
+      const hits = await manager.searchNodes('cookies', { limit: 1 })
+      assert.deepEqual(hits.entities, [first])
+    } else assert.match(first.observations[0], /^UAM\/withheld\/1 [\w-]{43}\.[\w-]{43}$/u)
+  }
+}
+
+export async function startGraphTrial({ directory, storeRoot, request, env, until, assertPublic, original }) {
   const file = join(directory, 'memory.jsonl')
-  const child = spawn(process.execPath, [connector, '--graph', file, '--store-root', storeRoot, '--interval-ms', '1000'],
-    { env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
-  const closed = once(child, 'close')
+  const manager = new KnowledgeGraphManager(file)
+  const checkPlain = original && await seedPlainGraph(manager, original)
+  const options = checkPlain ? ['--follow-plain-type', plainType] : []
   const events = []
   let errors = ''
-  child.stderr.setEncoding('utf8').on('data', (text) => { errors += text })
-  createInterface({ input: child.stdout }).on('line', (line) => { events.push(line) })
-  child.stdin.on('error', () => {})
-  child.stdin.end(JSON.stringify({ api_version: 1, ...request }))
-  const manager = new KnowledgeGraphManager(file)
+  let child
+  let closed
+  function start() {
+    child = spawn(process.execPath, [connector, '--graph', file, '--store-root', storeRoot, '--interval-ms', '1000', ...options],
+      { env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    closed = once(child, 'close')
+    child.stderr.setEncoding('utf8').on('data', (text) => { errors += text })
+    createInterface({ input: child.stdout }).on('line', (line) => { events.push(line) })
+    child.stdin.on('error', () => {})
+    child.stdin.end(JSON.stringify({ api_version: 1, ...request }))
+  }
   const revisions = []
   let observed = 0
+  let latest
   let name
   let relation
   let stopped = false
 
   async function close() {
-    if (stopped) return
+    if (stopped || !child) return
     stopped = true
     child.kill()
     await closed
@@ -39,7 +76,13 @@ export function startGraphTrial({ directory, storeRoot, request, env, until, ass
   }
 
   async function observe(record) {
-    const start = performance.now()
+    const began = performance.now()
+    if (checkPlain && !child && record) {
+      await checkPlain(record)
+      revisions.push({ revision: record.revision, beforeConnector: true })
+      return
+    }
+    if (!child) start()
     await until(async () => {
       assert.equal(child.exitCode, null, 'The projector stopped early.')
       if (observed === events.length) return false
@@ -47,6 +90,14 @@ export function startGraphTrial({ directory, storeRoot, request, env, until, ass
       const event = JSON.parse(events.at(-1))
       assert.ok(!event.error)
       if (event.available !== Number(Boolean(record))) return false
+      if (checkPlain) {
+        if (record && latest && !(await manager.readGraph()).entities[0].observations.includes(record.markdown)) return false
+        assert.equal(event.ambiguous, 0)
+        assert.equal(event.matched, 1)
+        await checkPlain(record)
+        if (record) latest = record.markdown
+        return true
+      }
       const result = await manager.searchNodes('cookies')
       const node = result.entities.find((row) => row.entityType === 'uam.signed-copy.v1')
       assert.ok(node)
@@ -74,10 +125,20 @@ export function startGraphTrial({ directory, storeRoot, request, env, until, ass
       await copyFile(file, file + '.r' + record.revision)
       return true
     }, 'The background graph did not reflect the expected signed copy.')
-    revisions.push({ revision: record?.revision ?? null, waitMs: Math.round(performance.now() - start) })
+    revisions.push({ revision: record?.revision ?? null, waitMs: Math.round(performance.now() - began) })
   }
 
   async function finish() {
+    if (checkPlain) {
+      await manager.createEntities([{ name: lateName, entityType: plainType, observations: [original] }])
+      await until(async () => {
+        const event = JSON.parse(events.at(-1))
+        if (event.matched !== 2) return false
+        const { entities } = await manager.openNodes([lateName])
+        assert.deepEqual(entities[0].observations, [latest])
+        return true
+      }, 'A late copy of the first revision stayed stale.')
+    }
     const last = events.length
     const saved = await stat(file, { bigint: true })
     await until(() => events.length > last, 'Missing quiet graph refresh.')
@@ -87,7 +148,9 @@ export function startGraphTrial({ directory, storeRoot, request, env, until, ass
     assert.equal((await stat(file, { bigint: true })).mtimeNs, saved.mtimeNs)
     await close()
     assertPublic(await readFile(file, 'utf8'))
-    return { revisions, quietRewrite: false, localGraphPreserved: true, processPolls: events.length }
+    return { revisions, quietRewrite: false, localGraphPreserved: true, processPolls: events.length,
+      ...(checkPlain ? { plain: { archivePreserved: true, localEditPreserved: true, firstHitCurrent: true,
+        firstRefreshWithoutQuorum: true, lateOriginalRepaired: true } } : {}) }
   }
 
   return { file, observe, finish, close }

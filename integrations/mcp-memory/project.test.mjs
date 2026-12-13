@@ -10,7 +10,8 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { KnowledgeGraphManager } from '@modelcontextprotocol/server-memory/dist/index.js'
-import { openProjection, updateGraph } from './project.mjs'
+import { openMarkdownHistory, withMarkdownHistory } from './plain.mjs'
+import { openProjection, saveChanges, updateGraph } from './project.mjs'
 
 const prefix = 'uam:test:'
 const note = (id, revision = 1) => ({ id, revision, title: 'Note ' + id, markdown: 'Guidance ' + revision })
@@ -124,5 +125,129 @@ test('a killed refresher releases its write reservation before another process r
   } finally {
     db.close()
     replacement.close()
+  }
+})
+
+const plainType = 'Imported'
+const node = (name, ...observations) => ({ name, entityType: plainType, observations })
+
+test('later imports of older Markdown can be corrected across restarts without changing local edits or archives', async (t) => {
+  const { storeRoot, manager } = await fixture(t)
+  const file = join(storeRoot, 'history.sqlite')
+  const old = note('a')
+  const current = note('a', 2)
+  const first = new DatabaseSync(file)
+  try {
+    const history = openMarkdownHistory(first, plainType)
+    const empty = await saveChanges(manager, history.match([old]))
+    assert.deepEqual(empty, { changed: 0, matched: 0, ambiguous: 0, held: 0 })
+  } finally {
+    first.close()
+  }
+  const edited = node('edited', old.markdown + ' with caveat')
+  const archive = { ...node('same text', old.markdown), entityType: 'History' }
+  const local = node('other', 'no matches here')
+  await manager.createEntities([node('late', old.markdown, 'local'), edited, archive, local])
+  const db = new DatabaseSync(file)
+  try {
+    const history = openMarkdownHistory(db, plainType)
+    const save = (records) => saveChanges(manager, history.match(records))
+    assert.deepEqual(await save([current]), { changed: 1, matched: 1, ambiguous: 0, held: 0 })
+    const expected = [node('late', current.markdown, 'local'), edited, archive, local]
+    assert.deepEqual((await manager.readGraph()).entities, expected)
+    assert.equal((await save([current])).changed, 0)
+    await manager.addObservations([{ entityName: 'late', contents: [old.markdown] }])
+    assert.equal((await save([current])).changed, 1)
+    assert.deepEqual((await manager.readGraph()).entities, expected)
+    const receipts = JSON.stringify(db.prepare('SELECT * FROM markdown_history').all())
+    assert.ok(!receipts.includes(old.markdown) && !receipts.includes(current.markdown))
+  } finally {
+    db.close()
+  }
+})
+
+test('two verified sources of the same Markdown remain ambiguous even after one leaves the selection', async (t) => {
+  const { manager } = await fixture(t)
+  const db = new DatabaseSync(':memory:')
+  try {
+    const history = openMarkdownHistory(db, plainType)
+    const shared = node('shared', note('a').markdown)
+    const unique = node('other', 'distinct')
+    await manager.createEntities([shared, unique])
+    const save = (records) => saveChanges(manager, history.match(records))
+    const all = [note('a'), note('b'), { ...note('c'), markdown: 'distinct' }]
+    assert.deepEqual(await save(all), { changed: 0, matched: 1, ambiguous: 1, held: 0 })
+    const corrected = [note('a', 2), { ...note('c', 2), markdown: 'independent' }]
+    assert.deepEqual(await save(corrected), { changed: 1, matched: 1, ambiguous: 1, held: 0 })
+    assert.deepEqual((await manager.readGraph()).entities, [shared, node('other', 'independent')])
+  } finally {
+    db.close()
+  }
+})
+
+test('withheld text restores only to its own unchanged slot after a restart', async (t) => {
+  const { storeRoot, manager } = await fixture(t)
+  const file = join(storeRoot, 'history.sqlite')
+  const old = note('a')
+  const db = new DatabaseSync(file)
+  try {
+    await manager.createEntities([node('source', old.markdown), node('custom', old.markdown)])
+    const history = openMarkdownHistory(db, plainType)
+    await saveChanges(manager, history.match([old]))
+    assert.deepEqual(await saveChanges(manager, history.match([])), { changed: 2, matched: 2, ambiguous: 0, held: 2 })
+  } finally {
+    db.close()
+  }
+  const [source, custom] = (await manager.readGraph()).entities
+  assert.ok(!JSON.stringify([source, custom]).includes(old.markdown))
+  const moved = node('unrelated', source.observations[0])
+  await manager.createEntities([moved])
+  await manager.deleteObservations([{ entityName: custom.name, observations: custom.observations }])
+  await manager.addObservations([{ entityName: custom.name, contents: ['local replacement'] }])
+  const next = new DatabaseSync(file)
+  try {
+    const history = openMarkdownHistory(next, plainType)
+    assert.deepEqual(await saveChanges(manager, history.match([note('a', 2)])), { changed: 1, matched: 1, ambiguous: 0, held: 0 })
+    assert.deepEqual((await manager.readGraph()).entities,
+      [node('source', note('a', 2).markdown), node('custom', 'local replacement'), moved])
+  } finally {
+    next.close()
+  }
+})
+
+test('only the explicitly authorized plain type can be used with its sidecar', async (t) => {
+  const config = await fixture(t)
+  const owner = await openProjection({ ...config, plainType })
+  owner.close()
+  await assert.rejects(openProjection({ ...config, plainType: 'Archive' }))
+  await assert.rejects(openProjection(config))
+  await assert.rejects(openProjection({ ...config, plainType: 'uam.signed-copy.v1' }))
+})
+
+test('a failed first write retains the prior signed fingerprint without releasing the writer lock early', async (t) => {
+  const { storeRoot, manager } = await fixture(t)
+  const file = join(storeRoot, 'ledger.sqlite')
+  const contender = new DatabaseSync(file)
+  const identity = 'bound'
+  contender.exec("CREATE TABLE projection(slot INTEGER PRIMARY KEY, identity TEXT); INSERT INTO projection VALUES (1, 'bound')")
+  const stale = note('a')
+  const fresh = note('a', 2)
+  const latest = note('a', 3)
+  await manager.createEntities([node('copy', stale.markdown), node('other', fresh.markdown)])
+  try {
+    await assert.rejects(withMarkdownHistory(file, identity, plainType, async (remember) => {
+      remember([{ id: stale.id, digest: createHash('sha256').update(stale.markdown).digest('hex') }])
+      assert.throws(() => contender.exec('BEGIN IMMEDIATE'), /locked/u)
+      return { records: [fresh] }
+    }, async () => {
+      assert.throws(() => contender.exec('BEGIN IMMEDIATE'), /locked/u)
+      throw new Error('graph unavailable')
+    }), /graph unavailable/u)
+    const { changes } = await withMarkdownHistory(file, identity, plainType, async () => ({ records: [latest] }),
+      (replace) => saveChanges(manager, replace))
+    assert.equal(changes.changed, 2)
+    assert.deepEqual((await manager.readGraph()).entities, [node('copy', latest.markdown), node('other', latest.markdown)])
+  } finally {
+    contender.close()
   }
 })

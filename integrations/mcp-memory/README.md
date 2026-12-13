@@ -58,10 +58,28 @@ node integrations/mcp-memory/project.mjs --store-root /var/lib/uam --graph /var/
 
 The process refreshes immediately and waits the specified interval after each round. It reads its request once. Restart it to rotate grants or change selections. The interval range is 1 second to 24 hours. Omit `--interval-ms` for one pass. A one-pass exit code of 2 means a refresh failed or some records were withheld. Startup errors exit with code 1. Inspect each JSON result for `complete`, `available`, `withheld`, `changed` or `error`. Keep this process supervised if continual updates matter.
 
+## Reconnect existing plain Markdown
+
+For a graph that already contains plain copies, choose one entity type dedicated to mutable imports. Start this mode with a fresh graph sidecar. Use the same signed recall request as above.
+
+```sh
+node integrations/mcp-memory/project.mjs --store-root /var/lib/uam --graph /var/lib/uam/imports.jsonl --follow-plain-type "Synced reference" --interval-ms 60000 < recall.json
+```
+
+This mode updates existing observations in place. It creates no new entities. The option authorizes updates of **every exact match** in that type. Keep archives and local quotations in other types. Two identical observations in the same type are indistinguishable. The connector cannot infer the intent of a copy from its text.
+
+The connector compares entire Markdown strings, including whitespace. It learns fingerprints from previously stored copies after checking their issuer signatures, and from newly verified recalls. It can recognize the last stored revision even when the source changed before the first refresh. A late copy of an earlier observed revision can also be corrected. Versions that were never observed, partial excerpts, reformatted copies and local edits have no exact match. The connector leaves them alone. A match against multiple known copy IDs stays ambiguous even if only one of those IDs is now selected.
+
+A unique match identifies a candidate. Only fresh verified content can replace it. When unavailable, a matching observation becomes an opaque `UAM/withheld/1 ` marker tied to the graph key, type and entity name. When verification recovers the connector can restore it in place. Deleting or changing the marker prevents that restoration. Duplicate observations that would become identical within one entity collapse to one. The graph may still return historical and locally edited notes on broad searches.
+
+The sidecar pins the mode and type and retains a random key and keyed fingerprints for observed bodies and copy IDs. Protect and back it up with the graph. It grows with distinct observed text. Losing it loses earlier matches and the ability to restore held observations. Keep each graph within one access boundary.
+
+Results also report `matched`, `ambiguous` and `held` observation counts. An ambiguous match makes the round incomplete. Check `matched` even if all selected records are available. An available record can have no matching plain observation.
+
 ## Ownership and limits
 
 - Use one active selection per graph. The adjacent `.uam.sqlite` file binds the graph to the receiver database path and issuer and serializes overlapping refreshes before they check for updates. Stop older workers before changing the selection. Keep both files on a local filesystem with reliable locking.
-- The connector reserves issuer-specific `uam:` names, type `uam.signed-copy.v1` and observations beginning with `UAM/1 ` on those entities. Other observations and relations stay in place. The connector refuses to rewrite an unrecognized graph record or a colliding entity of another type. Removing an ID from the selection withdraws its managed text on the next successful refresh. An empty selection withdraws all its managed observations.
+- In the default mode the connector reserves issuer-specific `uam:` names, type `uam.signed-copy.v1` and observations beginning with `UAM/1 ` on those entities. Other observations and relations stay in place. The connector refuses to rewrite an unrecognized graph record or a colliding entity of another type. Removing an ID from the selection withdraws its managed text on the next successful refresh. An empty selection withdraws all its managed observations.
 - A verification failure or missing approval withdraws affected text. If a larger replacement would exceed a graph limit, the connector attempts to withdraw superseded text and reports failure. Provide the same `MEMORY_MAX_*` limits to the connector and the memory server. Check available storage and refresh again after a write failure.
 - The connector uses the pinned 2.2.3 graph manager's locking, loading and atomic save methods. These are package-specific APIs. Run the tests before changing the package version. Existing readers may retain old results until they search again.
 - A stopped process, an unwritable graph or a delay between polls can leave earlier text visible. Unmanaged duplicates, exports, chat histories and other stores are outside this connector's reach. For decisions requiring live verification use the signed receiver at read time.

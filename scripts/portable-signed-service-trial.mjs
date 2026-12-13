@@ -22,8 +22,8 @@ const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.g
   'adapter-command': { type: 'string' }, 'adapter-arg': { type: 'string', multiple: true },
   'live-agent': { type: 'string' }, 'codex-home': { type: 'string' }, https: { type: 'boolean' },
   pull: { type: 'boolean' }, follow: { type: 'boolean' }, repair: { type: 'boolean' },
-  'memory-graph': { type: 'boolean' }, 'operator-receipts': { type: 'boolean' }, 'operator-receipt-kit': { type: 'string' } } })
-const testGraph = values['memory-graph']
+  'plain-copies': { type: 'boolean' }, 'memory-graph': { type: 'boolean' }, 'operator-receipts': { type: 'boolean' }, 'operator-receipt-kit': { type: 'string' } } })
+const testGraph = values['memory-graph'] || values['plain-copies']
 assert.ok(!testGraph || (values.follow && !values['adapter-command'] && !values['operator-receipts'] && !values.repair),
   'Use --memory-graph with --https --pull --follow and the installed receiver.')
 const testExchange = values.https && values.pull && !values.follow && !values['adapter-command']
@@ -741,19 +741,33 @@ try {
       assert.deepEqual(await invoke('import', artifact.bundle), exactCopy(proof.record))
       if (testGraph) {
         const { startGraphTrial } = await import('../integrations/mcp-memory/trial.mjs')
-        graph = startGraphTrial({ directory, storeRoot: installation.data, request: receiverRequest('recall'),
+        graph = await startGraphTrial({ directory, storeRoot: installation.data, request: receiverRequest('recall'),
+          original: values['plain-copies'] ? proof.record.markdown : undefined,
           env: { ...inheritedEnvironment, ...tlsEnvironment }, until, assertPublic })
         resources.push(graph)
         await graph.observe(proof.record)
       }
     }
     if (graph && client) {
-      const model = await runClaudeMemorySearch({ directory, prompt: cookiesPrompt, graphFile: graph.file })
+      const model = await runClaudeMemorySearch({ directory, prompt: cookiesPrompt, graphFile: graph.file,
+        responseFields: ['14', '15', '16', 'verification'] })
       assert.ok(model.session && !graphSessions.has(model.session))
       graphSessions.add(model.session)
-      const answer = responseObject(model.answer.trim().replace(/^\x60{3}(?:json)?\s*\n([\s\S]*?)\n\x60{3}$/iu, '$1'))
-      assert.deepEqual(answer, phase.answer)
-      graphAnswers.push({ revision: proof.record.revision, searches: model.searches, answer })
+      const raw = model.answer.trim()
+      assertPublic(raw)
+      const exact = raw.replace(/^\x60{3}(?:json)?\s*\n([\s\S]*?)\n\x60{3}$/iu, '$1')
+      try {
+        const answer = responseObject(exact)
+        assert.deepEqual(answer, model.structured)
+        assert.deepEqual(answer, phase.answer)
+        graphAnswers.push({ revision: proof.record.revision, searches: model.searches, answer })
+      } catch (error) {
+        evidence.graphFailure = { revision: proof.record.revision, searches: model.searches,
+          containedCurrentCode: raw.includes(phase.answer.verification),
+          containedPriorCode: phases.slice(0, index).some(({ answer }) => raw.includes(answer.verification)),
+          response: raw.slice(0, 1024) }
+        throw error
+      }
     }
     const beforeQuiet = bundleRequests
     const recall = await invoke('recall')

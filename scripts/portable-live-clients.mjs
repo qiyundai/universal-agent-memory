@@ -152,7 +152,7 @@ export async function runPortableAgent(client, { endpoint, token, directory, pro
   }
 }
 
-export async function runClaudeMemorySearch({ directory, prompt, graphFile }) {
+export async function runClaudeMemorySearch({ directory, prompt, graphFile, responseFields }) {
   const tool = 'mcp__graph__search_nodes'
   const server = fileURLToPath(new URL('../integrations/mcp-memory/node_modules/@modelcontextprotocol/server-memory/dist/index.js', import.meta.url))
   const config = join(directory, `graph-mcp-${randomUUID()}.json`)
@@ -162,13 +162,19 @@ export async function runClaudeMemorySearch({ directory, prompt, graphFile }) {
     args: [server], env: { MEMORY_FILE_PATH: graphFile } } } }), { flag: 'wx', mode: 0o600 })
   try {
     const executable = process.platform === 'win32' ? 'claude.exe' : 'claude'
-    const { exitCode, output } = await captureAgent(executable, [...claudeArgs(config, tool), '--', prompt], directory, env)
-    const calls = output.split(/\r?\n/u).filter((line) => line.startsWith('{'))
-      .flatMap((line) => JSON.parse(line).message?.content ?? []).filter((item) => item.type === 'tool_use')
-    if (exitCode !== 0 || !calls.length || calls.some(({ name }) => name !== tool)) {
-      throw new Error('Expected the fresh session to use only graph search.')
+    const schema = { type: 'object', additionalProperties: false, required: responseFields,
+      properties: Object.fromEntries(responseFields.map((name) => [name, { type: 'string' }])) }
+    const { exitCode, output } = await captureAgent(executable,
+      [...claudeArgs(config, tool), '--json-schema', JSON.stringify(schema), '--', prompt], directory, env)
+    const events = output.split(/\r?\n/u).filter((line) => line.startsWith('{')).map((line) => JSON.parse(line))
+    const calls = events.flatMap((event) => event.message?.content ?? []).filter((item) => item.type === 'tool_use')
+    const searches = calls.filter(({ name }) => name === tool).length
+    const result = events.findLast(({ type }) => type === 'result')
+    if (exitCode !== 0 || !searches || !result?.structured_output || result.is_error ||
+      calls.some(({ name }) => name !== tool && name !== 'StructuredOutput')) {
+      throw new Error('Expected a structured answer from a fresh session using only graph search.')
     }
-    return { ...readOutcome(output), searches: calls.length }
+    return { ...readOutcome(output), structured: result.structured_output, searches }
   } finally {
     await unlink(config)
   }

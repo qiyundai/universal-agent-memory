@@ -1320,6 +1320,11 @@ function quietReadCheck(db, config, proof, allowPending = false) {
 async function recallAndPull(db, config) {
   const copies = [...savedCopies(db, config)]
   if (!copies.length) return { records: [], complete: true }
+  if (config.onStoredDigests) {
+    config.onStoredDigests(copies.map(({ record }) => ({
+      id: record.id, digest: createHash('sha256').update(record.markdown).digest('hex'),
+    })))
+  }
   const copyIds = new Set(copies.map(({ record }) => record.id))
   const missingIds = config.ids.filter((id) => !copyIds.has(id))
   const ready = copies.filter((copy) => !candidateDeferred(config, copy))
@@ -1536,7 +1541,7 @@ function pinWitnessPolicy(db, binding, epoch) {
   }
 }
 
-async function execute(input, ids, secrets, storeRoot) {
+async function execute(input, ids, secrets, storeRoot, onStoredDigests) {
   const handoffOperation = handoffInputs.has(input.operation)
   requireValue(input.api_version === 1 && (handoffOperation || ['import', 'recall'].includes(input.operation)))
   requireValue(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0')
@@ -1553,7 +1558,7 @@ async function execute(input, ids, secrets, storeRoot) {
   const handoff = handoffOperation ? configuredHandoff(input.witness_handoff, quorum, issuer, input.operation) : undefined
   const publishers = configuredPublishers(input.publishers)
   const file = await storeFile(input.file, storeRoot)
-  const config = { input, issuer, witness, quorum, publishers, ids, secrets, publisherHeads: new Map(),
+  const config = { input, issuer, witness, quorum, publishers, ids, secrets, onStoredDigests, publisherHeads: new Map(),
     importing: input.operation === 'import', signal: AbortSignal.timeout(20_000) }
   const db = new DatabaseSync(file)
   try {
@@ -1647,7 +1652,7 @@ async function configuredStoreRoot() {
   return root
 }
 
-export async function receiveSignedCopies(input, storeRoot) {
+export async function receiveSignedCopies(input, storeRoot, { onStoredDigests } = {}) {
   let ids = []
   let outcome = { records: [], complete: false }
   try {
@@ -1658,7 +1663,7 @@ export async function receiveSignedCopies(input, storeRoot) {
       .filter((value) => typeof value === 'string' && value.length)
     requireValue(Array.isArray(input.record_ids) && input.record_ids.length <= 100 && input.record_ids.every((id) => text(id, 128)))
     ids = [...new Set(input.record_ids)].filter((id) => !secrets.some((secret) => id.includes(secret)))
-    outcome = await execute(input, ids, secrets, storeRoot)
+    outcome = await execute(input, ids, secrets, storeRoot, onStoredDigests)
   } catch {}
   const returned = new Set(outcome.records.map(({ id }) => id))
   return { records: outcome.records, unavailable: ids.filter((id) => !returned.has(id)), complete: outcome.complete }
