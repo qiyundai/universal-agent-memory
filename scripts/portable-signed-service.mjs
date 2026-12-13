@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { z } from 'zod'
 import { maxReportedRetryMs } from './portable-retry-after.mjs'
+import { maxExchangeBytes } from './portable-witness-evidence.mjs'
 
 const requestTimeout = 10_000
 const maxRequestBytes = 128 * 1024
@@ -49,7 +50,12 @@ const witnessRequest = z.strictObject({ issuer: usableText(text(256)), issuer_ke
 const exchangeScope = z.strictObject({ issuer: usableText(text(256)), issuer_key: base64url(43).length(43),
   record_ids: uniqueIds(usableText(recordId), 100) })
 const claim = z.strictObject({ record_id: usableText(recordId), revision })
-const evidenceRequest = exchangeScope.extend(claim.shape)
+const claims = z.array(claim).min(1).max(100)
+const conflictReport = z.strictObject({ claims, checkpoints: z.tuple([envelope, envelope]) })
+const evidencePage = exchangeScope.extend({ claims }).refine(({ record_ids, claims }) =>
+  new Set(claims.map(({ record_id }) => record_id)).size === claims.length && claims.every(({ record_id }) => record_ids.includes(record_id)))
+const conflictPage = exchangeScope.extend({ reports: z.array(conflictReport).min(1).max(100) })
+  .refine(({ reports }) => reports.reduce((count, report) => count + report.claims.length, 0) <= 100)
 const acceptedResult = z.strictObject({ accepted: z.int().nonnegative() })
 const tokenSchema = z.string().max(4096).regex(/^[A-Za-z0-9._~+/-]+=*$/u)
 const identityName = usableText(text(256))
@@ -194,12 +200,16 @@ export async function openRevisionWitnessService(witness, { port = 0, readToken,
     }
     readers.push(exchange)
     const guards = [exchange]
-    routes.set('/evidence', { grants: guards, input: evidenceRequest, output: z.array(envelope).max(2),
+    routes.set('/evidence', { grants: guards, input: exchangeScope.extend(claim.shape), output: z.array(envelope).max(2),
       run: (input) => witness.evidence(input) })
-    routes.set('/conflict', { grants: guards, input: exchangeScope.extend({
-      claims: z.array(claim).min(1).max(100), checkpoints: z.tuple([envelope, envelope]),
-    }),
-      output: acceptedResult, limit: 2 * maxCheckpointBytes,
+    routes.set('/evidence-batch', { grants: guards, input: evidencePage, limit: maxExchangeBytes,
+      output: z.strictObject({ processed: z.int().min(1).max(100), checkpoints: z.array(envelope).max(200) }),
+      run: (input) => witness.evidenceBatch(input) })
+    routes.set('/conflict-batch', { grants: guards, input: conflictPage, limit: maxExchangeBytes,
+      output: z.strictObject({ accepted: z.array(z.int().nonnegative().nullable()).max(100) }),
+      run: (input) => ({ accepted: witness.reportConflicts(input) }) })
+    routes.set('/conflict', { grants: guards, input: exchangeScope.extend(conflictReport.shape),
+      output: acceptedResult, limit: maxExchangeBytes,
       run(input) {
         try {
           return { accepted: witness.reportConflict(input) }

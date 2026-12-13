@@ -45,11 +45,51 @@ export function checkpointRows(envelope, publicKey, issuer, allowed) {
   return new Map(proof.records.filter((row) => row.commitment).map((row) => [row.record_id, row]))
 }
 
-export function readEvidence(db, publicKey, { issuer, issuer_key, record_id, record_ids, revision }) {
+export const maxExchangeBytes = 512 * 1024
+
+export function readEvidencePage(db, publicKey, { issuer, issuer_key, record_ids, claims }) {
   const allowed = new Set(record_ids)
-  const rows = db.prepare(`SELECT payload, signature FROM witness_evidence JOIN witness_envelopes USING(signature)
+  const references = db.prepare(`SELECT signature FROM witness_evidence
     WHERE issuer = ? AND issuer_key = ? AND record_id = ? AND revision = ?`)
-    .all(issuer, issuer_key, record_id, revision)
-  return rows.map(({ payload, signature }) => ({ payload, signature }))
-    .filter((envelope) => checkpointRows(envelope, publicKey, issuer, allowed)?.get(record_id)?.revision === revision)
+  const load = db.prepare('SELECT payload FROM witness_envelopes WHERE signature = ?')
+  const verified = new Map()
+  const sent = new Set()
+  const checkpoints = []
+  let bytes = Buffer.byteLength(JSON.stringify({ processed: claims.length, checkpoints }))
+  let processed = 0
+  for (const { record_id, revision } of claims) {
+    const additions = []
+    for (const { signature } of references.all(issuer, issuer_key, record_id, revision)) {
+      if (sent.has(signature)) continue
+      if (!verified.has(signature)) {
+        const envelope = { payload: load.get(signature)?.payload, signature }
+        verified.set(signature, { envelope, rows: checkpointRows(envelope, publicKey, issuer, allowed) })
+      }
+      const { envelope, rows } = verified.get(signature)
+      if (rows?.get(record_id)?.revision !== revision) continue
+      bytes += Buffer.byteLength(JSON.stringify(envelope)) + 1
+      additions.push(envelope)
+    }
+    if (bytes > maxExchangeBytes) break
+    for (const envelope of additions) {
+      sent.add(envelope.signature)
+      checkpoints.push(envelope)
+    }
+    processed++
+  }
+  return { processed, checkpoints }
+}
+
+export function verifiedConflict({ claims, checkpoints }, publicKey, issuer, allowed) {
+  if (checkpoints.length !== 2 || !claims.length || new Set(claims.map((claim) => claim.record_id)).size !== claims.length) return
+  const batches = checkpoints.map((envelope) => checkpointRows(envelope, publicKey, issuer, allowed))
+  const conflicts = []
+  for (const { record_id, revision } of claims) {
+    const [a, b] = batches.map((batch) => batch?.get(record_id))
+    if (!a || !b || a.revision !== revision || b.revision !== revision || a.commitment === b.commitment) return
+    conflicts.push({ record_id, revision, commitment: null, conflict: true })
+  }
+  return { conflicts, proofs: batches.map((batch, index) => ({
+    records: claims.map(({ record_id }) => batch.get(record_id)), envelope: checkpoints[index],
+  })) }
 }

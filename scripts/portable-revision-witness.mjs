@@ -9,7 +9,7 @@ import { canonicalWitnessHandoff, signWitnessHandoff } from './portable-witness-
 import { snapshotCovers } from './portable-witness-snapshot.mjs'
 import { clearStagedWitnessSnapshot, discardStagedWitnessSnapshot, mergeStagedWitnessSnapshot, stageWitnessCheckpointPage,
   stagedWitnessSnapshotCovers } from './portable-witness-staging.mjs'
-import { checkpointRows, evidenceSchema, readEvidence, retainEvidence } from './portable-witness-evidence.mjs'
+import { evidenceSchema, readEvidencePage, retainEvidence, verifiedConflict } from './portable-witness-evidence.mjs'
 import { initializeWitnessedRevisions, mergeWitnessedRevisions, readWitnessedRevisions, writeTransaction } from './portable-witness-state.mjs'
 
 export { initializeWitnessedRevisions, mergeWitnessedRevisions, readWitnessedRevisions, witnessedRevisionsSchema } from './portable-witness-state.mjs'
@@ -131,40 +131,47 @@ export class PortableRevisionWitness {
     }))
   }
 
-  #exchangeEvidence(request, action) {
-    const { issuer, issuer_key } = request
+  #exchangeKey({ issuer, issuer_key }) {
     const pinned = this.#issuers.get(issuer)
     if (!this.#exchange || !pinned || pinned.fingerprint !== issuer_key || this.#policies.has(issuer)) throw new TypeError('Invalid checkpoint exchange scope.')
-    return this.#database((db) => writeTransaction(db, () => {
-      this.#activeEpoch(db, issuer, issuer_key)
-      return action(db, pinned.publicKey)
-    }))
+    return pinned.publicKey
   }
 
   evidence(request) {
-    return this.#exchangeEvidence(request, (db, key) => readEvidence(db, key, request))
+    return this.evidenceBatch({ ...request, claims: [request] }).checkpoints
+  }
+
+  evidenceBatch(request) {
+    const key = this.#exchangeKey(request)
+    return this.#database((db) => {
+      db.exec('BEGIN')
+      this.#activeEpoch(db, request.issuer, request.issuer_key)
+      const page = readEvidencePage(db, key, request)
+      db.exec('COMMIT')
+      return page
+    })
   }
 
   reportConflict(request) {
-    const { issuer, issuer_key, record_ids, claims, checkpoints } = request
-    return this.#exchangeEvidence(request, (db, key) => {
-      const allowed = new Set(record_ids)
-      const batches = checkpoints.map((envelope) => checkpointRows(envelope, key, issuer, allowed))
-      if (batches.length !== 2 || !claims.length || new Set(claims.map((claim) => claim.record_id)).size !== claims.length) {
-        throw new TypeError('Provide two checkpoints and distinct records.')
-      }
-      const conflicts = claims.map(({ record_id, revision }) => {
-        const [a, b] = batches.map((batch) => batch?.get(record_id))
-        if (!a || !b || a.revision !== revision || b.revision !== revision || a.commitment === b.commitment) {
-          throw new TypeError('Expected two incompatible issuer checkpoints.')
-        }
-        return { record_id, revision, commitment: null, conflict: true }
+    const [accepted] = this.reportConflicts({ ...request, reports: [request] })
+    if (accepted === null) throw new TypeError('Expected two incompatible issuer checkpoints for each distinct record.')
+    return accepted
+  }
+
+  reportConflicts(request) {
+    const key = this.#exchangeKey(request)
+    const { issuer, issuer_key, record_ids, reports } = request
+    const allowed = new Set(record_ids)
+    const checked = reports.map((report) => verifiedConflict(report, key, issuer, allowed))
+    return this.#database((db) => writeTransaction(db, () => {
+      this.#activeEpoch(db, issuer, issuer_key)
+      return checked.map((report) => {
+        if (!report) return null
+        const accepted = mergeWitnessedRevisions(db, issuer, issuer_key, report.conflicts)
+        for (const { records, envelope } of report.proofs) retainEvidence(db, issuer, issuer_key, records, envelope)
+        return accepted
       })
-      const accepted = mergeWitnessedRevisions(db, issuer, issuer_key, conflicts)
-      batches.forEach((batch, index) => retainEvidence(db, issuer, issuer_key,
-        claims.map(({ record_id }) => batch.get(record_id)), checkpoints[index]))
-      return accepted
-    })
+    }))
   }
 
   #activeEpoch(db, issuer, issuerKey) {

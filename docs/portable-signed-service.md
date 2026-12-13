@@ -78,13 +78,30 @@ Save an exchange configuration in `exchange.json` and use the signed copy IDs fr
 node scripts/portable-signed-host.mjs exchange exchange.json
 ```
 
-Each run checks up to 100 selected copies at 2 to 16 fixed witnesses using signed nonce challenges. Supply distinct HTTPS origins or loopback HTTP origins. The command requests issuer-signed checkpoints from `/evidence` only for a disagreement or a reported conflict that another witness might still need. It forwards a pair to `/conflict` only when the same issuer key signed different commitments for the same record at the same revision. The destination verifies both signatures and all claimed rows before committing any conflict. A report from a single witness without the underlying signatures cannot create a conflict on another witness.
+Each run checks up to 100 selected copies at 2 to 16 fixed witnesses using signed nonce challenges. Supply distinct HTTPS origins or loopback HTTP origins. The command requests issuer-signed checkpoints only for a disagreement or a reported conflict that another witness might still need. It forwards a pair only when the same issuer key signed different commitments for the same record at the same revision. The destination verifies both signatures and all claimed rows before committing any conflict. A report from a single witness without the underlying signatures cannot create a conflict on another witness.
 
 A signed batch can be exchanged only if the selection covers every record in the envelope. Exchanging a pair updates only disputed rows. A witness keeps at most two commitments per record at its current revision and stores each shared envelope once. A higher revision releases obsolete references. Historical conflicts cannot rewind newer copies. The exchanged proofs contain identifiers, revisions, commitments and signatures. They omit the Markdown.
 
 The command checks signed witness responses again after submissions. Exit code 2 means a peer was unreachable or a disagreement remains unresolved. Repeat the command after restoring access or providing the missing evidence. Exit code 0 means the comparison completed, including when all witnesses have recorded a conflict. Inspect `disputes` for affected records. A disputed revision stays unavailable once it loses its required approvals. Publish a new, higher revision through the normal correction workflow to recover. The command compares evidence and cannot determine which text is true or detect a fork that no participating witness observed.
 
 For ongoing comparison, run `node scripts/portable-signed-host.mjs follow exchange.json`. It checks immediately, then waits `pollIntervalMs` between completed comparisons (default 60000, minimum 1000). It prints the first result and changes to that result. A witness that lost its database can learn a conflict from peers that retained the signed pair. A split can remain visible between comparisons.
+
+### Implementing a witness in another client
+
+Use JSON POSTs with the exchange bearer token. Each request includes `issuer`, `issuer_key` and the selected `record_ids`. A claim identifies a `record_id` and its positive integer `revision`. A report contains `claims` and exactly two issuer-signed `checkpoints`. Keep each batch request and response within 512 KiB of UTF-8 JSON.
+
+| Route | Additional request fields | JSON response |
+| --- | --- | --- |
+| `/evidence` | `record_id`, `revision` | Array of zero to two signed envelopes |
+| `/evidence-batch` | `claims` for 1 to 100 distinct selected IDs | `processed` and `checkpoints` |
+| `/conflict` | `claims`, `checkpoints` | `accepted` count of changed records |
+| `/conflict-batch` | `reports` with up to 100 claims in total | `accepted` array in report order |
+
+Read each evidence page from one snapshot. Return the number of consecutive claims processed from the start, including those without evidence. Send each distinct signed envelope once per page. Stop before a claim whose complete evidence would exceed the budget. The caller requests the remaining suffix and rejects a zero or out-of-range count.
+
+Verify every report independently. Reject an entire pair if any claim fails verification, including when either checkpoint contains an unselected sibling. In a well-formed batch use `null` for a rejected report and `0` for a valid replay that changes nothing. Commit the valid reports in one transaction. Malformed request bodies fail as a whole. A storage failure rolls back the page.
+
+The exchange uses the single routes for one claim or one report and falls back to them on HTTP 404 from the corresponding batch route. Other failures leave reconciliation to the signed checks and the next comparison. The `proofRequests` and `submissions` counters include page requests and compatibility probes. They exclude status checks. When all disagreements are already covered, only the initial signed checks run.
 
 ## Follow source edits
 
