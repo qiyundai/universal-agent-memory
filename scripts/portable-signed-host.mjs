@@ -7,6 +7,7 @@ import { issuerFingerprint } from './portable-attestations.mjs'
 import { PortableReceiver } from './portable-receiver.mjs'
 import { PortableRevisionWitness } from './portable-revision-witness.mjs'
 import { publishPortableNote } from './portable-signed-publisher.mjs'
+import { exchangeWitnessEvidence } from './portable-witness-exchange.mjs'
 import { openPublicationReconciler } from './portable-signed-reconcile.mjs'
 import { openRevisionWitnessService, openSignedIssuerService } from './portable-signed-service.mjs'
 
@@ -36,7 +37,12 @@ const configuration = z.discriminatedUnion('role', [
     role: z.literal('witness'), ...listener,
     signingKeyFile: text,
     issuers: z.record(issuerName, text).refine((entries) => Object.keys(entries).length > 0),
-    readTokenEnv: envName, checkpointTokenEnv: envName,
+    readTokenEnv: envName, checkpointTokenEnv: envName, exchangeTokenEnv: envName.optional(),
+  }),
+  z.strictObject({
+    role: z.literal('exchange'), pollIntervalMs: z.int().min(1000).max(2_147_483_647).default(60_000),
+    issuer: issuerName, publicKeyFile: text, recordIds: z.array(recordId).min(1).max(100),
+    witnesses: z.array(z.strictObject({ endpoint: text, publicKeyFile: text, tokenEnv: envName })).min(2).max(16),
   }),
 ])
 
@@ -115,11 +121,52 @@ async function serveWitness(config, directory) {
   const checkpointToken = credential(config.checkpointTokenEnv)
   const privateKey = await signingKey(resolve(directory, config.signingKeyFile))
   const issuers = await issuerPins(config.issuers, directory)
-  const witness = new PortableRevisionWitness({ file: resolve(directory, config.database), issuers, privateKey })
-  return openRevisionWitnessService(witness, { port: config.port, readToken, checkpointToken })
+  const exchangeToken = config.exchangeTokenEnv && credential(config.exchangeTokenEnv)
+  const witness = new PortableRevisionWitness({ file: resolve(directory, config.database), issuers, privateKey,
+    exchange: Boolean(exchangeToken) })
+  return openRevisionWitnessService(witness, { port: config.port, readToken, checkpointToken, exchangeToken })
+}
+
+async function exchange(config, directory, follow) {
+  if (config.role !== 'exchange' || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
+    throw new HostError('Provide an exchange configuration and enable TLS verification.')
+  }
+  const publicKey = await loadPublicKey(directory, config.publicKeyFile)
+  const witnesses = await Promise.all(config.witnesses.map(async ({ endpoint, publicKeyFile, tokenEnv }) => ({
+    endpoint, publicKey: await loadPublicKey(directory, publicKeyFile), token: credential(tokenEnv),
+  })))
+  const options = { issuer: config.issuer, publicKey, recordIds: config.recordIds, witnesses }
+  if (!follow) {
+    const result = await exchangeWitnessEvidence(options)
+    console.log(JSON.stringify(result))
+    if (!result.complete) process.exitCode = 2
+    return
+  }
+  const controller = new AbortController()
+  const stop = () => controller.abort()
+  process.on('SIGINT', stop)
+  process.on('SIGTERM', stop)
+  try {
+    let previous
+    while (!controller.signal.aborted) {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
+      const result = await exchangeWitnessEvidence({ ...options, signal })
+      if (controller.signal.aborted) break
+      const report = JSON.stringify(result)
+      if (report !== previous) console.log(report)
+      previous = report
+      await delay(config.pollIntervalMs, undefined, { signal: controller.signal })
+    }
+  } catch (error) {
+    if (!controller.signal.aborted || error?.name !== 'AbortError') throw error
+  } finally {
+    process.off('SIGINT', stop)
+    process.off('SIGTERM', stop)
+  }
 }
 
 async function serve(config, directory) {
+  if (config.role === 'exchange') throw new HostError('Use a witness or issuer configuration for serve.')
   const service = await (config.role === 'issuer' ? serveIssuer(config, directory) : serveWitness(config, directory))
   const { promise, resolve: stop } = Promise.withResolvers()
   process.on('SIGINT', stop)
@@ -192,15 +239,17 @@ async function reconcile(config, directory, { follow }) {
 
 const [command, file, id, ...extra] = process.argv.slice(2)
 try {
+  const exchanging = command === 'exchange' && id === undefined
   const serving = command === 'serve' && id === undefined
   const publishing = command === 'publish' && recordId.safeParse(id).success
   const reconciling = (command === 'reconcile' || command === 'follow') && id === undefined
-  if (!file || extra.length || (!serving && !publishing && !reconciling)) {
-    throw new HostError('Usage: portable-signed-host.mjs serve|follow|reconcile CONFIG.json or portable-signed-host.mjs publish CONFIG.json SOURCE_RECORD_ID')
+  if (!file || extra.length || (!serving && !publishing && !reconciling && !exchanging)) {
+    throw new HostError('Usage: portable-signed-host.mjs serve|follow|reconcile|exchange CONFIG.json or portable-signed-host.mjs publish CONFIG.json SOURCE_RECORD_ID')
   }
   const location = resolve(file)
   const config = await readConfiguration(location)
-  if (serving) await serve(config, dirname(location))
+  if (exchanging || (command === 'follow' && config.role === 'exchange')) await exchange(config, dirname(location), command === 'follow')
+  else if (serving) await serve(config, dirname(location))
   else if (publishing) await publish(config, dirname(location), id)
   else await reconcile(config, dirname(location), { follow: command === 'follow' })
 } catch (error) {

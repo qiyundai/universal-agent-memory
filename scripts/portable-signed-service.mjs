@@ -46,6 +46,10 @@ const witnessRequest = z.strictObject({ issuer: usableText(text(256)), issuer_ke
   epoch: z.int().nonnegative().refine((value) => !Object.is(value, -0)).optional(), policy: digest.optional(),
   nonce: z.string().regex(/^[a-f0-9]{32}$/u), record_ids: uniqueIds(usableText(recordId), 100),
 }).refine(({ epoch, policy }) => (epoch === undefined) === (policy === undefined))
+const exchangeScope = z.strictObject({ issuer: usableText(text(256)), issuer_key: base64url(43).length(43),
+  record_ids: uniqueIds(usableText(recordId), 100) })
+const claim = z.strictObject({ record_id: usableText(recordId), revision })
+const evidenceRequest = exchangeScope.extend(claim.shape)
 const acceptedResult = z.strictObject({ accepted: z.int().nonnegative() })
 const tokenSchema = z.string().max(4096).regex(/^[A-Za-z0-9._~+/-]+=*$/u)
 const identityName = usableText(text(256))
@@ -176,13 +180,37 @@ export async function openSignedIssuerService(receiver, { port = 0, issuer, read
   ]))
 }
 
-export async function openRevisionWitnessService(witness, { port = 0, readToken, checkpointToken } = {}) {
+export async function openRevisionWitnessService(witness, { port = 0, readToken, checkpointToken, exchangeToken } = {}) {
   const readers = [grant(tokenSchema.parse(readToken))]
   const writers = [grant(tokenSchema.parse(checkpointToken))]
   if (timingSafeEqual(readers[0].bearer, writers[0].bearer)) {
     throw new TypeError('Provide distinct witness read and checkpoint tokens.')
   }
+  const routes = new Map()
+  if (exchangeToken !== undefined) {
+    const exchange = grant(tokenSchema.parse(exchangeToken))
+    if ([...readers, ...writers].some(({ bearer }) => timingSafeEqual(bearer, exchange.bearer))) {
+      throw new TypeError('Provide a separate witness exchange token.')
+    }
+    readers.push(exchange)
+    const guards = [exchange]
+    routes.set('/evidence', { grants: guards, input: evidenceRequest, output: z.array(envelope).max(2),
+      run: (input) => witness.evidence(input) })
+    routes.set('/conflict', { grants: guards, input: exchangeScope.extend({
+      claims: z.array(claim).min(1).max(100), checkpoints: z.tuple([envelope, envelope]),
+    }),
+      output: acceptedResult, limit: 2 * maxCheckpointBytes,
+      run(input) {
+        try {
+          return { accepted: witness.reportConflict(input) }
+        } catch (error) {
+          if (error instanceof TypeError) throw new RequestError(400, 'invalid_conflict')
+          throw error
+        }
+      } })
+  }
   return openService(port, new Map([
+    ...routes,
     ['/check', { grants: readers, input: witnessRequest, output: envelope, run: (input) => witness.check(input) }],
     ['/checkpoint', { grants: writers, input: envelope, output: acceptedResult, limit: maxCheckpointBytes,
       async run(input) {

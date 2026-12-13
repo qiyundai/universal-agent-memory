@@ -53,6 +53,39 @@ node scripts/portable-signed-host.mjs serve witness.json
 
 POST the publish result's `checkpoint` object as JSON to `/checkpoint` with the writer token. The response's `accepted` is the number of newly retained records. A replay can return zero once the revisions are retained. The receiver sends a JSON challenge to `/check` with the reader token and verifies the reply against the pinned witness public key.
 
+### Compare conflicting checkpoints across witnesses
+
+Three of four witnesses can agree on a note while the fourth holds a different, equally signed version. A receiver can accept the majority version until the witnesses learn about the other signature. To compare them, add an optional `"exchangeTokenEnv": "UAM_WITNESS_EXCHANGE"` to each participating witness configuration and restart it. Use a distinct token per witness, separate from the read and checkpoint tokens. This enables proof retention for incoming checkpoints. To cover earlier publications, replay their original signed checkpoints through the regular writer route.
+
+The exchange operator needs the issuer **public** key, each witness public key and its exchange token. The exchange grant allows revision checks, checkpoint evidence reads and submission of verified conflicts across that witness's configured issuers. It cannot post ordinary checkpoints. Grant it only to an operator authorized for those records. The command’s selection limits which records it requests and forwards.
+
+Save an exchange configuration in `exchange.json` and use the signed copy IDs from publication.
+
+```json
+{
+  "role": "exchange",
+  "issuer": "your-pilot-issuer",
+  "publicKeyFile": "issuer-public.pem",
+  "recordIds": ["signed-copy-id"],
+  "witnesses": [
+    { "endpoint": "https://first.example", "publicKeyFile": "first.pem", "tokenEnv": "FIRST_EXCHANGE" },
+    { "endpoint": "https://second.example", "publicKeyFile": "second.pem", "tokenEnv": "SECOND_EXCHANGE" }
+  ]
+}
+```
+
+```sh
+node scripts/portable-signed-host.mjs exchange exchange.json
+```
+
+Each run checks up to 100 selected copies at 2 to 16 fixed witnesses using signed nonce challenges. Supply distinct HTTPS origins or loopback HTTP origins. The command requests issuer-signed checkpoints from `/evidence` only for a disagreement or a reported conflict that another witness might still need. It forwards a pair to `/conflict` only when the same issuer key signed different commitments for the same record at the same revision. The destination verifies both signatures and all claimed rows before committing any conflict. A report from a single witness without the underlying signatures cannot create a conflict on another witness.
+
+A signed batch can be exchanged only if the selection covers every record in the envelope. Exchanging a pair updates only disputed rows. A witness keeps at most two commitments per record at its current revision and stores each shared envelope once. A higher revision releases obsolete references. Historical conflicts cannot rewind newer copies. The exchanged proofs contain identifiers, revisions, commitments and signatures. They omit the Markdown.
+
+The command checks signed witness responses again after submissions. Exit code 2 means a peer was unreachable or a disagreement remains unresolved. Repeat the command after restoring access or providing the missing evidence. Exit code 0 means the comparison completed, including when all witnesses have recorded a conflict. Inspect `disputes` for affected records. A disputed revision stays unavailable once it loses its required approvals. Publish a new, higher revision through the normal correction workflow to recover. The command compares evidence and cannot determine which text is true or detect a fork that no participating witness observed.
+
+For ongoing comparison, run `node scripts/portable-signed-host.mjs follow exchange.json`. It checks immediately, then waits `pollIntervalMs` between completed comparisons (default 60000, minimum 1000). It prints the first result and changes to that result. A witness that lost its database can learn a conflict from peers that retained the signed pair. A split can remain visible between comparisons.
+
 ## Follow source edits
 
 Add `publication` to the issuer signing configuration to follow the source change feed. Select the original source record IDs and configure the witness write URLs and token environment variables. Keep the issuer read service running separately and retain the signed copy IDs in its `bundleRecordIds` grants.

@@ -9,10 +9,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { makeFixture } from './fixture.mjs'
-import { derivedCommitment, issuerFingerprint, verifyDerived } from './portable-attestations.mjs'
+import { derivedCommitment, issuerFingerprint, signDerived, verifyDerived } from './portable-attestations.mjs'
 import { portableAgentClients, runPortableAgent } from './portable-live-clients.mjs'
 import { openOperatorReceiptTrial } from './portable-operator-receipt-trial.mjs'
-import { verifyRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
+import { signRevisionCheckpoint, verifyRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
 import { createPortableTestTls } from './portable-test-tls.mjs'
 import { runTrialAdapter } from './portable-trial-adapter.mjs'
 import { callPortablePublisher, openPortablePublisher, openPortableRecipient } from './portable-trial-fixture.mjs'
@@ -23,6 +23,7 @@ const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.g
   'live-agent': { type: 'string' }, 'codex-home': { type: 'string' }, https: { type: 'boolean' },
   pull: { type: 'boolean' }, follow: { type: 'boolean' }, repair: { type: 'boolean' },
   'operator-receipts': { type: 'boolean' }, 'operator-receipt-kit': { type: 'string' } } })
+const testExchange = values.https && values.pull && !values.follow && !values['adapter-command']
 const client = values['live-agent']
 assert.ok(values['adapter-command'] || !values['adapter-arg'], 'Use --adapter-command with --adapter-arg.')
 assert.ok(!values.follow || (values.https && values.pull), 'Use --follow with --https --pull.')
@@ -407,10 +408,12 @@ try {
     const keys = await saveKeyPair(keyFile)
     const reader = hiddenToken()
     const writer = hiddenToken()
+    const exchange = testExchange ? hiddenToken() : undefined
     const service = await startService('witness-' + index + '.json', { role: 'witness', port: 0,
       database: 'witness-' + index + '.sqlite', signingKeyFile: keyFile, issuers: { [issuer]: 'issuer-public.pem' },
+      ...(exchange ? { exchangeTokenEnv: 'PILOT_EXCHANGE' } : {}),
       readTokenEnv: 'PORTABLE_PILOT_WITNESS_READ', checkpointTokenEnv: 'PORTABLE_PILOT_WITNESS_WRITE' },
-    { PORTABLE_PILOT_WITNESS_READ: reader, PORTABLE_PILOT_WITNESS_WRITE: writer })
+    { ...(exchange ? { PILOT_EXCHANGE: exchange } : {}), PORTABLE_PILOT_WITNESS_READ: reader, PORTABLE_PILOT_WITNESS_WRITE: writer })
     const proxy = tls ? await openProxy(service.endpoint, values.follow ? { respond(incoming) {
       if (incoming.url !== '/checkpoint' || incoming.headers.authorization !== 'Bearer ' + writer) return undefined
       deliveryRequests[index - 1]++
@@ -422,8 +425,8 @@ try {
       return auditOverrides.get(index - 1)
     } }) : undefined
     const publicKeyFile = 'witness-' + index + '-public.pem'
-    if (audit) await writeFile(join(directory, publicKeyFile), publicPem(keys.publicKey))
-    witnesses.push({ keys, reader, writer, service, proxy, audit, publicKeyFile, endpoint: proxy?.endpoint ?? service.endpoint })
+    if (audit || exchange) await writeFile(join(directory, publicKeyFile), publicPem(keys.publicKey))
+    witnesses.push({ keys, reader, writer, exchange, service, proxy, audit, publicKeyFile, endpoint: proxy?.endpoint ?? service.endpoint })
   }
   assert.equal(new Set([serving.pid, ...witnesses.map(({ service }) => service.pid), process.pid]).size, 6)
 
@@ -473,7 +476,7 @@ try {
   let deliveryRestart
   let importRequests = 0
   const invoke = (operation, bundle, { trusted = true, file = storeFile } = {}) => {
-    if (operation === 'import') importRequests++
+    if (operation === 'import' && file === storeFile) importRequests++
     return runTrialAdapter(adapter, adapterArgs,
       { operation, file, issuer: { name: issuer, endpoint: issuerEndpoint,
         bearer: readIssuer, public_key: publicWire(signer.publicKey), ...(values.pull ? { pull: true } : {}) }, publishers: [{ endpoint: publisherEndpoint,
@@ -487,6 +490,102 @@ try {
   }
 
   const witnessStatuses = () => Promise.all(witnesses.map((witness) => witnessStatus(post, witness, recordId, fingerprint)))
+  const exchange = async (recordIds, { absent = -1, complete = true, duringFollow } = {}) => {
+    const environment = { ...tlsEnvironment }
+    const peers = witnesses.map(({ endpoint, exchange, publicKeyFile }, index) => {
+      const tokenEnv = 'PILOT_PEER_' + index
+      environment[tokenEnv] = index === absent ? hiddenToken() : exchange
+      return { endpoint, tokenEnv, publicKeyFile }
+    })
+    const path = join(directory, 'exchange.json')
+    await writeFile(path, JSON.stringify({ role: 'exchange', issuer, publicKeyFile: 'issuer-public.pem', recordIds,
+      witnesses: peers, pollIntervalMs: 1000 }))
+    const running = launch([duringFollow ? 'follow' : 'exchange', path], environment)
+    try {
+      if (duringFollow) {
+        const ready = responseObject(await within(running.first, 'The exchange monitor did not start.'))
+        assert.equal(ready.complete, true)
+        assert.equal(ready.submissions, 0)
+        await duringFollow()
+        await until(() => running.output().split('\n').some((line) => {
+          const report = responseObject(line)
+          return report.complete && report.submissions === 1 && report.disputes[0].confirmed === 4
+        }), 'The exchange monitor did not restore the missing conflict.')
+        return
+      }
+      assert.equal(await within(running.exited, 'The witness comparison did not finish.'), complete ? 0 : 2)
+      const report = responseObject(running.output())
+      assert.equal(report.complete, complete)
+      return report
+    } finally {
+      await running.close()
+    }
+  }
+
+  async function splitWitnesses(artifact, proof) {
+    const revision = artifact.revision
+    const quiet = await exchange([recordId])
+    assert.deepEqual(quiet, { reachable: 4, proofRequests: 0, submissions: 0, disputes: [], complete: true })
+    const differing = signDerived({ ...proof, record: { ...proof.record, markdown: 'Competing guidance at the same revision.' } },
+      signer.privateKey)
+    const commitment = derivedCommitment(verifyDerived(differing, signer.publicKey))
+    assert.notEqual(commitment, derivedCommitment(proof))
+    const sibling = other.record_id
+    const recordIds = [recordId, sibling]
+    const competing = signRevisionCheckpoint({ issuer, records: [{ record_id: recordId, revision, commitment },
+      ...verifyRevisionCheckpoint(other.checkpoint, signer.publicKey).records] }, signer.privateKey)
+    const last = witnesses[3]
+    last.service = await last.service.restart({ database: 'alternative.sqlite' })
+    const accepted = await post(last.endpoint, '/checkpoint', last.writer, competing)
+    assert.deepEqual(responseObject(await accepted.text()), { accepted: 2 })
+    assert.deepEqual((await witnessStatuses()).map((row) => row.commitment),
+      [derivedCommitment(proof), derivedCommitment(proof), derivedCommitment(proof), commitment])
+    assert.deepEqual(await invoke('recall'), exactCopy(proof.record))
+    const scope = { issuer, issuer_key: fingerprint, record_ids: recordIds }
+    const claim = { record_id: recordId, revision }
+    const first = witnesses[0]
+    const submit = (checkpoints, token = first.exchange) => post(first.endpoint, '/conflict', token, { ...scope, claims: [claim], checkpoints })
+    const pair = [artifact.checkpoint, competing]
+    await rejected(await post(last.endpoint, '/evidence', last.reader, { ...scope, ...claim }), 401)
+    await rejected(await post(last.endpoint, '/checkpoint', last.exchange, competing), 401)
+    await rejected(await submit(pair, first.writer), 401)
+    await rejected(await submit([artifact.checkpoint, artifact.checkpoint]), 400)
+    await rejected(await submit([artifact.checkpoint, initial.checkpoint]), 400)
+    await rejected(await submit([artifact.checkpoint, { ...competing, signature: randomBytes(64).toString('base64url') }]), 400)
+    const narrow = await post(last.endpoint, '/evidence', last.exchange, { ...scope, record_ids: [recordId], ...claim })
+    assert.equal(narrow.status, 200)
+    assert.deepEqual(responseObject(await narrow.text()), [])
+    const restricted = await exchange([recordId], { complete: false })
+    assert.equal(restricted.submissions, 0)
+    assert.equal(restricted.disputes[0].proven, false)
+    assert.deepEqual(await invoke('recall'), exactCopy(proof.record))
+    const partial = await exchange(recordIds, { absent: 0, complete: false })
+    assert.equal(partial.disputes[0].proven, true)
+    assert.equal(partial.disputes[0].confirmed, 3)
+    assert.deepEqual((await witnessStatuses()).map((row) => row.conflict), [false, true, true, true])
+    assertWithheld(await invoke('recall'), recordId)
+    for (const witness of witnesses) witness.service = await witness.service.restart()
+    const resumed = await exchange(recordIds)
+    assert.equal(resumed.submissions, 1)
+    assert.equal(resumed.disputes[0].confirmed, 4)
+    assert.deepEqual((await witnessStatuses()).map((row) => row.conflict), [true, true, true, true])
+    assertWithheld(await invoke('recall'), recordId)
+    const fresh = join(installation.data, 'conflict.sqlite')
+    assertWithheld(await invoke('import', artifact.bundle, { file: fresh }), recordId)
+    const replay = await exchange(recordIds)
+    assert.equal(replay.submissions, 0)
+    assert.equal(replay.proofRequests, 0)
+    await exchange(recordIds, { duringFollow: async () => {
+      first.service = await first.service.restart({ database: 'empty-replacement.sqlite' })
+    } })
+    assert.deepEqual((await witnessStatuses()).map((row) => row.conflict), [true, true, true, true])
+    const siblingRows = await Promise.all(witnesses.map((peer) => witnessStatus(post, peer, sibling, fingerprint)))
+    assert.deepEqual(siblingRows.map((row) => row.revision), [null, null, null, 1])
+    evidence.exchange = { split: [3, 1], admittedBeforeExchange: true, limitedScopeSubmissions: restricted.submissions,
+      partialConfirmations: partial.disputes[0].confirmed, resumedSubmissions: resumed.submissions,
+      confirmed: resumed.disputes[0].confirmed, automaticallyRestored: true, existingAndFreshWithheld: true, unrelatedRowsPreserved: true }
+  }
+
   const waitForWitnesses = (proof) => until(async () => {
     const states = await witnessStatuses()
     return states.every(({ revision, commitment, conflict }) =>
@@ -634,6 +733,11 @@ try {
     if (values.pull && issuerProxy) assert.equal(bundleRequests, beforeQuiet, 'A quiet recall fetched another bundle.')
     if (receiptTrial) await receiptTrial.capture({ recall, staleRecall, applicability: phase.answer, bundle: artifact.bundle,
       sourceRevision: proof.receipts[0].revision, commitment: derivedCommitment(proof) })
+    if (testExchange && index === 2) {
+      const recovered = await exchange([recordId])
+      assert.deepEqual(recovered.disputes, [])
+      evidence.exchange.recoveredRevision = proof.record.revision
+    }
     evidence.revisions.push({ revision: artifact.revision, digest: derivedCommitment(proof) })
     previous = artifact
     current = proof
@@ -645,6 +749,7 @@ try {
       else assert.deepEqual(await manualPublish(source.id), artifact)
       assert.deepEqual(await invoke('recall'), exactCopy(proof.record))
       for (const witness of witnesses) await witnessProof(post, witness, recordId, fingerprint, proof)
+      if (testExchange) await splitWitnesses(artifact, proof)
       evidence.restarted = { issuer: true, witnesses: witnesses.length, sameStore: true,
         ...(values.follow ? { servedBundleIdentical: true } : { publicationReplayIdentical: true }) }
     }

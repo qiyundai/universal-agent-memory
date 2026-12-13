@@ -9,6 +9,7 @@ import { canonicalWitnessHandoff, signWitnessHandoff } from './portable-witness-
 import { snapshotCovers } from './portable-witness-snapshot.mjs'
 import { clearStagedWitnessSnapshot, discardStagedWitnessSnapshot, mergeStagedWitnessSnapshot, stageWitnessCheckpointPage,
   stagedWitnessSnapshotCovers } from './portable-witness-staging.mjs'
+import { checkpointRows, evidenceSchema, readEvidence, retainEvidence } from './portable-witness-evidence.mjs'
 import { initializeWitnessedRevisions, mergeWitnessedRevisions, readWitnessedRevisions, writeTransaction } from './portable-witness-state.mjs'
 
 export { initializeWitnessedRevisions, mergeWitnessedRevisions, readWitnessedRevisions, witnessedRevisionsSchema } from './portable-witness-state.mjs'
@@ -56,8 +57,10 @@ export class PortableRevisionWitness {
   #privateKey
   #witnessKey
   #policies
+  #exchange
 
-  constructor({ file, issuers, privateKey, policies = {} }) {
+  constructor({ file, issuers, privateKey, policies = {}, exchange = false }) {
+    this.#exchange = exchange
     if (typeof file !== 'string' || !file.trim()) throw new TypeError('Provide a durable revision witness database path.')
     this.#file = resolve(file)
     this.#issuers = pinnedIssuers(issuers)
@@ -86,6 +89,7 @@ export class PortableRevisionWitness {
     this.#database((db) => writeTransaction(db, () => {
       initializeWitnessedRevisions(db)
       db.exec(epochSchema)
+      if (exchange) db.exec(evidenceSchema)
       const bootstrap = db.prepare('INSERT OR IGNORE INTO witness_epochs VALUES (?, ?, ?, 0, ?, NULL, NULL)')
       const known = db.prepare('SELECT 1 FROM witnessed_revisions WHERE issuer = ? AND issuer_key = ? LIMIT 1')
       for (const [issuer, policy] of this.#policies) {
@@ -121,8 +125,46 @@ export class PortableRevisionWitness {
     const { issuer, issuer_key, records } = this.#verifiedCheckpoint(envelope)
     return this.#database((db) => writeTransaction(db, () => {
       this.#activeEpoch(db, issuer, issuer_key)
-      return mergeWitnessedRevisions(db, issuer, issuer_key, records)
+      const accepted = mergeWitnessedRevisions(db, issuer, issuer_key, records)
+      if (this.#exchange) retainEvidence(db, issuer, issuer_key, records, envelope)
+      return accepted
     }))
+  }
+
+  #exchangeEvidence(request, action) {
+    const { issuer, issuer_key } = request
+    const pinned = this.#issuers.get(issuer)
+    if (!this.#exchange || !pinned || pinned.fingerprint !== issuer_key || this.#policies.has(issuer)) throw new TypeError('Invalid checkpoint exchange scope.')
+    return this.#database((db) => writeTransaction(db, () => {
+      this.#activeEpoch(db, issuer, issuer_key)
+      return action(db, pinned.publicKey)
+    }))
+  }
+
+  evidence(request) {
+    return this.#exchangeEvidence(request, (db, key) => readEvidence(db, key, request))
+  }
+
+  reportConflict(request) {
+    const { issuer, issuer_key, record_ids, claims, checkpoints } = request
+    return this.#exchangeEvidence(request, (db, key) => {
+      const allowed = new Set(record_ids)
+      const batches = checkpoints.map((envelope) => checkpointRows(envelope, key, issuer, allowed))
+      if (batches.length !== 2 || !claims.length || new Set(claims.map((claim) => claim.record_id)).size !== claims.length) {
+        throw new TypeError('Provide two checkpoints and distinct records.')
+      }
+      const conflicts = claims.map(({ record_id, revision }) => {
+        const [a, b] = batches.map((batch) => batch?.get(record_id))
+        if (!a || !b || a.revision !== revision || b.revision !== revision || a.commitment === b.commitment) {
+          throw new TypeError('Expected two incompatible issuer checkpoints.')
+        }
+        return { record_id, revision, commitment: null, conflict: true }
+      })
+      const accepted = mergeWitnessedRevisions(db, issuer, issuer_key, conflicts)
+      batches.forEach((batch, index) => retainEvidence(db, issuer, issuer_key,
+        claims.map(({ record_id }) => batch.get(record_id)), checkpoints[index]))
+      return accepted
+    })
   }
 
   #activeEpoch(db, issuer, issuerKey) {

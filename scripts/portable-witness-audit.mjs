@@ -5,10 +5,10 @@ const auditTimeout = 5_000
 const maxAuditBytes = 129 * 1024
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
-async function readEnvelope(response) {
+export async function readAuditResponse(response, limit = maxAuditBytes) {
   const mediaType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
   if (response.status !== 200 || mediaType !== 'application/json' ||
-    Number(response.headers.get('content-length')) > maxAuditBytes || !response.body) {
+    Number(response.headers.get('content-length')) > limit || !response.body) {
     await response.body?.cancel()
     return undefined
   }
@@ -16,7 +16,7 @@ async function readEnvelope(response) {
   let size = 0
   for await (const chunk of response.body) {
     size += chunk.length
-    if (size > maxAuditBytes) return undefined
+    if (size > limit) return undefined
     chunks.push(chunk)
   }
   return JSON.parse(utf8.decode(Buffer.concat(chunks, size)))
@@ -37,7 +37,7 @@ export async function readWitnessAudit({ endpoint, token, publicKey }, { issuer,
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ issuer, issuer_key: issuerKey, nonce, record_ids: [...requested] }) })
-    const proof = verifyRevisionWitness(await readEnvelope(response), publicKey)
+    const proof = verifyRevisionWitness(await readAuditResponse(response), publicKey)
     if (proof?.version !== 2 || proof.issuer !== issuer || proof.issuer_key !== issuerKey || proof.nonce !== nonce ||
       proof.records.length !== requested.size || proof.records.some(({ record_id }) => !requested.has(record_id))) return undefined
     return new Map(proof.records.map((row) => [row.record_id, row]))
