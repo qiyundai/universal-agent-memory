@@ -457,8 +457,9 @@ function recallStore(db, issuerBinding, witnessBinding) {
   const expected = version.get().data_version
   const issuer = db.prepare('SELECT binding FROM authority WHERE slot = 1')
   const witness = db.prepare('SELECT binding FROM witness_authority WHERE slot = 1')
+  const isCurrent = () => version.get().data_version === expected
   const assertCurrent = () => {
-    if (version.get().data_version !== expected) throw new StoreChanged()
+    if (!isCurrent()) throw new StoreChanged()
   }
   const observe = (run) => writeTransaction(db, () => {
     if (issuer.get()?.binding !== issuerBinding || witness.get()?.binding !== witnessBinding) throw new StoreChanged()
@@ -466,6 +467,7 @@ function recallStore(db, issuerBinding, witnessBinding) {
   })
   return {
     assertCurrent,
+    isCurrent,
     observe,
     write(run, observeOnChange) {
       try {
@@ -496,7 +498,7 @@ function recallPacing(db) {
   }
 }
 
-async function post(target, url, data, signal, events = false, checkCurrent = target.store.assertCurrent) {
+async function post({ signal, store }, target, url, data, events, checkCurrent = store.assertCurrent) {
   const { pacing, scope } = target
   checkCurrent()
   if (pacing.paused(scope)) throw new RecallDeferred()
@@ -513,10 +515,11 @@ async function post(target, url, data, signal, events = false, checkCurrent = ta
   return responseJson(reply, events)
 }
 
-function issuerCall(issuer, operation, data, signal, checkCurrent) {
+function issuerCall(config, operation, data, checkCurrent) {
+  const { issuer } = config
   const url = new URL(issuer.url.href)
   url.pathname = url.pathname.replace(/\/+$/u, '') + '/' + operation
-  return post(issuer, url, data, signal, false, checkCurrent)
+  return post(config, issuer, url, data, false, checkCurrent)
 }
 
 function byId(rows, ids) {
@@ -556,13 +559,14 @@ function knownWitnessCurrent(db, candidate) {
   })
 }
 
-async function witnessRevisions({ issuer, signal, secrets, quorum }, ids, witness, checkCurrent) {
+async function witnessRevisions(config, ids, witness, checkCurrent) {
+  const { issuer, secrets, quorum } = config
   const nonce = randomBytes(16).toString('hex')
   const epoch = quorum?.epoch
   const epochBound = epoch !== undefined
   const scope = epochBound ? { epoch, policy: quorum.digest } : {}
   const request = { issuer: issuer.name, issuer_key: issuer.fingerprint, ...scope, nonce, record_ids: ids }
-  const reply = await post(witness, witness.url, request, signal, false, checkCurrent)
+  const reply = await post(config, witness, witness.url, request, false, checkCurrent)
   const { decoded, json } = signedPayload(reply, witness.key, 'uam-revision-witness', maxReply, epochBound ? [3] : [1, 2])
   const payload = fields(decoded, epochBound ? epochWitnessFields : witnessFields)
   requireValue(payload.issuer === request.issuer && payload.issuer_key === request.issuer_key &&
@@ -744,9 +748,10 @@ function currentWatchIntent(db) {
   return db.prepare('SELECT subscription, membership, record_ids FROM watch_intent WHERE slot = 1').get()
 }
 
-async function watchRecords(db, { issuer, signal, store }, { subscription, membership }, ids, intent) {
+async function watchRecords(db, config, { subscription, membership }, ids, intent) {
+  const { issuer, store } = config
   store.assertCurrent()
-  const reply = await issuerCall(issuer, 'watch', { subscription, record_ids: ids, ...(membership === null ? {} : { membership }) }, signal)
+  const reply = await issuerCall(config, 'watch', { subscription, record_ids: ids, ...(membership === null ? {} : { membership }) })
   checkScopeReset(reply)
   requireValue(object(reply) && reply.subscription === subscription && text(reply.membership, 256) && avoidsSecrets(reply.membership, issuer.secrets))
   const rows = byId(reply.revisions, ids)
@@ -831,14 +836,15 @@ async function repairScope(db, config) {
   } catch {}
 }
 
-async function drain(db, { issuer, signal, store }, checkCurrent) {
+async function drain(db, config, checkCurrent) {
+  const { issuer, store } = config
   const watched = db.prepare('SELECT 1 FROM targets WHERE id = ? AND subscription = ?')
   for (let step = 0; step < pageBudget; step++) {
     (checkCurrent ?? store.assertCurrent)()
     const { subscription, membership, cursor, through, pending } = currentScope(db)
     if (membership === null) return true
     const request = { subscription, membership, after: cursor, limit: pageSize, ...(pending ? { through } : {}) }
-    const reply = await issuerCall(issuer, 'changes', request, signal, checkCurrent)
+    const reply = await issuerCall(config, 'changes', request, checkCurrent)
     checkScopeReset(reply)
     requireValue(object(reply) && Array.isArray(reply.changes) && reply.changes.length <= pageSize &&
       text(reply.cursor, 256) && text(reply.through, 256) && typeof reply.has_more === 'boolean' &&
@@ -918,8 +924,7 @@ function rememberIssuerStatuses(db, rows) {
 }
 
 async function originStatuses(config, ids, requiresCommitment, checkCurrent) {
-  const { issuer, signal } = config
-  const rows = byId(await issuerCall(issuer, 'check', { record_ids: ids }, signal, checkCurrent), ids)
+  const rows = byId(await issuerCall(config, 'check', { record_ids: ids }, checkCurrent), ids)
   for (const [id, row] of rows) {
     requireValue(row.status === 'unavailable' || (row.status === 'available' && revision(row.revision) &&
       isCommitment(row.digest) && (!requiresCommitment(id) || isCommitment(row.commitment)) &&
@@ -998,7 +1003,8 @@ function publisherProofRows(proof, ids, witnesses) {
   return { rows, verified }
 }
 
-async function publisherProof(db, { publishers, publisherHeads, signal, store }, key, receipts, checkCurrent) {
+async function publisherProof(db, config, key, receipts, checkCurrent) {
+  const { publishers, publisherHeads, store } = config
   const { space_id } = receipts[0]
   const ids = [...new Set(receipts.map(({ record_id }) => record_id))]
   const witnesses = [...new Set(receipts.map(({ witness }) => witness))]
@@ -1007,9 +1013,9 @@ async function publisherProof(db, { publishers, publisherHeads, signal, store },
   const id = randomUUID()
   const grouped = witnesses.length > 1
   const proofArgs = grouped ? { witnesses } : { witness: witnesses[0] }
-  const reply = await post(host, host.url, { jsonrpc: '2.0', id, method: 'tools/call', params: {
+  const reply = await post(config, host, host.url, { jsonrpc: '2.0', id, method: 'tools/call', params: {
     name: 'check_memory_revisions', arguments: { space_id, record_ids: ids, include_cursor: true, ...proofArgs },
-  } }, signal, true, checkCurrent)
+  } }, true, checkCurrent)
   requireValue(object(reply) && reply.jsonrpc === '2.0' && reply.id === id)
   if (grouped) {
     if (!Object.hasOwn(reply, 'result') && reply.error?.code === -32602) return undefined
@@ -1171,10 +1177,24 @@ async function admitCopy(db, config, candidate, cohort, previousCopy) {
   return before ? config.store.observe(install) : config.store.write(install)
 }
 
+function replacementConfig(db, config, before, candidate) {
+  if (config.store.isCurrent()) return config
+  const { originIds, sourceIds } = quietDependencies([candidate], [])
+  if (!before || !originIds.every((id) => before.state.origins.has(id)) ||
+    !sourceIds.every((key) => before.state.sources.has(JSON.stringify(key)))) throw new StoreChanged()
+  const store = config.store.observe(() => {
+    if (!stillCurrentQuietResult(db, config, { ...before, candidates: new Set() }) ||
+      candidateDeferred(config, candidate)) throw new StoreChanged()
+    return recallStore(db, config.issuer.binding, config.quorum?.binding ?? config.witness?.binding)
+  })
+  return { ...config, store }
+}
+
 async function pullCopy(db, config, previousCopy, replacementCohort) {
   const { id, revision } = previousCopy.record
-  const { issuer, signal, secrets } = config
-  const reply = await issuerCall(issuer, 'bundle', { record_id: id, after_revision: revision }, signal)
+  const { issuer, secrets } = config
+  const before = captureQuietProof(db, config, [previousCopy], [previousCopy], [])
+  const reply = await issuerCall(config, 'bundle', { record_id: id, after_revision: revision })
   if (object(reply) && Object.hasOwn(reply, 'retry_after_ms')) {
     const deferred = fields(reply, ['bundle', 'retry_after_ms'])
     requireValue(deferred.bundle === null)
@@ -1186,13 +1206,14 @@ async function pullCopy(db, config, previousCopy, replacementCohort) {
   const candidate = signedRecord(bundle, issuer, secrets)
   requireValue(candidate.record.id === id && candidate.record.revision > revision)
   if (candidateDeferred(config, candidate)) throw new RecallDeferred()
+  const replacement = replacementConfig(db, config, before, candidate)
   let cohort = replacementCohort?.(candidate)
   if (!cohort) {
-    const agreement = await availableCandidates(db, config, [candidate])
+    const agreement = await availableCandidates(db, replacement, [candidate])
     if (!agreement.candidates.length) return undefined
     cohort = agreement.cohorts?.get(candidate)
   }
-  const result = await admitCopy(db, config, candidate, cohort, previousCopy)
+  const result = await admitCopy(db, replacement, candidate, cohort, previousCopy)
   return result.records.length ? { candidate, cohort, proof: result.installed } : undefined
 }
 
@@ -1567,7 +1588,6 @@ async function execute(input, ids, secrets, storeRoot) {
       })
       config.store = store
       config.publisherHeads.clear()
-      for (const target of [issuer, ...publishers.values(), ...witnesses]) target.store = store
       try {
         const result = await scopedOperation(db, config)
         const replacement = result[replacementRecallProof]
