@@ -390,7 +390,7 @@ export function openPublicationReconciler({ file, source, receiver, createPublic
   const config = configuration({ source, signing, recordIds, witnesses })
   const { selected, selection, targets, privateKey, publicKey, issuerKey } = config
   const auditsEnabled = targets.some(({ audit }) => audit)
-  const issuing = { issuer: signing.issuer, privateKey }
+  const issuing = { issuer: signing.issuer, privateKey, retainMarkdownHistory: signing.retainMarkdownHistory }
   const ids = JSON.parse(selected)
   const chosenIds = new Set(ids)
   const groups = publicationGroups(ids)

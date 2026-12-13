@@ -462,3 +462,29 @@ test('historical matching accepts only the configured issuer and retains a diges
   assert.throws(() => priorMarkdownFingerprint(bundle, { ...issuer, public_key: publicKey() }, true))
   assert.throws(() => priorMarkdownFingerprint({ ...bundle, signature: 'A'.repeat(86) }, issuer, true))
 })
+
+test('issuer history recognizes late copies, caches only the matching version and preserves ambiguous ownership', (t) => {
+  const db = new DatabaseSync(':memory:')
+  t.after(() => db.close())
+  const history = openMarkdownHistory(db, plainType, portable)
+  const cache = history.issuerHistory()
+  const retired = 'Retired text for imports'
+  const digest = createHash('sha256').update(retired).digest('hex')
+  const entry = { id: 'opaque-id', commitment: 'a'.repeat(64), digests: [digest] }
+  const updated = { id: entry.id, markdown: 'Current guidance' }
+  const graph = () => ({ entities: [node('late', retired + '\r\n')] })
+  assert.equal(cache.has(entry.id, entry.commitment), false)
+  cache.save([entry])
+  assert.equal(cache.has(entry.id, entry.commitment), true)
+  assert.equal(cache.has(entry.id, 'b'.repeat(64)), false)
+  assert.equal(cache.has('other', entry.commitment), false)
+  const copy = graph()
+  assert.equal(history.match([updated])(copy).changed, 1)
+  assert.deepEqual(copy.entities, [node('late', updated.markdown + '\r\n')])
+  cache.save([{ ...entry, id: 'other' }])
+  const ambiguous = graph()
+  assert.equal(history.match([updated])(ambiguous).ambiguous, 1)
+  assert.deepEqual(ambiguous, graph())
+  const ledger = JSON.stringify([db.prepare('SELECT * FROM markdown_history').all(), db.prepare('SELECT * FROM markdown_heads').all()])
+  for (const value of [retired, digest, entry.id, entry.commitment, updated.markdown]) assert.equal(ledger.includes(value), false)
+})

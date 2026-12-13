@@ -46,7 +46,7 @@ jobs:
           node scripts/portable-signed-service-trial.mjs --https --pull --follow --memory-graph
           node scripts/portable-signed-service-trial.mjs --https --pull --follow --plain-copies
           node scripts/portable-signed-service-trial.mjs --https --pull --follow --plain-copies --portable-text
-          node scripts/portable-signed-service-trial.mjs --https --pull --follow --plain-copies --portable-text --bounded-search
+          node scripts/portable-signed-service-trial.mjs --https --pull --follow --plain-copies --portable-text --bounded-search --issuer-history
       - name: Upload the MCP memory connector
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -65,6 +65,8 @@ jobs:
           if-no-files-found: error
       - name: Verify quiet destination refresh under a shared source quota
         run: node scripts/portable-destination-refresh-trial.mjs
+      - name: Verify signed history recovery under a shared source quota
+        run: node scripts/portable-destination-refresh-trial.mjs --issuer-history
       - name: Verify scoped destination retry pacing across receiver restart
         run: node scripts/portable-destination-pacing-trial.mjs
       - name: Verify foreground recall during destination refresh and interrupted enrollment

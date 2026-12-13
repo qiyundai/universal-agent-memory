@@ -129,6 +129,7 @@ function cap(value) {
 async function main() {
   const { values } = parseArgs({ options: {
     graph: { type: 'string' }, 'store-root': { type: 'string' }, request: { type: 'string' },
+    'issuer-history': { type: 'boolean' },
     'prior-import': { type: 'string', multiple: true, default: [] },
     'max-results': { type: 'string' }, 'max-observations': { type: 'string' },
     'follow-plain-type': { type: 'string' }, 'portable-text': { type: 'boolean' },
@@ -139,7 +140,7 @@ async function main() {
   const request = await readReceiverRequest(createReadStream(values.request))
   if (!request.record_ids?.length) throw new TypeError()
   const projection = await openProjection({ graphFile: values.graph, storeRoot: values['store-root'], request,
-    plainType: values['follow-plain-type'], priorImports: values['prior-import'], portableText: values['portable-text'] })
+    issuerHistory: values['issuer-history'], plainType: values['follow-plain-type'], priorImports: values['prior-import'], portableText: values['portable-text'] })
   let pending = Promise.resolve()
   function search(options) {
     if (maxResults) options.limit = Math.min(options.limit ?? maxResults, maxResults)

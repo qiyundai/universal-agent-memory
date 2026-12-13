@@ -33,6 +33,7 @@ function commitPublication(receiver, record_id, bundle, signing) {
   if (floor?.record_id !== record_id || floor.revision !== revision || floor.commitment !== derivedCommitment(signed)) {
     throw new Error('The published note changed before its checkpoint was issued.')
   }
-  receiver.savePublishedBundle(bundle, { issuer: signing.issuer, publicKey: createPublicKey(signing.privateKey) })
+  receiver.savePublishedBundle(bundle, { issuer: signing.issuer, publicKey: createPublicKey(signing.privateKey),
+    ...(signing.retainMarkdownHistory === true ? { privateKey: signing.privateKey, retainMarkdownHistory: true } : {}) })
   return { record_id, revision, bundle, checkpoint }
 }

@@ -115,9 +115,13 @@ The client supplies `query` and optionally `limit` and `observationLimit`. The t
 
 An installation that first saw revision 3 cannot identify an untagged copy of revision 1 from the current signature alone. The server checks for at least one recognized observation per selected ID before returning any results. An incomplete selection can block even unrelated searches. Check the graph path, designated type, text mode and selected IDs before attempting recovery.
 
+If the issuer retained and shared history, add `--issuer-history` to the search command or to `project.mjs` with `--follow-plain-type`. This requires a current import and a separate issuer grant. The connector sends batches of up to 16 selected IDs, revisions and commitments. Matching takes place locally. A missing or invalid history response blocks that refresh. The sidecar caches verified mappings, so unchanged records do not need another history fetch. Normal live checks still apply.
+
+The operator sets `retainMarkdownHistory` to true in the signing configuration and grants the same published ID in both `historyRecordIds` and `bundleRecordIds` for the reader. This lets that reader test guesses about prior text against SHA-256 hashes. Enable it only within the intended access boundary. New installations can recognize up to 256 previous signed publications recorded while retention was enabled. Previously learned matches can outlive that window and the grant.
+
 If you kept the original signed import, add `--prior-import /var/lib/uam/import-v1.json` to the search command for one successful lookup. Use a private, absolute path to the original import request or its signed bundle. Repeat the option for up to 100 files. The server verifies the signature with the configured issuer name and key. Every supplied revision must be older than the corresponding currently approved record in the selection. A recovery file never supplies the answer or replaces the current stored revision. The sidecar learns keyed fingerprints and subsequent sessions can omit the files. Keep the originals private. They may contain old text and grants.
 
-The coverage check counts recognized sources. An unrecognized older version can still appear as local text when another copy of that source is recognized. If neither a matching signed import nor the original sidecar survives, this server cannot prove which note an untagged old body came from.
+The coverage check counts recognized sources. An unrecognized older version can still appear as local text when another copy of that source is recognized. Without issuer history, a prior signed import or a matching sidecar entry, this server cannot prove which note an untagged old body came from.
 
 ## Ownership and limits
 

@@ -45,7 +45,7 @@ async function seedPlainGraph(manager, original, format) {
   }
 }
 
-async function startSearchTrial({ directory, storeRoot, request, env, assertPublic, original, initialBundle }) {
+async function startSearchTrial({ directory, storeRoot, request, env, assertPublic, original, initialBundle, historyProbe }) {
   const file = join(directory, 'mixed.jsonl')
   const manager = new KnowledgeGraphManager(file)
   const archives = Array.from({ length: 50 }, (_, i) => ({
@@ -66,6 +66,7 @@ async function startSearchTrial({ directory, storeRoot, request, env, assertPubl
     '--portable-text', '--max-results', '1', '--max-observations', '1']
   await writeFile(config, JSON.stringify({ api_version: 1, ...request }), { flag: 'wx', mode: 0o600 })
   const revisions = []
+  const searchServer = { args, env: { NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS } }
   let latest
   async function runProbe(serverArgs, queries) {
     const results = await new Promise((resolve, reject) => {
@@ -90,6 +91,11 @@ async function startSearchTrial({ directory, storeRoot, request, env, assertPubl
       assert.deepEqual(current, { entities: [{ ...copy, observations: [windowsCopy(record.markdown)], observationCount: 2 }],
         relations: [relation] })
       latest = current
+      if (historyProbe) {
+        const agentFile = join(directory, 'agent-' + record.revision + '.jsonl')
+        await copyFile(file, agentFile)
+        searchServer.args = [...args.map((value) => value === file ? agentFile : value), '--issuer-history']
+      }
       assert.deepEqual(former, current)
       assert.deepEqual(local, { entities: [{ ...neighbor, observationCount: 1 }], relations: [relation] })
     } else {
@@ -98,6 +104,56 @@ async function startSearchTrial({ directory, storeRoot, request, env, assertPubl
     assert.deepEqual(await readFile(file), before)
     revisions.push({ revision: record?.revision ?? null, queries: queries.length })
   }
+  async function automaticRecovery() {
+    const queries = [{ query: 'cookies' }, { query: 'In the Next.js 14 App Router' }]
+    const failures = [null, historyProbe.signed[0], { ...historyProbe.signed.at(-1), signature: 'A'.repeat(86) }]
+    for (const partial of [false, true]) {
+      const target = join(directory, partial ? 'partial.jsonl' : 'unseen.jsonl')
+      await copyFile(file, target)
+      if (partial) {
+        const graph = new KnowledgeGraphManager(target)
+        await graph.deleteObservations([{ entityName: plainName, observations: [windowsCopy(original)] }])
+        await graph.addObservations([{ entityName: plainName, contents: latest.entities[0].observations }])
+      }
+      const snapshot = await readFile(target)
+      const localArgs = args.map((value) => value === file ? target : value)
+      const auto = [...localArgs, '--issuer-history']
+      for (const history of failures) {
+        historyProbe.substitution = { histories: history ? [history] : null }
+        const [failed] = await runProbe(auto, queries.slice(1))
+        assert.deepEqual(failed, { error: [{ type: 'text', text: 'Current memory could not be verified.' }] })
+      }
+      historyProbe.substitution = undefined
+      const calls = historyProbe.calls.length
+      assert.deepEqual(await runProbe(auto, queries), [latest, latest])
+      assert.equal(historyProbe.calls.length, calls + 1)
+      assert.deepEqual(await runProbe(auto, queries), [latest, latest])
+      assert.deepEqual(await runProbe(localArgs, queries), [latest, latest])
+      assert.equal(historyProbe.calls.length, calls + 1)
+      assert.deepEqual(await readFile(target), snapshot)
+    }
+    const projected = join(directory, 'projected.jsonl')
+    await copyFile(file, projected)
+    const projectArgs = [connector, '--graph', projected, '--store-root', storeRoot, '--follow-plain-type', plainType,
+      '--portable-text', '--issuer-history']
+    const result = await new Promise((resolve, reject) => {
+      const child = execFile(process.execPath, projectArgs, { env, windowsHide: true, timeout: 30000 }, (error, stdout, stderr) => {
+        if (error || stderr) reject(new Error('Automatic projection failed.'))
+        else resolve(stdout)
+      })
+      child.stdin.on('error', () => {})
+      child.stdin.end(JSON.stringify({ api_version: 1, ...request }))
+    })
+    assertPublic(result)
+    assert.deepEqual(JSON.parse(result), { complete: true, available: 1, withheld: 0, changed: 1, matched: 1, ambiguous: 0, held: 0 })
+    const expected = await manager.readGraph()
+    expected.entities.find(({ name }) => name === plainName).observations[1] = latest.entities[0].observations[0]
+    const stock = new KnowledgeGraphManager(projected)
+    assert.deepEqual(await stock.readGraph(), expected)
+    return { missingRejected: true, replayRejected: true, tamperedRejected: true, partialRepaired: true,
+      coldGraphRepaired: true, coldRepaired: true, historyFetchesPerGraph: 1, cacheAcrossRestart: true }
+  }
+
   async function finish() {
     assert.deepEqual(await readFile(file), before)
     const cold = join(directory, 'new-installation.jsonl')
@@ -120,11 +176,12 @@ async function startSearchTrial({ directory, storeRoot, request, env, assertPubl
     }
     assert.deepEqual(await runProbe(coldArgs, query), [latest])
     assert.deepEqual(await readFile(cold), before)
-    return { revisions, boundedSearch: { missingHistoryWithheld: true, tamperedImportRejected: true,
+    const automatic = historyProbe && await automaticRecovery()
+    return { revisions, automatic, boundedSearch: { missingHistoryWithheld: true, tamperedImportRejected: true,
       signedHistoryRestoredAcrossRestart: true, archivesFirst: archives.length, localEditBeforeImport: true, rawGraphUnchanged: true,
       client: 'python-stdio', priorWording: true, maxResults: 1, maxObservations: 1 } }
   }
-  return { file, searchServer: { args, env: { NODE_EXTRA_CA_CERTS: env.NODE_EXTRA_CA_CERTS } }, observe, finish,
+  return { file, searchServer, observe, finish,
     close: () => unlink(config) }
 }
 

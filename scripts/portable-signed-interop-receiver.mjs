@@ -1342,6 +1342,39 @@ export function priorMarkdownFingerprint(bundle, issuerConfig, portableText) {
   return { id, revision, digest: markdownFingerprint(record.markdown, portableText).digest }
 }
 
+export const maxMarkdownHistory = 256
+
+export function verifiedMarkdownHistory(envelope, { name, key }, head) {
+  const { decoded, json } = signedPayload(envelope, key, 'uam-markdown-history', 128 * 1024, [1])
+  const data = fields(decoded, ['version', 'issuer', 'record_id', 'revision', 'commitment', 'prior'])
+  requireValue(data.issuer === name && data.record_id === head.id && data.revision === head.revision &&
+    data.commitment === head.commitment && isCommitment(data.commitment) && JSON.stringify(data) === json)
+  requireValue(Array.isArray(data.prior) && data.prior.length <= maxMarkdownHistory)
+  let previous = 0
+  for (const row of data.prior) {
+    requireValue(Array.isArray(row) && row.length === 3 && revision(row[0]) &&
+      row[0] > previous && row[0] < head.revision && isCommitment(row[1]) && isCommitment(row[2]))
+    previous = row[0]
+  }
+  return data.prior
+}
+
+async function collectMarkdownHistory(config, copies) {
+  const entries = []
+  const needed = copies.map(({ origins }) => origins[0]).filter((head) => !config.history.has(head.id, head.commitment))
+  for (const batch of batches(needed, 16)) {
+    const records = batch.map(({ id, revision, commitment }) => ({ record_id: id, revision, commitment }))
+    const reply = await issuerCall(config, 'history', { records })
+    const { histories } = fields(reply, ['histories'])
+    requireValue(Array.isArray(histories) && histories.length === batch.length)
+    for (const [index, head] of batch.entries()) {
+      const rows = verifiedMarkdownHistory(histories[index], config.issuer, head)
+      entries.push({ id: head.id, commitment: head.commitment, digests: rows.map((row) => row[config.portableText ? 2 : 1]) })
+    }
+  }
+  return entries
+}
+
 async function recallAndPull(db, config) {
   const copies = [...savedCopies(db, config)]
   if (!copies.length) return { records: [], complete: true }
@@ -1401,6 +1434,9 @@ async function recallAndPull(db, config) {
     }
     const current = retained.filter((candidate) => stillAdmitted(db, config, candidate, cohorts.get(candidate)))
     const result = { records: current.map(({ record }) => record), complete: complete && current.length === retained.length }
+    if (config.history && result.complete && current.length === config.ids.length) {
+      result.history = await collectMarkdownHistory(config, current)
+    }
     if (replacements.size) {
       const remainingCopies = copies.filter(({ record }) => !replacements.has(record.id))
       const remainingCurrent = current.filter(({ record }) => !replacements.has(record.id))
@@ -1566,7 +1602,7 @@ function pinWitnessPolicy(db, binding, epoch) {
   }
 }
 
-async function execute(input, ids, secrets, storeRoot, { onStoredDigests, portableText }) {
+async function execute(input, ids, secrets, storeRoot, { onStoredDigests, portableText, history }) {
   const handoffOperation = handoffInputs.has(input.operation)
   requireValue(input.api_version === 1 && (handoffOperation || ['import', 'recall'].includes(input.operation)))
   requireValue(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0')
@@ -1583,7 +1619,7 @@ async function execute(input, ids, secrets, storeRoot, { onStoredDigests, portab
   const handoff = handoffOperation ? configuredHandoff(input.witness_handoff, quorum, issuer, input.operation) : undefined
   const publishers = configuredPublishers(input.publishers)
   const file = await storeFile(input.file, storeRoot)
-  const config = { input, issuer, witness, quorum, publishers, ids, secrets, onStoredDigests, portableText, publisherHeads: new Map(),
+  const config = { input, issuer, witness, quorum, publishers, ids, secrets, onStoredDigests, portableText, history, publisherHeads: new Map(),
     importing: input.operation === 'import', signal: AbortSignal.timeout(20_000) }
   const db = new DatabaseSync(file)
   try {
@@ -1677,7 +1713,7 @@ async function configuredStoreRoot() {
   return root
 }
 
-export async function receiveSignedCopies(input, storeRoot, { onStoredDigests, portableText = false } = {}) {
+export async function receiveSignedCopies(input, storeRoot, { onStoredDigests, portableText = false, history } = {}) {
   let ids = []
   let outcome = { records: [], complete: false }
   try {
@@ -1688,8 +1724,14 @@ export async function receiveSignedCopies(input, storeRoot, { onStoredDigests, p
       .filter((value) => typeof value === 'string' && value.length)
     requireValue(Array.isArray(input.record_ids) && input.record_ids.length <= 100 && input.record_ids.every((id) => text(id, 128)))
     ids = [...new Set(input.record_ids)].filter((id) => !secrets.some((secret) => id.includes(secret)))
-    outcome = await execute(input, ids, secrets, storeRoot, { onStoredDigests, portableText })
+    outcome = await execute(input, ids, secrets, storeRoot, { onStoredDigests, portableText, history })
   } catch {}
+  if (history && ids.length) {
+    if (!outcome.complete || outcome.records.length !== ids.length || !outcome.history) {
+      return { records: [], unavailable: ids, complete: false }
+    }
+    history.save(outcome.history)
+  }
   const returned = new Set(outcome.records.map(({ id }) => id))
   return { records: outcome.records, unavailable: ids.filter((id) => !returned.has(id)), complete: outcome.complete }
 }

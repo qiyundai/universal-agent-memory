@@ -3,6 +3,7 @@ import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { markdownFingerprint, receiveSignedCopies } from './portable-signed-interop-receiver.mjs'
 import { PortableReceiver } from './portable-receiver.mjs'
 import { PortableRevisionWitness } from './portable-revision-witness.mjs'
 import { publishPortableNotes } from './portable-signed-publisher.mjs'
@@ -11,6 +12,7 @@ import { openSignedIssuerService } from './portable-signed-service.mjs'
 import { runTrialAdapter } from './portable-trial-adapter.mjs'
 import { callPortablePublisher, openPortablePublisher } from './portable-trial-fixture.mjs'
 
+const historyTrial = process.argv.includes('--issuer-history')
 const requestLimit = 30
 await mkdir('.generated', { recursive: true })
 const directory = await mkdtemp(resolve('.generated/portable-destination-refresh-'))
@@ -81,9 +83,20 @@ try {
   const notes = []
   for (let index = 0; index < 64; index++) notes.push(await createNote(index))
 
-  const signing = { issuer: 'destination-refresh-trial', ...generateKeyPairSync('ed25519') }
+  const signing = { retainMarkdownHistory: historyTrial, issuer: 'destination-refresh-trial', ...generateKeyPairSync('ed25519') }
   const issuer = new PortableReceiver({ file: join(directory, 'issuer.sqlite'), endpoint: relay.endpoint, spaceId,
     token: reader.token, fetch: (url, options) => fetchSource('issuer', url, options) })
+  const expectedHistory = new Map()
+  if (historyTrial) {
+    const prior = await publishPortableNotes(issuer, notes.map(({ id }) => id), signing)
+    assert.equal(prior.size, notes.length)
+    for (const note of notes) {
+      expectedHistory.set(prior.get(note.id).record_id, markdownFingerprint(note.markdown).digest)
+      const markdown = note.markdown + ' corrected'
+      const updated = await ownerCall('update_memory', { record_id: note.id, expected_revision: note.revision, patch: { markdown } })
+      Object.assign(note, { markdown, revision: updated.revision })
+    }
+  }
   const first = await publishPortableNotes(issuer, notes.slice(0, 32).map(({ id }) => id), signing)
   await createNote('unrelated')
   const second = await publishPortableNotes(issuer, notes.slice(32).map(({ id }) => id), signing)
@@ -93,12 +106,12 @@ try {
 
   const token = randomBytes(32).toString('base64url')
   const observedIssuer = Object.fromEntries(['watchDerivedExportChanges', 'readDerivedExportChanges', 'checkDerivedExports',
-    'readPublishedBundle'].map((method) => [method, (...args) => {
+    'readPublishedHistories', 'readPublishedBundle'].map((method) => [method, (...args) => {
       issuerRequests.push({ phase, method, records: Array.isArray(args[0]) ? args[0].length : undefined })
       return issuer[method](...args)
     }]))
   const site = await openSignedIssuerService(observedIssuer, { issuer: signing.issuer,
-    readers: [{ token, principal: 'refresh-recipient', bundleRecordIds: ids }] })
+    readers: [{ token, principal: 'refresh-recipient', bundleRecordIds: ids, historyRecordIds: historyTrial ? ids : undefined }] })
   resources.push(site)
 
   const members = []
@@ -129,6 +142,32 @@ try {
   }
 
   const output = []
+  if (historyTrial) {
+    const cache = new Map()
+    const history = {
+      has: (id, commitment) => cache.get(id) === commitment,
+      save(entries) {
+        for (const { id, commitment, digests } of entries) {
+          assert.deepEqual(digests, [expectedHistory.get(id)])
+          cache.set(id, commitment)
+        }
+      },
+    }
+    for (const [label, expected] of [['history', 4], ['cached', 0]]) {
+      phase = label
+      const result = await receiveSignedCopies({ api_version: 1, ...recipient, operation: 'recall', record_ids: ids },
+        directory, { history })
+      assert.equal(result.complete, true)
+      assert.equal(result.records.length, ids.length)
+      assert.equal(cache.size, ids.length)
+      const calls = issuerRequests.filter((row) => row.phase === phase && row.method === 'readPublishedHistories')
+      const source = sourceRequests.filter((row) => row.phase === phase)
+      assert.equal(calls.length, expected)
+      assert.equal(source.length, expected + 2)
+      assert.ok(source.every(({ status }) => status === 200))
+      output.push({ phase, available: result.records.length, historyRequests: calls.length, sourceRequests: source.length })
+    }
+  }
   for (const [label, available, expectedDestination, complete] of [
     ['quiet', ids, [64], true], ['legacy', ids, [64, 32, 32], true],
     ['legacy-drift', [], [64, 32, 32], false], ['late-edit', ids.slice(1), [64], true],
@@ -139,7 +178,7 @@ try {
     assert.equal(refreshed.complete, complete)
     assert.deepEqual(refreshed.records.map(({ id }) => id), available)
     assert.deepEqual(refreshed.unavailable, ids.filter((id) => !available.includes(id)))
-    assert.ok(refreshed.records.every(({ revision, markdown, id }) => revision === 1 && markdown === notes[ids.indexOf(id)].markdown))
+    assert.ok(refreshed.records.every(({ revision, markdown, id }) => revision === (historyTrial ? 2 : 1) && markdown === notes[ids.indexOf(id)].markdown))
 
     const observedSource = sourceRequests.filter((entry) => entry.phase === phase && entry.actor !== 'owner')
     assert.ok(observedSource.every(({ status }) => status === 200))

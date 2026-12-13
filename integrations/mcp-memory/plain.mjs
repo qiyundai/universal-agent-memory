@@ -115,7 +115,26 @@ export function openMarkdownHistory(db, type, { portableText = false } = {}) {
   function onStoredDigests(copies) {
     for (const copy of copies) indexBody(copy.id, copy.digest)
   }
-  return { onStoredDigests, prepare, match: (records) => prepare(records).replace }
+  function issuerHistory() {
+    db.exec(`CREATE TABLE IF NOT EXISTS markdown_heads (
+      owner TEXT PRIMARY KEY,
+      head TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID`)
+    const lookup = db.prepare('SELECT head FROM markdown_heads WHERE owner = ?')
+    const update = db.prepare('INSERT OR REPLACE INTO markdown_heads VALUES (?, ?)')
+    return {
+      has(id, commitment) {
+        return lookup.get(fingerprint('owner', id))?.head === fingerprint('head', domain, id, commitment)
+      },
+      save(entries) {
+        for (const { id, commitment, digests } of entries) {
+          for (const digest of digests) indexBody(id, digest)
+          update.run(fingerprint('owner', id), fingerprint('head', domain, id, commitment))
+        }
+      },
+    }
+  }
+  return { onStoredDigests, issuerHistory, prepare, match: (records) => prepare(records).replace }
 }
 
 export async function withMarkdownHistory(file, identity, type, read, apply, options) {
@@ -129,7 +148,7 @@ export async function withMarkdownHistory(file, identity, type, read, apply, opt
     const result = await read((copies) => {
       history.onStoredDigests(copies)
       db.exec('COMMIT; BEGIN EXCLUSIVE')
-    })
+    }, options?.issuerHistory ? history.issuerHistory() : undefined)
     const { replace, resolve } = history.prepare(result.records)
     db.exec('COMMIT')
     const changes = await apply(replace, resolve, result)

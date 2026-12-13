@@ -29,8 +29,9 @@ const configuration = z.discriminatedUnion('role', [
   z.strictObject({
     role: z.literal('issuer'), ...listener,
     source: z.strictObject({ endpoint: text, spaceId: recordId, tokenEnv: envName }),
-    issuer: issuerName, signingKeyFile: text.optional(),
-    readers: z.array(z.strictObject({ tokenEnv: envName, principal: text, bundleRecordIds: z.array(recordId).optional() })).min(1),
+    issuer: issuerName, signingKeyFile: text.optional(), retainMarkdownHistory: z.boolean().optional(),
+    readers: z.array(z.strictObject({ tokenEnv: envName, principal: text, bundleRecordIds: z.array(recordId).optional(),
+      historyRecordIds: z.array(recordId).optional() })).min(1),
     publication: publication.optional(),
   }),
   z.strictObject({
@@ -112,7 +113,8 @@ function sourceReceiver(config, directory, { paceSource = false } = {}) {
 
 async function serveIssuer(config, directory) {
   const receiver = sourceReceiver(config, directory, { paceSource: true })
-  const readers = config.readers.map(({ tokenEnv, principal, bundleRecordIds }) => ({ token: credential(tokenEnv), principal, bundleRecordIds }))
+  const readers = config.readers.map(({ tokenEnv, principal, bundleRecordIds, historyRecordIds }) =>
+    ({ token: credential(tokenEnv), principal, bundleRecordIds, historyRecordIds }))
   return openSignedIssuerService(receiver, { port: config.port, issuer: config.issuer, readers })
 }
 
@@ -190,7 +192,7 @@ async function publish(config, directory, id) {
   }
   const receiver = sourceReceiver(config, directory)
   const privateKey = await signingKey(resolve(directory, config.signingKeyFile))
-  const result = await publishPortableNote(receiver, id, { issuer: config.issuer, privateKey })
+  const result = await publishPortableNote(receiver, id, { issuer: config.issuer, privateKey, retainMarkdownHistory: config.retainMarkdownHistory })
   console.log(JSON.stringify(result))
 }
 
@@ -202,7 +204,8 @@ async function reconcile(config, directory, { follow }) {
     throw new HostError('Enable TLS certificate verification for publication.')
   }
   const { stateFile, sourceRecordIds, pollIntervalMs, witnessAuditIntervalMs, witnesses } = config.publication
-  const signing = { issuer: config.issuer, privateKey: await signingKey(resolve(directory, config.signingKeyFile)) }
+  const signing = { issuer: config.issuer, retainMarkdownHistory: config.retainMarkdownHistory,
+    privateKey: await signingKey(resolve(directory, config.signingKeyFile)) }
   const createPublicationReceiver = () => sourceReceiver(config, directory, { paceSource: true })
   const reconciler = await openPublicationReconciler({
     file: resolve(directory, stateFile), source: config.source, receiver: createPublicationReceiver(),

@@ -22,8 +22,10 @@ const { values } = parseArgs({ options: { bundle: { type: 'string', default: '.g
   'adapter-command': { type: 'string' }, 'adapter-arg': { type: 'string', multiple: true },
   'live-agent': { type: 'string' }, 'codex-home': { type: 'string' }, https: { type: 'boolean' },
   pull: { type: 'boolean' }, follow: { type: 'boolean' }, repair: { type: 'boolean' },
-  'bounded-search': { type: 'boolean' },
+  'issuer-history': { type: 'boolean' }, 'bounded-search': { type: 'boolean' },
   'portable-text': { type: 'boolean' }, 'plain-copies': { type: 'boolean' }, 'memory-graph': { type: 'boolean' }, 'operator-receipts': { type: 'boolean' }, 'operator-receipt-kit': { type: 'string' } } })
+const testHistory = values['issuer-history']
+assert.ok(!testHistory || values['bounded-search'], '--issuer-history requires --bounded-search.')
 assert.ok(!values['bounded-search'] || values['portable-text'], '--bounded-search requires --plain-copies --portable-text.')
 assert.ok(!values['portable-text'] || values['plain-copies'], '--portable-text requires --plain-copies.')
 const testGraph = values['memory-graph'] || values['plain-copies']
@@ -354,15 +356,17 @@ try {
   await writeFile(join(directory, 'issuer-public.pem'), publicPem(signer.publicKey))
   const fingerprint = issuerFingerprint(signer.publicKey)
   const readIssuer = hiddenToken()
+  const bundleReader = testHistory ? hiddenToken() : undefined
   const metadataReader = values.pull ? hiddenToken() : undefined
   const sourceToken = fixture.clients.codex.token
   confidential.push(sourceToken, fixture.clients.claude.token, fixture.clients.owner.token)
   const issuerEnvironment = { ...tlsEnvironment, PORTABLE_PILOT_SOURCE_TOKEN: sourceToken, PORTABLE_PILOT_ISSUER_TOKEN: readIssuer,
+    ...(testHistory ? { PORTABLE_PILOT_BUNDLE_TOKEN: bundleReader } : {}),
     ...(metadataReader ? { PORTABLE_PILOT_METADATA_TOKEN: metadataReader } : {}) }
   const issuerReader = { tokenEnv: 'PORTABLE_PILOT_ISSUER_TOKEN', principal: 'receiver-pilot' }
   const issuerConfig = { role: 'issuer', port: 0, database: 'issuer.sqlite',
     source: { endpoint: publisherEndpoint, spaceId: fixture.space, tokenEnv: 'PORTABLE_PILOT_SOURCE_TOKEN' },
-    issuer, readers: [issuerReader] }
+    issuer, retainMarkdownHistory: testHistory, readers: [issuerReader] }
   const publishConfig = join(directory, 'issuer-publish.json')
   await writeFile(publishConfig, JSON.stringify({ ...issuerConfig, signingKeyFile: 'issuer.pem' }))
   let manualPublications = 0
@@ -380,14 +384,23 @@ try {
       other = await manualPublish(unshared.id)
       assert.notEqual(other.record_id, initial.record_id)
     }
-    issuerConfig.readers = [{ ...issuerReader, bundleRecordIds: [initial.record_id] },
+    issuerConfig.readers = [{ ...issuerReader, bundleRecordIds: [initial.record_id],
+      ...(testHistory ? { historyRecordIds: [initial.record_id] } : {}) },
+      ...(testHistory ? [{ tokenEnv: 'PORTABLE_PILOT_BUNDLE_TOKEN', principal: 'bundle-reader', bundleRecordIds: [initial.record_id] }] : []),
       { tokenEnv: 'PORTABLE_PILOT_METADATA_TOKEN', principal: 'metadata-only-pilot' }]
   }
 
   let serving = await startService('issuer.json', issuerConfig, issuerEnvironment)
   let bundleRequests = 0
+  const historyProbe = testHistory ? { calls: [], signed: [], substitution: undefined } : undefined
   let substitutedResponse
   const issuerProxy = tls ? await openProxy(serving.endpoint, { respond(incoming) {
+    if (historyProbe && incoming.url === '/history') {
+      const chunks = []
+      incoming.on('data', (part) => chunks.push(part))
+      incoming.on('end', () => historyProbe.calls.push(Buffer.concat(chunks).toString('utf8')))
+      return historyProbe.substitution
+    }
     if (incoming.url !== '/bundle' || incoming.headers.authorization !== 'Bearer ' + readIssuer) return undefined
     bundleRequests++
     return substitutedResponse
@@ -746,10 +759,30 @@ try {
       if (testGraph) {
         const { startGraphTrial } = await import('../integrations/mcp-memory/trial.mjs')
         graph = await startGraphTrial({ directory, storeRoot: installation.data, request: receiverRequest('recall'),
-          initialBundle: artifact.bundle, boundedSearch: values['bounded-search'], portableText: values['portable-text'], original: values['plain-copies'] ? proof.record.markdown : undefined,
+          historyProbe, initialBundle: artifact.bundle, boundedSearch: values['bounded-search'], portableText: values['portable-text'], original: values['plain-copies'] ? proof.record.markdown : undefined,
           env: { ...inheritedEnvironment, ...tlsEnvironment }, until, assertPublic })
         resources.push(graph)
         await graph.observe(proof.record)
+      }
+    }
+    if (historyProbe) {
+      const head = { record_id: recordId, revision: artifact.revision, commitment: derivedCommitment(proof) }
+      for (const token of [metadataReader, bundleReader, readIssuer]) {
+        const reply = await post(issuerEndpoint, '/history', token, { records: [head] })
+        assert.equal(reply.status, 200)
+        const { histories } = responseObject(await reply.text())
+        if (token !== readIssuer) {
+          assert.equal(histories, null)
+          continue
+        }
+        assert.equal(histories.length, 1)
+        const [history] = histories
+        const payload = JSON.parse(Buffer.from(history.payload, 'base64url'))
+        assert.equal(payload.prior.length, index)
+        assert.ok(payload.prior.every(([revision, exact, portable], i) =>
+          revision === i + 1 && /^[a-f0-9]{64}$/u.test(exact) && /^[a-f0-9]{64}$/u.test(portable)))
+        assert.ok(!JSON.stringify(payload).includes('cookies'))
+        historyProbe.signed.push(history)
       }
     }
     if (graph && client) {
@@ -802,6 +835,11 @@ try {
   }
   if (graph) {
     evidence.memoryGraph = await graph.finish()
+    if (historyProbe) {
+      const requests = evidence.revisions.map(({revision, digest}) => JSON.stringify({ records: [{ record_id: recordId, revision, commitment: digest }] }))
+      assert.ok(historyProbe.calls.length >= 9 && historyProbe.calls.every((call) => requests.includes(call)))
+      evidence.memoryGraph.historyRequests = { total: historyProbe.calls.length, onlyApprovedHeads: true, bundleOnlyDenied: true }
+    }
     if (client) evidence.memoryGraph.direct = { client, sessions: graphSessions.size, answers: graphAnswers }
   }
   if (receiptTrial) evidence.operatorReceipts = await receiptTrial.verify()

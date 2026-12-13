@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { derivedCommitment, inspectDerived, markdownDigest, signDerived, verifyDerived } from './portable-attestations.mjs'
 import { appendIssuerRevision, appendObservedIssuerRevision, issuerRevisionFloors, readIssuerChanges, watchIssuerChanges } from './portable-issuer-journal.mjs'
 import { excludeObservedIssuerRevisions, PortableIssuerSync, requestIssuer } from './portable-issuer-sync.mjs'
+import { signMarkdownHistory } from './portable-markdown-history.mjs'
 import { reportedRetryDuration } from './portable-retry-after.mjs'
 import { signRevisionCheckpoint, verifyRevisionWitness } from './portable-revision-proof.mjs'
 import { witnessAgreement } from './portable-witness-agreement.mjs'
@@ -112,6 +113,16 @@ const publishedSchema = `
     payload TEXT NOT NULL,
     signature TEXT NOT NULL,
     PRIMARY KEY (issuer, record_id)
+  ) STRICT, WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS receiver_markdown_history (
+    issuer TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    commitment TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    PRIMARY KEY (issuer, record_id),
+    FOREIGN KEY (issuer, record_id) REFERENCES receiver_published_bundles(issuer, record_id) ON DELETE CASCADE
   ) STRICT, WITHOUT ROWID;
 `
 
@@ -745,7 +756,8 @@ export class PortableDerivations {
     return bundles
   }
 
-  savePublishedBundle(bundle, { issuer, publicKey }) {
+  savePublishedBundle(bundle, signing) {
+    const { issuer, publicKey } = signing
     const envelope = { payload: bundle?.payload, signature: bundle?.signature }
     const signed = verifyDerived(envelope, publicKey)
     if (!signed || signed.issuer !== issuer) throw new Error('The published bundle does not match the issuer.')
@@ -765,6 +777,15 @@ export class PortableDerivations {
           commitment = excluded.commitment, payload = excluded.payload, signature = excluded.signature
         WHERE excluded.revision > receiver_published_bundles.revision`)
         .run(issuer, id, revision, commitment, envelope.payload, envelope.signature)
+      if (signing.retainMarkdownHistory === true) {
+        const previous = db.prepare('SELECT payload, signature FROM receiver_markdown_history WHERE issuer = ? AND record_id = ?')
+          .get(issuer, id)
+        const history = signMarkdownHistory(signing, { id, revision, commitment }, existing, previous)
+        db.prepare('INSERT OR REPLACE INTO receiver_markdown_history VALUES (?, ?, ?, ?, ?, ?)')
+          .run(issuer, id, revision, commitment, history.payload, history.signature)
+      } else {
+        db.prepare('DELETE FROM receiver_markdown_history WHERE issuer = ? AND record_id = ?').run(issuer, id)
+      }
     })
   }
 
@@ -782,6 +803,21 @@ export class PortableDerivations {
     const { records, deferred } = await this.#admit(entries, undefined, false, { reportDeferred: typeof onDeferred === 'function' })
     if (deferred.length) onDeferred(reportedRetryDuration(deferred[0].retryAt, Date.now()))
     return records.length ? bundle : null
+  }
+
+  async readPublishedHistories(issuer, heads) {
+    const byId = new Map(heads.map((head) => [head.record_id, head]))
+    const entries = this.#load([...byId.keys()]).filter((entry) => isPublishedRevision(entry, byId.get(entry.record.id)))
+    if (entries.length !== heads.length) return null
+    const { records } = await this.#admit(entries)
+    if (records.length !== heads.length) return null
+    return this.database((db) => {
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'receiver_markdown_history'").get()) return null
+      const read = db.prepare(`SELECT payload, signature FROM receiver_markdown_history
+        WHERE issuer = ? AND record_id = ? AND revision = ? AND commitment = ?`)
+      const rows = heads.map(({ record_id, revision, commitment }) => read.get(issuer, record_id, revision, commitment))
+      return rows.every(Boolean) ? rows : null
+    })
   }
 
   async checkExports(ids, { reportDeferred = false } = {}) {

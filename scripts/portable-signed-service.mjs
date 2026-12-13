@@ -25,6 +25,9 @@ const envelope = signedEnvelope(maxRequestBytes)
 const checkRequest = z.strictObject({ record_ids: z.array(recordId).max(100) })
 const bundleRequest = z.strictObject({ record_id: usableText(recordId),
   after_revision: z.int().nonnegative().refine((value) => !Object.is(value, -0)) })
+const historyHead = z.strictObject({ record_id: usableText(recordId), revision, commitment: digest })
+const historyRequest = z.strictObject({ records: z.array(historyHead).min(1).max(16)
+  .refine((records) => records.length === new Set(records.map(({ record_id }) => record_id)).size) })
 const retryAfter = z.int().min(1).max(maxReportedRetryMs)
 const bundleResult = z.union([
   z.strictObject({ bundle: signedEnvelope(maxBundlePayload).nullable() }),
@@ -61,7 +64,8 @@ const tokenSchema = z.string().max(4096).regex(/^[A-Za-z0-9._~+/-]+=*$/u)
 const identityName = usableText(text(256))
 const readerSchema = z.array(z.strictObject({ token: tokenSchema, principal: identityName,
   bundleRecordIds: z.array(usableText(recordId)).refine((ids) => ids.length === new Set(ids).size).optional(),
-})).min(1)
+  historyRecordIds: z.array(usableText(recordId)).refine((ids) => ids.length === new Set(ids).size).optional(),
+}).refine(({ historyRecordIds, bundleRecordIds }) => !historyRecordIds || historyRecordIds.every((id) => bundleRecordIds?.includes(id)))).min(1)
 const portSchema = z.int().min(0).max(65535)
 
 class RequestError extends Error {
@@ -165,8 +169,9 @@ export async function openSignedIssuerService(receiver, { port = 0, issuer, read
     throw new TypeError('Provide one distinct token per distinct issuer principal.')
   }
   if (configured.some(({ bundleRecordIds }) => bundleRecordIds?.length)) identityName.parse(issuer)
-  const grants = configured.map(({ token, principal, bundleRecordIds }) => grant(token,
-    Object.freeze({ authorization: Object.freeze({ principal }), bundleRecordIds: new Set(bundleRecordIds) })))
+  const grants = configured.map(({ token, principal, bundleRecordIds, historyRecordIds }) => grant(token,
+    Object.freeze({ authorization: Object.freeze({ principal }), bundleRecordIds: new Set(bundleRecordIds),
+      historyRecordIds: new Set(historyRecordIds) })))
   return openService(port, new Map([
     ['/check', { grants, input: checkRequest, output: checkResult,
       run: ({ record_ids }) => receiver.checkDerivedExports(record_ids, { reportDeferred: true }) }],
@@ -174,6 +179,11 @@ export async function openSignedIssuerService(receiver, { port = 0, issuer, read
       run: (input, { authorization }) => receiver.watchDerivedExportChanges(input, authorization) }],
     ['/changes', { grants, input: changesRequest, output: changesResult,
       run: (input, { authorization }) => receiver.readDerivedExportChanges(input, authorization) }],
+    ['/history', { grants, input: historyRequest, output: z.strictObject({ histories: z.array(envelope).max(16).nullable() }),
+      async run({ records }, { historyRecordIds }) {
+        if (!records.every(({ record_id }) => historyRecordIds.has(record_id))) return { histories: null }
+        return { histories: await receiver.readPublishedHistories(issuer, records) }
+      } }],
     ['/bundle', { grants, input: bundleRequest, output: bundleResult,
       async run({ record_id, after_revision }, { bundleRecordIds }) {
         if (!bundleRecordIds.has(record_id)) return { bundle: null }

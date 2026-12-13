@@ -78,7 +78,9 @@ export async function saveChanges(manager, replace) {
   })
 }
 
-export async function openProjection({ graphFile, storeRoot, request: input, plainType, portableText = false, priorImports = [] }) {
+export async function openProjection({ graphFile, storeRoot, request: input, plainType, portableText = false,
+  priorImports = [], issuerHistory = false }) {
+  requireValid(typeof issuerHistory === 'boolean' && (!issuerHistory || plainType !== undefined))
   requireValid(typeof portableText === 'boolean' && (!portableText || plainType !== undefined))
   requireValid(plainType === undefined || (typeof plainType === 'string' && plainType.length <= 128 &&
     plainType.trim().length > 0 && plainType !== entityType && plainType.isWellFormed()))
@@ -123,8 +125,8 @@ export async function openProjection({ graphFile, storeRoot, request: input, pla
 
   async function withPlainCopies(apply, prior = []) {
     requireValid(plainType && db.isOpen && await regularFile(state) === state)
-    return withMarkdownHistory(state, identity, plainType, async (onStoredDigests) => {
-      const result = await receiveSignedCopies(request, root, { onStoredDigests, portableText })
+    return withMarkdownHistory(state, identity, plainType, async (onStoredDigests, issuerCache) => {
+      const result = await receiveSignedCopies(request, root, { onStoredDigests, portableText, history: issuerCache })
       if (prior.length) {
         requireValid(result.complete && result.records.length === request.record_ids.length)
         const revisions = new Map(result.records.map(({ id, revision }) => [id, revision]))
@@ -132,7 +134,7 @@ export async function openProjection({ graphFile, storeRoot, request: input, pla
         onStoredDigests(prior)
       }
       return result
-    }, apply, { portableText })
+    }, apply, { portableText, issuerHistory })
   }
 
   async function readCurrent(read) {
@@ -168,12 +170,13 @@ export async function openProjection({ graphFile, storeRoot, request: input, pla
 async function main() {
   const { values } = parseArgs({ options: {
     graph: { type: 'string' }, 'store-root': { type: 'string' }, 'interval-ms': { type: 'string' },
+    'issuer-history': { type: 'boolean' },
     'follow-plain-type': { type: 'string' }, 'portable-text': { type: 'boolean' },
   } })
   const interval = Number(values['interval-ms'] ?? 0)
   requireValid(values['interval-ms'] === undefined || (Number.isSafeInteger(interval) && interval >= 1000 && interval <= 86_400_000))
   const projection = await openProjection({ graphFile: values.graph, storeRoot: values['store-root'],
-    plainType: values['follow-plain-type'], portableText: values['portable-text'], request: await readReceiverRequest() })
+    issuerHistory: values['issuer-history'], plainType: values['follow-plain-type'], portableText: values['portable-text'], request: await readReceiverRequest() })
   try {
     do {
       const result = await projection.refresh().catch(() => ({ complete: false, error: 'refresh_failed' }))

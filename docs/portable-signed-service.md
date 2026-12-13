@@ -31,6 +31,31 @@ The issuer accepts authenticated JSON POSTs to `/check`, `/watch`, and `/changes
 
 To let a reader fetch replacements automatically, set `bundleRecordIds` on that reader's issuer configuration to the exact signed copy IDs returned by the publish command. Existing reader entries without that setting retain metadata access. The issuer stores the signed replacement when the local publish command runs. The serving process reads that signed envelope from its database using the authorized copy ID.
 
+### Recognize earlier copies on a new installation
+
+Enable this only for material whose earlier versions may be recognized by the authorized reader. Set `"retainMarkdownHistory": true` on the top level of the signing configuration for both the first publication and subsequent updates. The issuer writes the current signed bundle and a signed list of prior fingerprints in one transaction. The serving process still runs without the signing key.
+
+Add `historyRecordIds` to a reader in the serving configuration. Every listed ID must also appear in that reader's `bundleRecordIds`.
+
+```json
+{
+  "tokenEnv": "UAM_ISSUER_READER",
+  "principal": "pilot-receiver",
+  "bundleRecordIds": ["published-copy-id"],
+  "historyRecordIds": ["published-copy-id"]
+}
+```
+
+The reader can now use `--issuer-history` on the [graph connector or search server](../integrations/mcp-memory/README.md#recover-missing-copy-history). No earlier import file is needed for a retained version. A current signed import is still required. Granting bundle access alone never enables history reads.
+
+**Privacy.** Retention and sharing are separate opt-ins. The issuer and authorized readers see unsalted SHA-256 fingerprints of exact and portable text. They can test guesses about earlier wording offline and recognize identical bodies across notes. Treat these fingerprints as sensitive, especially for short or predictable text. Keep history disabled across incompatible access boundaries. Withdrawing the grant prevents future downloads. It cannot erase matches already learned by a reader.
+
+**Wire format.** An authenticated `POST /history` carries a `records` array of 1–16 distinct current heads, each with `record_id`, `revision` and `commitment`. No local graph text, search query or candidate fingerprint is required. The issuer rechecks the source and the grants. The response field `histories` is null if any record is unavailable or unauthorized. Otherwise it contains ordered envelopes with unpadded base64url `payload` and `signature`.
+
+Each Ed25519 signature covers the ASCII string `uam-markdown-history-v1.` followed by the encoded payload. The compact UTF-8 JSON payload has ordered fields `version` (1), `issuer`, `record_id`, `revision`, `commitment` and `prior`. Each prior entry is an array of three values in order, the older publication revision, exact digest and portable digest. Both digests use lowercase hexadecimal. Portable matching uses the connector's whole-body text rules. Entries are strictly increasing and exclude the current revision. The receiver checks each signature and binds the envelope to the live approved copy before learning the batch. Witnesses attest to the current copy. The issuer is trusted for the historical mappings.
+
+**Retention.** Only the last 256 prior signed publications since enabling retention are included. Skipped source revisions, pre-enrollment copies, discarded history and edits can remain unknown. Enabling retention today starts at the next signed publication. Publishing a record with retention off clears that issuer's history for the record. Keep settings consistent across publishers. Readers keep keyed fingerprints for known versions in the sidecar and download history once per new commitment. Search still verifies the current selection on every call.
+
 ## Witness
 
 Use a separate Ed25519 private key and database for each witness. Pin the issuer name and public key. Give the read token to the receiver and the checkpoint token to the authorized checkpoint sender.
@@ -258,6 +283,8 @@ Run `npm run test:portable-signed-service-follow -- --adapter-command node --ada
 Install the connector dependencies with `npm ci --prefix integrations/mcp-memory --ignore-scripts`. Run `node scripts/portable-signed-service-trial.mjs --https --pull --follow --memory-graph` after building. The trial checks the graph before foreground recall at both corrections, including an interval without witness agreement. Add `--live-agent claude` to run a separate restricted Claude Code session at each of the three revisions. These sessions can search the stock graph only. The trial checks the version guidance and a random verification code from each revision. The client uses a structured response with four string fields. Replace `--memory-graph` with `--plain-copies` to start with an existing Markdown observation, an identical archive and a local edit. This trial starts the connector only after the first source change and checks a late copy of the original after the second correction. Add `--portable-text` to this trial to test a Windows-formatted copy and a late copy with an added final newline.
 
 Run `node scripts/portable-signed-service-trial.mjs --https --pull --follow --plain-copies --portable-text --bounded-search` for the read-only graph trial. It uses a separate Python 3 client over stdio. The graph holds 50 archive hits, an unrelated recipe, a local edit and an imported copy with a local annotation first. Only one entity and one observation may be returned per call. The client tests present and retired wording, local retrieval, an outage and two corrections while the original graph stays byte-identical. The trial also repeats a query on a fresh graph sidecar, checks that missing history and a tampered import cannot return the old text, and restores the match using the original signed import. A further restart checks the recovered link without the import file. Add `--live-agent claude` for fresh sessions using this search server. They may issue multiple searches per revision.
+
+Add `--issuer-history` to the bounded trial to give each agent a fresh graph sidecar, exercise automatic recovery on two graphs with different amounts of history, and repair an existing copy for the stock graph reader. The trial rejects missing, replayed and tampered responses and checks the requests contain only selected heads. Run `node scripts/portable-destination-refresh-trial.mjs --issuer-history` for the 64-copy quota and cache test.
 
 Use `npm run test:portable-signed-service-repair` to replace two acknowledged witness stores at the same endpoints and verify that the quiet follower restores quorum on the same receiving store.
 
