@@ -64,13 +64,25 @@ function noteParts(title, value, sourceBase, date) {
   return records
 }
 
+function sessionCoverage(required, evidence) {
+  if (!required.size) return null
+  const sessions = [...required.values()]
+  const excerpts = sessions.map(({ sources }) => evidence.filter(({ source }) => sources.has(source)))
+  const matched = excerpts.filter(group => group.length).length
+  const fullUserTurns = sessions.every(({ turns }) => turns.length)
+    ? sessions.every(({ turns }, i) => excerpts[i].some(({ text }) => turns.some(turn => text.includes(turn))))
+    : null
+  return { matched, required: required.size, fullUserTurns }
+}
+
 export async function* longMemEval(file) {
   for await (const input of readArray(file)) {
     const { question_id: id, question_type: category, question: query, haystack_sessions: sessions,
       haystack_dates: dates, haystack_session_ids: sourceIds, answer_session_ids: answers, question_date: asOf } = input
     assert.ok(id && query && Array.isArray(sessions) && sessions.length === dates.length && sessions.length === sourceIds.length,
       'Invalid LongMemEval case')
-    const evidenceIds = new Set(answers)
+    const abstention = id.endsWith('_abs')
+    const required = new Map(answers.map(answer => [answer, { sources: new Set(), turns: [] }]))
     const records = []
     const relevant = []
     const ordered = sessions.map((session, index) => ({ session, index, date: dates[index] }))
@@ -80,9 +92,18 @@ export async function* longMemEval(file) {
       const title = `Conversation ${sequence} (${date})`
       const notes = noteParts(title, session.map(({ role, content }) => `${role}: ${content}`).join('\n\n'), `conversation-${sequence}`, date)
       records.push(...notes)
-      if (evidenceIds.has(sourceIds[index])) relevant.push(...notes.map(({ source }) => source))
+      const target = required.get(sourceIds[index])
+      if (!target) continue
+      for (const { source } of notes) {
+        target.sources.add(source)
+        relevant.push(source)
+      }
+      for (const turn of session) {
+        if (turn.role === 'user' && turn.has_answer && turn.content.trim()) target.turns.push(turn.content.trim())
+      }
     }
-    yield { id, category, query, question: query, asOf, records, relevant, answer: input.answer, abstention: id.endsWith('_abs') }
+    const measureSessions = evidence => abstention ? null : sessionCoverage(required, evidence)
+    yield { id, category, query, question: query, asOf, records, relevant, answer: input.answer, abstention, measureSessions }
   }
 }
 

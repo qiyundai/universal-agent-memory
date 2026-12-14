@@ -258,7 +258,7 @@ async function evaluatePublic() {
   const rows = []
   const skipped = []
   let processed = 0
-  for await (const item of suite) {
+  for await (const { measureSessions, ...item } of suite) {
     if (processed++ >= limit) break
     if (item.imageRequired) {
       skipped.push({ case: item.id, reason: 'Question requires a screenshot; this run uses the text-only V2 adapter' })
@@ -300,6 +300,7 @@ async function evaluatePublic() {
             elapsedMs: performance.now() - started, estimatedRetrievedTokens: estimateTokens(evidenceText(evidence)),
             evidence: [...returned], evidenceRecall: relevant.size ? matched / relevant.size : null,
             evidencePrecision: v1 && returned.size ? matched / returned.size : null,
+            sessionCoverage: measureSessions?.(evidence),
           })
         }
       }
