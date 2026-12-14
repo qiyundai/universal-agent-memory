@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { connectorUsage, createSpendLimit, externalAdapter, measuredUsage } from '../scripts/evaluation/adapters.mjs'
-import { longMemEval, longMemEvalV2 } from '../scripts/evaluation/datasets.mjs'
+import { longMemEval, longMemEvalV2, retrievalQuery } from '../scripts/evaluation/datasets.mjs'
 import { pairedInterval, summarize } from '../scripts/evaluation/results.mjs'
 
 test('keeps provider token details as subsets and treats incomplete usage as unknown', () => {
@@ -76,6 +76,16 @@ test('pins managed Mem0 native ingestion and search to the evaluation user', asy
   await adapter.insert({ source: 'rule.md', revision: 2, date: '2026-08-01', title: 'Rule', markdown: 'Rule' })
   assert.deepEqual(await adapter.search({ query: 'rule' }, 2), [{ source: 'rule.md', title: undefined, revision: 2, text: 'Rule' }])
   assert.equal(seen.length, 2)
+})
+
+test('public retrieval preserves the full question when requested and supported by every arm', () => {
+  const question = 'Which technique helped improve recall during last summer before taking final language exams using '.padEnd(390, ' ') + 'mnemonics?'
+  assert.deepEqual(retrievalQuery(question, 400), { query: question, queryMode: 'question' })
+  assert.deepEqual(retrievalQuery(question + '?', 400), {
+    query: 'technique helped improve recall during last summer before taking final language exams', queryMode: 'keywords',
+  })
+  assert.deepEqual(retrievalQuery(question, 200), retrievalQuery(question))
+  assert.deepEqual(retrievalQuery('What did I choose?'), { query: 'choose', queryMode: 'keywords' })
 })
 
 test('imports public dataset sample shapes without exposing reference answers or labeled IDs to retrieval', async () => {

@@ -34,6 +34,8 @@ node scripts/evaluation.mjs longmemeval --dataset path/to/longmemeval_s_cleaned.
 node scripts/evaluation.mjs longmemeval-v2 --dataset path/to/longmemeval-v2 --dataset-revision SHA --tier small --reader-url http://127.0.0.1:8080/v1/chat/completions --reader-model MODEL --case-limit 5
 ```
 
+Public runs use up to 12 keywords by default. Pass `--full-question --system uam-graph` to search using the original question up to 400 characters. Including a stable arm lowers the shared limit to 200 for every arm. Longer questions fall back to keywords. The manifest records `fullQuestionLimit` (zero for keywords only) and each trace records `queryMode`. The reader always receives the original question.
+
 Omit `--case-limit` for the full eligible run. Predictions and usage traces are separate from grading. V1 emits the `question_id` and `hypothesis` format accepted by its scorer. V2 emits the question ID and answer for adjudication against its upstream evaluator specification. Keep model-based judging and blinded review separate from interactive token totals. Report incomplete cases and withheld scores alongside paired uncertainty intervals. [LongMemEval scorer](https://github.com/xiaowu0162/LongMemEval) · [LongMemEval-V2 evaluator](https://github.com/xiaowu0162/LongMemEval-V2/tree/main/evaluation)
 
 ## Competitor and agent trials

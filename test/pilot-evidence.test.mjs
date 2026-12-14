@@ -142,6 +142,75 @@ test('reviewed entity aliases resolve to evidence and stop resolving after a sou
   assert.equal((await call('search_evidence', query)).evidence.length, 0)
 })
 
+test('lexical evidence ranks distinctive terms and covers different sources before repeating one', async () => {
+  const query = { space_id: fixture.space, query: 'festival seating mezzanine', mode: 'lexical',
+    include_related: false, limit: 2, token_budget: 2048 }
+  const notes = [
+    ['a-seats.md', 'General seating', 'festival seating '.repeat(190)],
+    ['b-balcony.md', 'Balcony allocation', 'The festival reserved the mezzanine for volunteers.'],
+    ['c-floor.md', 'Floor allocation', 'Festival seating occupies the main floor.'],
+  ]
+  for (const [path, title, markdown] of notes) {
+    const result = await call('create_memory', { space_id: fixture.space, type: 'note', path, title, markdown })
+    assert.equal(result.path, path)
+  }
+  const { mode, evidence } = await call('search_evidence', query)
+  assert.equal(mode, 'lexical')
+  assert.equal(evidence[0].path, 'b-balcony.md')
+  assert.equal(new Set(evidence.map(({ path }) => path)).size, 2)
+  const exact = await call('search_evidence', { ...query, query: 'General seating' })
+  assert.equal(exact.evidence[0].path, 'a-seats.md')
+  const coverage = await call('search_evidence', { ...query, query: 'festival seating' })
+  assert.deepEqual(new Set(coverage.evidence.map(({ path }) => path)), new Set(['a-seats.md', 'c-floor.md']))
+})
+
+test('spare evidence budget includes adjacent text with exact Unicode offsets and serialized byte bounds', async () => {
+  const markdown = 'Pavilion curator. ' + 'detail '.repeat(85) + 'Meet at Birch Landing. ' + '🌿"海"\n'.repeat(240)
+  const record = await call('create_memory', { space_id: fixture.space, path: 'pavilion.md',
+    title: 'Visitor directions', type: 'note', markdown })
+  for (const token_budget of [128, 256, 384, 512, 1024, 2048]) {
+    const result = await call('search_evidence', { space_id: fixture.space, query: 'pavilion curator',
+      mode: 'lexical', token_budget, include_related: false })
+    const bytes = Buffer.byteLength(JSON.stringify(result.evidence))
+    assert.ok(bytes <= token_budget * 3)
+    assert.equal(result.estimated_tokens, Math.ceil(bytes / 3))
+    const [quote] = result.evidence
+    assert.equal(quote.record_id, record.id)
+    assert.equal(quote.excerpt, markdown.slice(quote.start, quote.end))
+    assert.ok(quote.excerpt.isWellFormed())
+    if (token_budget >= 512) assert.match(quote.excerpt, /Meet at Birch Landing/)
+  }
+})
+
+test('transcript matches retain the user statement and adjacent answer without crossing the next request', async () => {
+  const exchange = 'user: I moved the seedling trays to the greenhouse on Friday.\n\nassistant: The new shelf is B14.'
+  const markdown = [
+    'user: How do I prepare the garden?',
+    'assistant: ' + 'Soil and lighting. '.repeat(49) + 'Move the seedling trays to the greenhouse.',
+    exchange,
+    'user: I need a separate schedule for the nursery.',
+    'assistant: Check the calendar.',
+  ].join('\n\n')
+  const note = await call('create_memory', { space_id: fixture.space, path: 'planting.md',
+    title: 'Planting notes', type: 'note', markdown })
+  const result = await call('search_evidence', { space_id: fixture.space, query: 'seedling trays greenhouse',
+    limit: 1, mode: 'lexical', include_related: false, token_budget: 512 })
+  const [quote] = result.evidence
+  assert.equal(quote.record_id, note.id)
+  assert.equal(quote.excerpt.trim(), exchange)
+  assert.equal(quote.excerpt, markdown.slice(quote.start, quote.end))
+})
+
+test('long evidence queries keep distinctive final words even after many opening terms', async () => {
+  const note = await call('create_memory', { space_id: fixture.space, path: 'ledger.md',
+    title: 'Invoices', type: 'note', markdown: 'Silverstone Pottery issued invoice 8517.' })
+  const result = await call('search_evidence', { space_id: fixture.space,
+    query: 'Looking back over earlier winter orders placed before moving west during last spring, could you help remind me about the supplier named Silverstone Pottery?',
+    mode: 'lexical', include_related: false })
+  assert.equal(result.evidence[0].record_id, note.id)
+  assert.match(result.evidence[0].excerpt, /8517/)
+})
+
 test('pilot meters searches atomically across tools and rejects new records over quota', async () => {
   assert.equal((await ownerForm('/vault/billing?action=enroll', {})).status, 303)
   await db.prepare('UPDATE vault_entitlements SET monthly_searches = 1, indexed_notes = 1 WHERE vault_id = ?')

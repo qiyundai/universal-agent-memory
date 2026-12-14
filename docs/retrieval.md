@@ -2,6 +2,18 @@
 
 The benchmark uses 16 fictional notes and 26 labeled queries, split into development and held-out sets. It runs through MCP on a local Worker and D1. It repeats the searches after adding equivalent records to a second space and checks that the results and ranking are unchanged.
 
+## Passage ranking for search_evidence
+
+In lexical mode, `search_evidence` uses the space's full-text indexes to select candidate notes. The Worker calculates BM25 scores over their passages, using the title and body. Frequencies come from the authorized candidate notes for that request. A query usually needs two distinct matching words, or one for a single-word query. An exact title or path also qualifies. A word at least four characters long that occurs in at most 2% of candidate passages can qualify on its own. Such a hit can be incomplete.
+
+The lexical ranking puts the best passage from each note before additional passages from the same note. Links can supply related evidence when enabled. The Worker then uses spare bytes to include text around selected passages, checking the serialized response size and retaining original source offsets. A long conversation may occupy multiple notes. Several results can therefore still refer to the same conversation.
+
+Send the full question to `search_evidence` when it fits its 400-character limit. The search removes common English words and keeps up to 24 distinct terms. For longer queries it takes the first 12 and the last 12 so that closing details can affect the ranking.
+
+In transcripts with line-leading `user: ` and `assistant: ` labels, lexical passages start and end within speaker turns. The ranker multiplies the lexical score of a user passage by 1.5. When a selected excerpt starts with a user label, extra context extends forward to include the reply, stopping before the next user label. A long turn can still span several passages. Labels are formatting hints and provide no proof of authorship.
+
+This path requires no model or embedding service. Hybrid mode can still use configured embeddings. The separate `search_memory` tool keeps its existing matching rules.
+
 ## Search results
 
 The baseline bundle came from `e6e089dc446dc1540babbe24780a4d4fde6b3734`. Each mode uses three warm samples per query. Latency describes this local run.

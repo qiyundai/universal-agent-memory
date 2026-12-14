@@ -93,6 +93,11 @@ export function questionKeywords(question) {
   return (useful.length ? useful : terms).slice(0, 12).join(' ').slice(0, 200) || 'benchmark'
 }
 
+export function retrievalQuery(question, fullQuestionLimit = 0) {
+  if (question.trim() && question.length <= fullQuestionLimit) return { query: question, queryMode: 'question' }
+  return { query: questionKeywords(question), queryMode: 'keywords' }
+}
+
 export async function* longMemEvalV2(directory, tier, limit) {
   assert.ok(['small', 'medium'].includes(tier), 'Choose the official small or medium V2 tier')
   const haystack = JSON.parse(await readFile(join(directory, 'haystacks', `lme_v2_${tier}.json`), 'utf8'))
