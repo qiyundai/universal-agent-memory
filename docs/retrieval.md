@@ -12,6 +12,8 @@ Send the full question to `search_evidence` when it fits its 400-character limit
 
 In transcripts with line-leading `user: ` and `assistant: ` labels, lexical passages start and end within speaker turns. The ranker multiplies the lexical score of a user passage by 1.5. When a selected excerpt starts with a user label, extra context extends forward to include the reply, stopping before the next user label. A long turn can still span several passages. Labels are formatting hints and provide no proof of authorship.
 
+The optional `supporting_turns` setting reserves half the result slots, rounded down, for additional user statements from the same notes. Each primary hit can supply one extra statement of at most 540 UTF-16 code units before context expansion. Candidates must match at least one search term. More distinct matching terms rank higher, with distance from the primary hit breaking ties. The whole statement must fit the remaining budget. Reserved slots may stay empty. With no labeled transcript among the primary hits, search continues down the ordinary ranking. The default is off.
+
 This path requires no model or embedding service. Hybrid mode can still use configured embeddings. The separate `search_memory` tool keeps its existing matching rules.
 
 ## Search results

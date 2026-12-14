@@ -201,6 +201,50 @@ test('transcript matches retain the user statement and adjacent answer without c
   assert.equal(quote.excerpt, markdown.slice(quote.start, quote.end))
 })
 
+test('supporting turns preserve a separate user statement with exact offsets and a shared byte budget', async () => {
+  const statement = 'user: The ferry cost me £8 on Sunday. 🛳️'
+  const markdown = [
+    statement,
+    'assistant: ' + 'Allow enough time to board. '.repeat(70),
+    'user: Did I put the museum ferry ticket in my wallet?',
+    'assistant: Check your jacket pocket.',
+    'user: My train fare was £15.',
+  ].join('\n\n')
+  const record = await call('create_memory', { space_id: fixture.space, path: 'journey.md',
+    title: 'Trip journal', type: 'note', markdown })
+  const request = { space_id: fixture.space, query: 'museum ferry ticket', limit: 2, mode: 'lexical',
+    token_budget: 1024, include_related: false }
+  const primary = await call('search_evidence', { ...request, limit: 1 })
+  assert.match(primary.evidence[0].excerpt, /museum ferry ticket/)
+  assert.doesNotMatch(primary.evidence[0].excerpt, /£8/)
+  const result = await call('search_evidence', { ...request, supporting_turns: true })
+  assert.equal(result.evidence.length, 2)
+  assert.ok(result.evidence[1].excerpt.startsWith(statement))
+  for (const quote of result.evidence) {
+    assert.equal(quote.record_id, record.id)
+    assert.equal(quote.revision, record.revision)
+    assert.equal(quote.excerpt, markdown.slice(quote.start, quote.end))
+    assert.doesNotMatch(quote.excerpt, /£15/)
+  }
+  for (const token_budget of [128, 160, 192, 256]) {
+    const { evidence } = await call('search_evidence', { ...request, token_budget, supporting_turns: true })
+    assert.ok(Buffer.byteLength(JSON.stringify(evidence)) <= token_budget * 3)
+    if (evidence[1]) assert.ok(evidence[1].excerpt.startsWith(statement))
+  }
+})
+
+test('supporting turns preserve the normal result limit for plain notes', async () => {
+  const request = { space_id: fixture.space, query: 'kiln glaze', mode: 'lexical',
+    limit: 2, token_budget: 512, include_related: false }
+  for (const hue of ['Blue', 'Red']) {
+    await call('create_memory', { space_id: fixture.space, path: hue + '.md',
+      title: hue, type: 'note', markdown: hue + ' kiln glaze sample.' })
+  }
+  const regular = await call('search_evidence', request)
+  assert.equal(regular.evidence.length, 2)
+  assert.deepEqual(await call('search_evidence', { ...request, supporting_turns: true }), regular)
+})
+
 test('long evidence queries keep distinctive final words even after many opening terms', async () => {
   const note = await call('create_memory', { space_id: fixture.space, path: 'ledger.md',
     title: 'Invoices', type: 'note', markdown: 'Silverstone Pottery issued invoice 8517.' })

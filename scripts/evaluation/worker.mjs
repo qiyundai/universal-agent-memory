@@ -116,6 +116,7 @@ export async function retrieve(worker, kind, item, limit, budget) {
   }
   const result = await tool('search_evidence', {
     ...args, include_related: kind.endsWith('graph'), token_budget: budget, mode: kind.includes('hybrid') ? 'hybrid' : 'lexical',
+    ...(kind === 'uam-dialogue-graph' && { limit: 2 * limit, supporting_turns: true }),
   })
   assert.ok(Array.isArray(result.evidence), 'Missing evidence array from search_evidence')
   assert.ok(Number.isFinite(result.estimated_tokens) && result.estimated_tokens <= budget, 'Worker exceeded evidence budget')

@@ -26,9 +26,10 @@ export function pilotVaults(env: EvidenceEnvironment): string[] {
     .filter((id) => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id))
 }
 
+export const passageSize = 540
+
 export function passageOffsets(markdown: string): Offsets[] {
   const offsets: Offsets[] = []
-  const passageSize = 540
   const overlap = 72
   let offset = 0
   while (offset < markdown.length) {

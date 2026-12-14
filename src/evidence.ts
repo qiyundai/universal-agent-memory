@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { meteredSearch } from './billing'
 import { recordId } from './contracts'
-import { embedEvidence, encoder, passageOffsets, pilotVaults, type EvidenceEnvironment, type Offsets } from './evidence-index'
+import { embedEvidence, encoder, passageOffsets, passageSize, pilotVaults, type EvidenceEnvironment, type Offsets } from './evidence-index'
 import { entityEvidence } from './entities'
 import { queryRelatedRecords } from './graph'
 import { markdownPassages } from './markdown'
@@ -14,6 +14,7 @@ export const evidenceInput = z.object({
   limit: z.int().min(1).max(20).default(8),
   token_budget: z.int().min(128).max(8192).default(1024),
   include_related: z.boolean().default(true),
+  supporting_turns: z.boolean().default(false).describe('For labeled transcripts, reserve up to half the results for other matching user statements from the selected notes.'),
   mode: z.enum(['lexical', 'hybrid']).default('hybrid'),
 })
 
@@ -31,11 +32,14 @@ function evidenceTerms(query: string) {
   return words.length > 24 ? [...words.slice(0, 12), ...words.slice(-12)] : words
 }
 
-function dialoguePassages(markdown: string) {
+function speakerLabels(markdown: string) {
   const speakers = [...markdown.matchAll(/^(?:user|assistant):[ \t]+/gimu)]
-  if (!speakers.length || (speakers[0]?.index !== 0 && speakers.length < 2)) {
-    return passageOffsets(markdown).map(offset => ({ ...offset, user: false }))
-  }
+  return speakers.length > 1 || speakers[0]?.index === 0 ? speakers : []
+}
+
+function dialoguePassages(markdown: string) {
+  const speakers = speakerLabels(markdown)
+  if (!speakers.length) return passageOffsets(markdown).map(offset => ({ ...offset, user: false }))
   const parts = speakers.map(marker => ({ start: marker.index, user: /^user:/iu.test(marker[0]) }))
   if (parts[0]?.start) parts.unshift({ start: 0, user: false })
   return parts.flatMap(({ start, user }, index) => {
@@ -256,6 +260,34 @@ function fit(passage: Passage, bytes: number): Quote | undefined {
   return best
 }
 
+function supportingTurns(quotes: Quote[], notes: Map<string, Note>, terms: string[]) {
+  const vocabulary = new Set(terms)
+  const matches = new Map<string, Passage[]>()
+  for (const [id, primary] of Map.groupBy(quotes, quote => quote.record_id)) {
+    const note = notes.get(id)
+    if (!note) continue
+    const labels = speakerLabels(note.markdown)
+    if (!labels.length) continue
+    const candidates: Passage[] = []
+    for (const [index, label] of labels.entries()) {
+      if (!/^user:/iu.test(label[0])) continue
+      const start = label.index
+      const text = note.markdown.slice(start, labels[index + 1]?.index).trimEnd()
+      const end = start + text.length
+      if (text.length > passageSize || primary.some(q => start < q.end && end > q.start)) continue
+      const hits = new Set(searchWords(text.slice(label[0].length)).filter(word => vocabulary.has(word)))
+      if (hits.size) candidates.push({ note, start, end, score: hits.size, exact: false })
+    }
+    matches.set(id, candidates)
+  }
+  if (!matches.size) return null
+  return quotes.flatMap(quote => {
+    const candidates = matches.get(quote.record_id) ?? []
+    return candidates.sort((a, b) => b.score - a.score ||
+      Math.abs(a.start - quote.start) - Math.abs(b.start - quote.start) || a.start - b.start).slice(0, 1)
+  }).sort((a, b) => b.score - a.score)
+}
+
 function addContext(quotes: Quote[], notes: Map<string, Note>, remaining: number) {
   for (const [index, quote] of quotes.entries()) {
     const note = notes.get(quote.record_id)
@@ -332,18 +364,30 @@ export async function searchEvidence(vault: Vault, env: EvidenceEnvironment, inp
     const evidence: Quote[] = []
     const usedText = new Set<string>()
     let bytes = 2
-    for (const passage of ranked) {
-      if (latest.get(passage.note.id)?.revision !== passage.note.revision) continue
+    const take = (passage: Passage, complete: boolean) => {
+      if (latest.get(passage.note.id)?.revision !== passage.note.revision) return
       if (evidence.some(({ record_id, start, end }) =>
-        record_id === passage.note.id && Math.min(end, passage.end) - Math.max(start, passage.start) > 30)) continue
+        record_id === passage.note.id && Math.min(end, passage.end) - Math.max(start, passage.start) > 30)) return
       const quote = fit(passage, token_budget * 3 - bytes - Number(evidence.length > 0))
-      if (!quote) continue
+      if (!quote || (complete && quote.end !== passage.end)) return
       const text = quote.excerpt.replace(/\s+/gu, ' ').trim()
-      if (usedText.has(text)) continue
+      if (usedText.has(text)) return
       usedText.add(text)
       bytes += encoder.encode(JSON.stringify(quote)).length + Number(evidence.length > 0)
       evidence.push(quote)
-      if (evidence.length >= limit) break
+    }
+    const primaryLimit = input.supporting_turns ? Math.ceil(limit / 2) : limit
+    const primary = ranked.values()
+    for (const passage of primary) {
+      take(passage, false)
+      if (evidence.length >= primaryLimit) break
+    }
+    if (input.supporting_turns && evidence.length < limit) {
+      const supporting = supportingTurns(evidence, latest, terms)
+      for (const passage of supporting ?? primary) {
+        take(passage, supporting !== null)
+        if (evidence.length >= limit) break
+      }
     }
     addContext(evidence, latest, token_budget * 3 - bytes)
     await vault.assertSpaceAccess(space_id)

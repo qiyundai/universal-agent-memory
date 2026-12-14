@@ -243,7 +243,8 @@ async function evaluatePublic() {
   assert.equal(Boolean(args['embedding-url']), Boolean(args['embedding-model']), 'Provide both the embedding URL and exact model ID')
   const reader = compatibleReader({ url: args['reader-url'], model: args['reader-model'] })
   const embed = args['embedding-url'] && compatibleEmbedder({ url: args['embedding-url'], model: args['embedding-model'] })
-  const permitted = [...stableSystems, ...candidateSystems, ...localSystems].filter((system) => v1 || system !== 'oracle-evidence')
+  const candidates = v1 ? [...candidateSystems, 'uam-dialogue-graph'] : candidateSystems
+  const permitted = [...stableSystems, ...candidates, ...localSystems].filter((system) => v1 || system !== 'oracle-evidence')
   const systems = args.system ?? ['stable-graph', 'uam-graph', 'markdown-files', 'no-memory']
   const queryLimit = systems.some((system) => stableSystems.includes(system)) ? 200 : 400
   const fullQuestionLimit = args['full-question'] ? queryLimit : 0
@@ -272,7 +273,7 @@ async function evaluatePublic() {
       if (systems.some((system) => stableSystems.includes(system))) {
         stable = await openWorker(join(baselineRoot, '.generated/build'), join(baselineRoot, 'migrations'), item.records, { bulk: true })
       }
-      if (systems.some((system) => candidateSystems.includes(system))) {
+      if (systems.some((system) => candidates.includes(system))) {
         candidate = await openWorker(args.bundle, 'migrations', item.records, { hybrid: Boolean(embed), embed, bulk: true })
       }
       const notes = item.records.map(({ markdown: text, ...record }) => ({ ...record, text }))
@@ -281,7 +282,7 @@ async function evaluatePublic() {
           const started = performance.now()
           let retrieved
           if (stableSystems.includes(system)) retrieved = await retrieve(stable, system, item, resultLimit, budget)
-          else if (candidateSystems.includes(system)) retrieved = await retrieve(candidate, system, item, resultLimit, budget)
+          else if (candidates.includes(system)) retrieved = await retrieve(candidate, system, item, resultLimit, budget)
           else if (system === 'markdown-files') retrieved = { evidence: fileSearch(item, notes), tools: ['markdown-search'] }
           else if (system === 'oracle-evidence') retrieved = { evidence: notes.filter(({ source }) => item.relevant.includes(source)), tools: [] }
           else if (system === 'no-memory') retrieved = { evidence: [], tools: [] }
