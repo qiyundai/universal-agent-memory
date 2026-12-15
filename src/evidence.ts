@@ -60,10 +60,10 @@ function exactTitle(note: Note, query: string) {
 async function readNotes(db: D1Database, space: string, ids: string[]) {
   if (!ids.length) return []
   const { results } = await db.prepare(`
-    SELECT id, path, title, revision, markdown FROM records
-    WHERE space_id = ? AND status NOT IN ('archived', 'superseded')
-    AND id IN (SELECT value FROM json_each(?))
-  `).bind(space, JSON.stringify(ids)).all<Note>()
+    SELECT r.id, r.path, r.title, r.revision, r.markdown
+    FROM json_each(?) AS requested CROSS JOIN records r ON r.id = requested.value
+    WHERE r.space_id = ? AND r.status NOT IN ('archived', 'superseded')
+  `).bind(JSON.stringify(ids), space).all<Note>()
   return results
 }
 
@@ -343,12 +343,11 @@ export function evidenceSpaceEnabled(vault: Vault, env: EvidenceEnvironment, spa
   return pilotVaults(env).includes(spaceVault(vault.principal, space))
 }
 
-export async function searchEvidence(vault: Vault, env: EvidenceEnvironment, input: Input, trial = false) {
+export async function searchEvidence(vault: Vault, env: EvidenceEnvironment, input: Input) {
   const { db } = vault
   const { space_id, query, include_related, limit, token_budget, mode } = input
   await vault.assertSpaceAccess(space_id)
   const pilot = evidenceSpaceEnabled(vault, env, space_id)
-  if (!pilot && !trial) return { mode: 'lexical', estimated_tokens: 0, evidence: [] }
   const terms = evidenceTerms(query)
   return meteredSearch(db, space_id, async () => {
     if (!terms.length) return { mode: 'lexical', estimated_tokens: 0, evidence: [] }

@@ -182,6 +182,7 @@ test('team admission, role changes, OAuth refresh and legacy vaults respect memo
   assert.deepEqual((await data(bob, reader, 'list_spaces')).spaces.map((grant) => [grant.id, grant.access]), [[space, 'read']])
   assert.equal((await data(bob, reader, 'read_memory', { record_id: fixture.stateId })).code, 'not_found')
   assert.equal((await data(bob, reader, 'search_memory', { space_id: fixture.otherSpace, query: 'Private' })).code, 'not_found')
+  assert.equal((await data(bob, reader, 'search_evidence', { space_id: fixture.otherSpace, query: 'Private' })).code, 'not_found')
   assert.equal((await call(legacy, reader, 'list_spaces')).status, 401)
   assert.equal((await bob.fetch(`/vault/export?space=${space}`)).status, 400)
   const member = await database.prepare("SELECT id FROM team_memberships WHERE team_id = ? AND role = 'member'").bind(team).first('id')
@@ -194,6 +195,10 @@ test('team admission, role changes, OAuth refresh and legacy vaults respect memo
     space_id: space, path: 'decision.md', type: 'decision', title: 'Shared milestone', markdown: 'The shared milestone is Friday.',
   })
   assert.equal(record.status, 'proposed')
+  const quotes = await data(bob, reader, 'search_evidence', { space_id: space, query: 'shared milestone' })
+  assert.equal(quotes.mode, 'lexical')
+  assert.equal(quotes.evidence[0].record_id, record.id)
+  assert.equal(quotes.evidence[0].excerpt, 'The shared milestone is Friday.')
   const approve = { space, intent: 'approve', record: record.id, revision: '1' }
   assert.equal((await post(bob, '/vault/action', approve)).status, 400)
   assert.equal((await post(alice, '/vault/action', approve)).status, 303)
