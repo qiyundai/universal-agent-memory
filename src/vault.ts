@@ -401,14 +401,17 @@ export class Vault {
       await this.assertSpaceAccess(spaceId)
       return { records: results, related: [] }
     }
-    const { records, partial } = await searchMatches(this.db, spaceId, query, terms, limit)
+    const { records, partial, topic } = await searchMatches(this.db, spaceId, query, terms, limit, 'recall')
     if (partial) {
       await this.assertSpaceAccess(spaceId)
-      return { records, related: [], match_mode: 'partial' }
+      return { records, related: [], match_mode: topic ? 'topic' : 'partial' }
     }
     const ids = records.map((record) => record.id)
     const related = includeRelated ? await queryRelatedRecords(this.db, spaceId, ids.slice(0, 5), ids, terms) : []
     await this.assertSpaceAccess(spaceId)
+    if (!records.length) {
+      return { records, related, match_mode: 'no_match', guidance: 'No evidence for this query. Leave unsupported values blank.' }
+    }
     return { records, related }
   }
 

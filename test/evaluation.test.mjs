@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { connectorUsage, createSpendLimit, externalAdapter, measuredUsage } from '../scripts/evaluation/adapters.mjs'
-import { longMemEval, longMemEvalV2 } from '../scripts/evaluation/datasets.mjs'
+import { longMemEval, longMemEvalV2, retrievalQuery } from '../scripts/evaluation/datasets.mjs'
 import { pairedInterval, summarize } from '../scripts/evaluation/results.mjs'
 
 test('keeps provider token details as subsets and treats incomplete usage as unknown', () => {
@@ -76,6 +76,45 @@ test('pins managed Mem0 native ingestion and search to the evaluation user', asy
   await adapter.insert({ source: 'rule.md', revision: 2, date: '2026-08-01', title: 'Rule', markdown: 'Rule' })
   assert.deepEqual(await adapter.search({ query: 'rule' }, 2), [{ source: 'rule.md', title: undefined, revision: 2, text: 'Rule' }])
   assert.equal(seen.length, 2)
+})
+
+test('public retrieval preserves the full question when requested and supported by every arm', () => {
+  const question = 'Which technique helped improve recall during last summer before taking final language exams using '.padEnd(390, ' ') + 'mnemonics?'
+  assert.deepEqual(retrievalQuery(question, 400), { query: question, queryMode: 'question' })
+  assert.deepEqual(retrievalQuery(question + '?', 400), {
+    query: 'technique helped improve recall during last summer before taking final language exams', queryMode: 'keywords',
+  })
+  assert.deepEqual(retrievalQuery(question, 200), retrievalQuery(question))
+  assert.deepEqual(retrievalQuery('What did I choose?'), { query: 'choose', queryMode: 'keywords' })
+})
+
+test('LongMemEval distinguishes finding a session from quoting the marked user statement', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'uam-sessions-'))
+  try {
+    const file = join(dir, 'sessions.json')
+    const first = { role: 'user', content: 'Moved to the east wing.', has_answer: true }
+    const second = { role: 'user', content: ' Now the north wing. ', has_answer: true }
+    const item = {
+      question_id: 'moves', question_type: 'knowledge-update', question: 'Where is the office?',
+      haystack_dates: ['2026/01/03', '2026/01/01', '2026/01/02'], haystack_session_ids: ['new', 'old', 'other'],
+      haystack_sessions: [[second], [{ role: 'assistant', content: 'x'.repeat(16000) }, first], [first]],
+      answer_session_ids: ['old', 'new'],
+    }
+    await writeFile(file, JSON.stringify([item, { ...item, question_id: 'moves_abs' },
+      { ...item, question_id: 'response', haystack_sessions: [[{ ...second, role: 'assistant' }], [first], [first]] }]))
+    const [moves, missing, response] = await Array.fromAsync(longMemEval(file))
+    const quote = { source: 'conversation-1-2.md', text: first.content }
+    const update = { source: 'conversation-3-1.md', text: second.content.trim() }
+    assert.deepEqual(moves.measureSessions([quote, quote]), { matched: 1, required: 2, fullUserTurns: false })
+    assert.deepEqual(moves.measureSessions([quote, update]), { matched: 2, required: 2, fullUserTurns: true })
+    assert.deepEqual(moves.measureSessions([{ source: 'conversation-1-1.md', text: 'x' },
+      { ...quote, source: 'conversation-2-1.md' }, update]), { matched: 2, required: 2, fullUserTurns: false })
+    assert.equal(moves.measureSessions([quote, { ...update, text: 'north wing' }]).fullUserTurns, false)
+    assert.equal(missing.measureSessions([quote, update]), null)
+    assert.equal(response.measureSessions([update]).fullUserTurns, null)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('imports public dataset sample shapes without exposing reference answers or labeled IDs to retrieval', async () => {

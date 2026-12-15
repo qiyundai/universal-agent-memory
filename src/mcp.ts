@@ -65,7 +65,7 @@ export function memoryMcp(vault: Vault, oauth = false, env: EvidenceEnvironment 
 
     server.registerTool('search_memory', {
       title: 'Search memory',
-      description: 'Consult shared memory about past work, decisions, or preferences even when native memory has a relevant answer. Search the authorized space and read current notes before relying on matches. A partial result omits one query word.',
+      description: 'Consult shared memory about past work, decisions, or preferences even when native memory has a relevant answer. Start with the subject. Read current notes before relying on matches. Partial and topic matches can omit requested details.',
       inputSchema: z.object({
         space_id: recordId,
         query: z.string().trim().max(200),
@@ -79,15 +79,15 @@ export function memoryMcp(vault: Vault, oauth = false, env: EvidenceEnvironment 
       return meteredSearch(vault.db, space_id, () => vault.search(space_id, query, limit, include_related))
     }))
 
-    if (evidenceEnabled(vault, env, env.TRIAL_MODE === 'enabled')) {
-      server.registerTool('search_evidence', {
-        title: 'Search for evidence',
-        description: 'Retrieve compact quotations from current memories in one authorized space. Each quote includes its exact record revision and character offsets.',
-        inputSchema: evidenceInput,
-        annotations: { readOnlyHint: true },
-        _meta: security(readScope),
-      }, async (input) => runTool(() => searchEvidence(vault, env, input, env.TRIAL_MODE === 'enabled')))
+    server.registerTool('search_evidence', {
+      title: 'Search for evidence',
+      description: 'Retrieve compact quotations from current memories in one authorized space. Each quote includes its exact record revision and character offsets.',
+      inputSchema: evidenceInput,
+      annotations: { readOnlyHint: true },
+      _meta: security(readScope),
+    }, async (input) => runTool(() => searchEvidence(vault, env, input)))
 
+    if (evidenceEnabled(vault, env, env.TRIAL_MODE === 'enabled')) {
       server.registerTool('propose_entity_claim', {
         title: 'Propose an entity claim',
         description: 'Suggest an entity, an alternate name, or a relationship with an exact quote from the current memory revision.',

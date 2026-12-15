@@ -22,7 +22,7 @@ const emulator = new Miniflare(convertV4MiniflareOptions({
       ...memoryBundle(),
       d1Databases: ['DB'],
       bindings: { TRIAL_MODE: 'enabled' },
-      ratelimits: { REQUEST_LIMIT: { namespace_id: '1001', simple: { limit: 120, period: 60 } } },
+      ratelimits: { REQUEST_LIMIT: { namespace_id: '1001', simple: { limit: 240, period: 60 } } },
     },
     {
       ...workerOptions,
@@ -492,4 +492,112 @@ test('keeps imports owner-scoped, records provenance, and skips concurrent dupli
   assert.equal(imported.imported_from.name, 'memories.json')
   assert.equal(imported.imported_from.format, 'memory_export')
   assert.equal((await call('secondOwner', 'read_memory', { record_id: imported.id })).code, 'not_found')
+})
+
+test('recovers long topic queries only with unambiguous evidence in the requested space', async () => {
+  const add = (path, title, markdown, client = 'codex') => call(client, 'create_memory', {
+    space_id: client === 'codex' ? fixture.space : fixture.privateSpace, path, title, markdown, type: 'state',
+  })
+  const search = (query) => call('claude', 'search_memory', { space_id: fixture.space, query, limit: 1 })
+  const archive = 'archive folder originals images per folder'
+  const tour = 'mural tour meeting spot group size'
+  await add('clips.md', 'Video archive standard', 'The archive folder for original footage is clip_vault. Keep 6724 clips.')
+  await add('edited.md', 'Gallery limits', 'For edited images, allow 3286 images per folder in web_pearl.')
+  await add('sculpture.md', 'Sculpture tour meeting spot and group size', 'Meet at Laurel Steps. Limit 28.')
+  await add('guides.md', 'Mural tour guide training', 'New guides meet at Lilac Terrace.')
+  await add('private.md', 'Photo archive', 'The folder holds 500 images.', 'outsider')
+  assert.deepEqual((await search(archive)).records, [])
+  assert.deepEqual((await search(tour)).records, [])
+
+  const photos = await add('photos.md', 'Photo archive standard', 'Store original photos in raw_folio. Limit each folder to 8931 images.')
+  const murals = await add('murals.md', 'Mural tour meeting point and group limit', 'Start at Thistle Steps. Each group has 17 people.')
+  for (const [query, target] of [[archive, photos], [tour, murals]]) {
+    const result = await search(query)
+    assert.equal(result.match_mode, 'topic')
+    assert.deepEqual(result.records.map(({ id }) => id), [target.id])
+    assert.deepEqual(result.related, [])
+  }
+  assert.deepEqual((await search('mural tour meeting group 2027')).records, [])
+  assert.deepEqual((await search('mural tour reservation price')).records, [])
+  await add('second.md', 'Another mural tour', 'The group meeting is at Willow Pier.')
+  assert.deepEqual((await search(tour)).records, [])
+  const exact = await add('current.md', 'Mural tour meeting spot and group size', 'Use Birch Gate for 12 people.')
+  assert.equal((await search(tour)).records[0].id, exact.id)
+})
+
+test('requires a unique title phrase to recover two missing words in a four-word search', async () => {
+  const add = (path, title, markdown) => call('codex', 'create_memory', {
+    space_id: fixture.space, path, title, markdown, type: 'state',
+  })
+  const search = (query) => call('claude', 'search_memory', { space_id: fixture.space, query })
+  await add('prod.md', 'Production service', 'Use production host quartz-cove.internal on port 8513.')
+  await add('metrics.md', 'Preview dashboard', 'Dashboard host red-finch.internal listens on port 6094.')
+  assert.deepEqual((await search('preview service host port')).records, [])
+  const preview = await add('preview.md', 'Preview service rollout', 'Use http://copper-reef.internal:7442.')
+  const result = await search('preview service host port')
+  assert.equal(result.match_mode, 'topic')
+  assert.deepEqual(result.records.map(({ id }) => id), [preview.id])
+  assert.deepEqual((await search('preview service port 6094')).records, [])
+  assert.deepEqual((await search('service preview host port')).records, [])
+  await add('old-preview.md', 'Legacy preview service', 'This version uses the internal gateway.')
+  assert.deepEqual((await search('preview service host port')).records, [])
+})
+
+test('allows a shorter leading title word with adjacent context and stricter remaining evidence', async () => {
+  const add = (path, title, markdown) => call('codex', 'create_memory', {
+    space_id: fixture.space, path, title, markdown, type: 'state',
+  })
+  const search = (query) => call('claude', 'search_memory', { space_id: fixture.space, query })
+  const query = 'photographer archive folder originals images per folder'
+  await add('photo-brief.md', 'Photographer orientation', 'Upload proofs to preview_bin.')
+  await add('copies.md', 'Photocopy archive', 'The folder stores originals and images.')
+  await add('more.md', 'Photo archive notes', 'Use the intake folder for proofs.')
+  assert.deepEqual((await search(query)).records, [])
+  const match = await add('standard.md', 'Photo archive rules', 'Originals go in raw_folio. Each folder holds 8931 images.')
+  assert.deepEqual((await search(query)).records.map(({ id }) => id), [match.id])
+  assert.deepEqual((await search('photographer archive folder originals images 2027')).records, [])
+  const second = await add('publishing.md', 'Publish schedule', 'The draft bulletin goes live every Sunday.')
+  assert.deepEqual((await search('publishing schedule draft bulletin deadline')).records.map(({ id }) => id), [second.id])
+})
+
+test('requires all other words in the title when the second word is missing from a long query', async () => {
+  const search = (query) => call('claude', 'search_memory', { space_id: fixture.space, query })
+  const query = 'podcast show name release schedule'
+  await call('codex', 'create_memory', {
+    space_id: fixture.space, path: 'sponsor.md', type: 'state',
+    title: 'Podcast sponsor schedule', markdown: 'Confirm the release date and sponsor name.',
+  })
+  assert.deepEqual((await search(query)).records, [])
+  const target = await call('codex', 'create_memory', {
+    space_id: fixture.space, path: 'episodes.md', type: 'state',
+    title: 'Podcast name and release schedule', markdown: 'Window Radio airs on the second Tuesday.',
+  })
+  assert.deepEqual((await search(query)).records.map(({ id }) => id), [target.id])
+  assert.deepEqual((await search('podcast 2027 name release schedule')).records, [])
+})
+
+test('reports a recall miss without suggesting neighboring workflows or claiming the space is empty', async () => {
+  const add = (path, title, markdown) => call('codex', 'create_memory', {
+    space_id: fixture.space, path, title, markdown, type: 'state',
+  })
+  const search = (query) => call('claude', 'search_memory', { space_id: fixture.space, query })
+  await add('mix.md', 'Podcast masters', 'Keep podcast files in wave_cove with a sample rate of 44100 Hz.')
+  await add('audio-clips.md', 'Audio previews', 'Use audio_samples for preview clips at 32000 Hz.')
+  const query = 'audio masters folder sample rate'
+  const miss = await search(query)
+  assert.equal(miss.match_mode, 'no_match')
+  assert.deepEqual(miss.records, [])
+  assert.deepEqual(miss.related, [])
+  assert.match(miss.guidance, /Leave unsupported values blank/)
+  assert.doesNotMatch(JSON.stringify(miss), /wave_cove|44100|audio_samples|32000/)
+  assert.equal((await search('')).match_mode, undefined)
+  const saved = await call('codex', 'create_memory', {
+    space_id: fixture.space, path: 'masters.md', type: 'state', title: 'Audio masters',
+    markdown: 'The usual folder is reed_bank. The preferred sample rate is 88200 Hz.',
+  })
+  const hit = await search(query)
+  assert.equal(hit.match_mode, undefined)
+  assert.equal(hit.guidance, undefined)
+  assert.deepEqual(hit.records.map(({ id }) => id), [saved.id])
+  assert.equal((await call('outsider', 'search_memory', { space_id: fixture.space, query })).code, 'not_found')
 })

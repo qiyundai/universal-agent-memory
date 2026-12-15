@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import { compatibleEmbedder, compatibleReader, createSpendLimit, externalAdapter, readerInstruction } from './evaluation/adapters.mjs'
-import { longMemEval, longMemEvalV2, questionKeywords } from './evaluation/datasets.mjs'
+import { longMemEval, longMemEvalV2, retrievalQuery } from './evaluation/datasets.mjs'
 import { cases, events, snapshot, snapshotDates, spaces } from './evaluation/fixture.mjs'
 import { assess, boundEvidence, checksum, estimateTokens, evidenceText, fixtureAnswer, verifyGate, writeReport } from './evaluation/results.mjs'
 import { checkIsolation, openWorker, retrieve } from './evaluation/worker.mjs'
@@ -31,6 +31,7 @@ const { values: args, positionals: [command, ...extra] } = parseArgs({ allowPosi
   dataset: { type: 'string' },
   'dataset-revision': { type: 'string' },
   'case-limit': { type: 'string' },
+  'full-question': { type: 'boolean', default: false },
   tier: { type: 'string', default: 'small' },
   'system': { type: 'string', multiple: true },
   repeats: { type: 'string' },
@@ -242,8 +243,11 @@ async function evaluatePublic() {
   assert.equal(Boolean(args['embedding-url']), Boolean(args['embedding-model']), 'Provide both the embedding URL and exact model ID')
   const reader = compatibleReader({ url: args['reader-url'], model: args['reader-model'] })
   const embed = args['embedding-url'] && compatibleEmbedder({ url: args['embedding-url'], model: args['embedding-model'] })
-  const permitted = [...stableSystems, ...candidateSystems, ...localSystems].filter((system) => v1 || system !== 'oracle-evidence')
+  const candidates = v1 ? [...candidateSystems, 'uam-dialogue-graph'] : candidateSystems
+  const permitted = [...stableSystems, ...candidates, ...localSystems].filter((system) => v1 || system !== 'oracle-evidence')
   const systems = args.system ?? ['stable-graph', 'uam-graph', 'markdown-files', 'no-memory']
+  const queryLimit = systems.some((system) => stableSystems.includes(system)) ? 200 : 400
+  const fullQuestionLimit = args['full-question'] ? queryLimit : 0
   assert.ok(systems.every((system) => permitted.includes(system)), 'Unknown or unsupported benchmark arm')
   assert.ok(!systems.some((system) => system.includes('hybrid')) || embed, 'Public hybrid runs require an actual local embedding model')
   const budgets = [256, 512, 1024, 2048]
@@ -255,20 +259,21 @@ async function evaluatePublic() {
   const rows = []
   const skipped = []
   let processed = 0
-  for await (const item of suite) {
+  for await (const { measureSessions, ...item } of suite) {
     if (processed++ >= limit) break
-    item.query = questionKeywords(item.question)
     if (item.imageRequired) {
       skipped.push({ case: item.id, reason: 'Question requires a screenshot; this run uses the text-only V2 adapter' })
       continue
     }
+    const { query, queryMode } = retrievalQuery(item.question, fullQuestionLimit)
+    item.query = query
     let stable
     let candidate
     try {
       if (systems.some((system) => stableSystems.includes(system))) {
         stable = await openWorker(join(baselineRoot, '.generated/build'), join(baselineRoot, 'migrations'), item.records, { bulk: true })
       }
-      if (systems.some((system) => candidateSystems.includes(system))) {
+      if (systems.some((system) => candidates.includes(system))) {
         candidate = await openWorker(args.bundle, 'migrations', item.records, { hybrid: Boolean(embed), embed, bulk: true })
       }
       const notes = item.records.map(({ markdown: text, ...record }) => ({ ...record, text }))
@@ -277,7 +282,7 @@ async function evaluatePublic() {
           const started = performance.now()
           let retrieved
           if (stableSystems.includes(system)) retrieved = await retrieve(stable, system, item, resultLimit, budget)
-          else if (candidateSystems.includes(system)) retrieved = await retrieve(candidate, system, item, resultLimit, budget)
+          else if (candidates.includes(system)) retrieved = await retrieve(candidate, system, item, resultLimit, budget)
           else if (system === 'markdown-files') retrieved = { evidence: fileSearch(item, notes), tools: ['markdown-search'] }
           else if (system === 'oracle-evidence') retrieved = { evidence: notes.filter(({ source }) => item.relevant.includes(source)), tools: [] }
           else if (system === 'no-memory') retrieved = { evidence: [], tools: [] }
@@ -291,11 +296,12 @@ async function evaluatePublic() {
           const relevant = new Set(item.relevant)
           const returned = new Set(evidence.map(({ source }) => source))
           const matched = [...returned].filter((source) => relevant.has(source)).length
-          rows.push({ case: item.id, category: item.category, domain: item.domain, budget, system, actualMode: retrieved.actualMode,
+          rows.push({ case: item.id, category: item.category, domain: item.domain, budget, system, queryMode, actualMode: retrieved.actualMode,
             hypothesis: answer.answer, usage: answer.usage, tools: retrieved.tools,
             elapsedMs: performance.now() - started, estimatedRetrievedTokens: estimateTokens(evidenceText(evidence)),
             evidence: [...returned], evidenceRecall: relevant.size ? matched / relevant.size : null,
             evidencePrecision: v1 && returned.size ? matched / returned.size : null,
+            sessionCoverage: measureSessions?.(evidence),
           })
         }
       }
@@ -308,7 +314,7 @@ async function evaluatePublic() {
   await mkdir(directory, { recursive: true })
   const manifest = { schema: 1, benchmark: command, tier: args.tier, modality: 'text-only', sourceRevision: gitHead(),
     datasetRevision: args['dataset-revision'], reader: args['reader-model'], readerPromptSha256: checksum(readerInstruction),
-    embeddings: args['embedding-model'] ?? null, budgets, systems, eligibleCases: new Set(rows.map((row) => row.case)).size,
+    embeddings: args['embedding-model'] ?? null, budgets, systems, fullQuestionLimit, eligibleCases: new Set(rows.map((row) => row.case)).size,
     skipped, scoring: 'Answers emitted for benchmark scoring; accuracy is pending independent adjudication',
   }
   await writeFile(join(directory, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)

@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { meteredSearch } from './billing'
 import { recordId } from './contracts'
-import { embedEvidence, encoder, passageOffsets, pilotVaults, type EvidenceEnvironment, type Offsets } from './evidence-index'
+import { embedEvidence, encoder, passageOffsets, passageSize, pilotVaults, type EvidenceEnvironment, type Offsets } from './evidence-index'
 import { entityEvidence } from './entities'
 import { queryRelatedRecords } from './graph'
 import { markdownPassages } from './markdown'
@@ -14,6 +14,7 @@ export const evidenceInput = z.object({
   limit: z.int().min(1).max(20).default(8),
   token_budget: z.int().min(128).max(8192).default(1024),
   include_related: z.boolean().default(true),
+  supporting_turns: z.boolean().default(false).describe('For labeled transcripts, reserve up to half the results for other matching user statements from the selected notes.'),
   mode: z.enum(['lexical', 'hybrid']).default('hybrid'),
 })
 
@@ -23,7 +24,29 @@ type Reference = { record_id: string; revision: number; start_offset: number; en
 type Quote = { record_id: string; path: string; revision: number; title: string; excerpt: string; start: number; end: number }
 type Input = z.infer<typeof evidenceInput>
 
-const englishStopWords = new Set('a an and are as at be by can did do does for from had has have how i in is it its me of on or our s she t that the their them these they this to was we were what when where which who will with would you your'.split(' '))
+const englishStopWords = new Set('a an and are as at be by can could did do does for from had has have how i in is it its me my of on or our s she t that the their them these they this to was we were what when where which who will with would you your'.split(' '))
+
+function evidenceTerms(query: string) {
+  const words = [...new Set(searchWords(query).filter(word => !englishStopWords.has(word)))]
+  if (!words.length) return searchTerms(query)
+  return words.length > 24 ? [...words.slice(0, 12), ...words.slice(-12)] : words
+}
+
+function speakerLabels(markdown: string) {
+  const speakers = [...markdown.matchAll(/^(?:user|assistant):[ \t]+/gimu)]
+  return speakers.length > 1 || speakers[0]?.index === 0 ? speakers : []
+}
+
+function dialoguePassages(markdown: string) {
+  const speakers = speakerLabels(markdown)
+  if (!speakers.length) return passageOffsets(markdown).map(offset => ({ ...offset, user: false }))
+  const parts = speakers.map(marker => ({ start: marker.index, user: /^user:/iu.test(marker[0]) }))
+  if (parts[0]?.start) parts.unshift({ start: 0, user: false })
+  return parts.flatMap(({ start, user }, index) => {
+    const turn = markdown.slice(start, parts[index + 1]?.start)
+    return passageOffsets(turn).map(offset => ({ start: start + offset.start, end: start + offset.end, user }))
+  })
+}
 
 function key(passage: Passage) {
   return `${passage.note.id}:${passage.start}:${passage.end}`
@@ -37,31 +60,65 @@ function exactTitle(note: Note, query: string) {
 async function readNotes(db: D1Database, space: string, ids: string[]) {
   if (!ids.length) return []
   const { results } = await db.prepare(`
-    SELECT id, path, title, revision, markdown FROM records
-    WHERE space_id = ? AND status NOT IN ('archived', 'superseded')
-    AND id IN (SELECT value FROM json_each(?))
-  `).bind(space, JSON.stringify(ids)).all<Note>()
+    SELECT r.id, r.path, r.title, r.revision, r.markdown
+    FROM json_each(?) AS requested CROSS JOIN records r ON r.id = requested.value
+    WHERE r.space_id = ? AND r.status NOT IN ('archived', 'superseded')
+  `).bind(JSON.stringify(ids), space).all<Note>()
   return results
 }
 
 function rankedPassages(notes: Note[], terms: string[], query: string) {
-  const passages: Passage[] = []
-  const minimumTerms = Math.min(terms.length, 2)
+  const vocabulary = new Set(terms)
+  const frequency = new Map<string, number>()
+  const candidates = []
+  let count = 0
+  let totalLength = 0
   for (const note of notes) {
     const exact = exactTitle(note, query)
-    const title = new Set(searchWords(note.title))
-    const rank = passageOffsets(note.markdown).flatMap((offsets) => {
-      const words = new Set(searchWords(note.markdown.slice(offsets.start, offsets.end)))
-      const matched = terms.filter((word) => words.has(word) || title.has(word)).length
-      if (!exact && matched < minimumTerms) return []
-      const score = terms.reduce((value, word) => value + 2 * Number(words.has(word)) + Number(title.has(word)), 0)
-      return [{ ...offsets, note, score, exact }]
-    })
-    rank.sort((a, b) => b.score - a.score || a.start - b.start)
-    passages.push(...rank.filter((passage) => passage.score > 0 || exact).slice(0, 3))
+    const title = searchWords(note.title)
+    for (const { start, end, user } of dialoguePassages(note.markdown)) {
+      const words = searchWords(note.markdown.slice(start, end))
+      const length = words.length + title.length
+      count++
+      totalLength += length
+      const hits = new Map<string, number>()
+      for (const word of title) if (vocabulary.has(word)) hits.set(word, 1)
+      for (const word of words) if (vocabulary.has(word)) hits.set(word, (hits.get(word) ?? 0) + 1)
+      if (!hits.size && !exact) continue
+      for (const word of hits.keys()) frequency.set(word, (frequency.get(word) ?? 0) + 1)
+      candidates.push({ note, start, end, user, hits, length, exact })
+    }
+  }
+  const meanLength = totalLength / count || 1
+  const passages: Passage[] = []
+  for (const { note, start, end, user, hits, length, exact } of candidates) {
+    const normalization = 1.2 * (0.25 + 0.75 * length / meanLength)
+    let score = 0
+    let rare = false
+    for (const [word, occurrences] of hits) {
+      const df = frequency.get(word) ?? 0
+      const weight = Math.log1p((count - df + 0.5) / (df + 0.5))
+      score += weight * 2.2 * occurrences / (occurrences + normalization)
+      if (word.length >= 4 && df * 50 <= count) rare = true
+    }
+    if (!exact && hits.size < Math.min(vocabulary.size, 2) && !rare) continue
+    passages.push({ start, end, note, exact, score: user ? score * 1.5 : score })
   }
   return passages.sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score ||
-    a.note.id.localeCompare(b.note.id) || a.start - b.start)
+    a.note.path.localeCompare(b.note.path) || a.start - b.start)
+}
+
+function distinctSources(passages: Passage[]) {
+  const seen = new Set<string>()
+  const first: Passage[] = []
+  const additional: Passage[] = []
+  for (const passage of passages) {
+    const id = passage.note.id
+    if (seen.has(id)) additional.push(passage)
+    else first.push(passage)
+    seen.add(id)
+  }
+  return [...first, ...additional]
 }
 
 async function lexical(db: D1Database, space: string, query: string, terms: string[]) {
@@ -81,7 +138,7 @@ async function lexical(db: D1Database, space: string, query: string, terms: stri
   `).bind(`space_id:"${space}" AND {title path markdown}:(${terms.map((term) => `"${term}"`).join(' OR ')})`, space, query)
     .all<{ id: string }>()
   const ids = [...new Set([...indexed.results.map(({ record_id }) => record_id), ...fallback.results.map(({ id }) => id)])]
-  return rankedPassages(await readNotes(db, space, ids), terms.flatMap(searchWords), query).slice(0, 60)
+  return distinctSources(rankedPassages(await readNotes(db, space, ids), terms.flatMap(searchWords), query)).slice(0, 60)
 }
 
 async function semantic(db: D1Database, env: EvidenceEnvironment, space: string, query: string) {
@@ -203,6 +260,81 @@ function fit(passage: Passage, bytes: number): Quote | undefined {
   return best
 }
 
+function supportingTurns(quotes: Quote[], notes: Map<string, Note>, terms: string[]) {
+  const vocabulary = new Set(terms)
+  const matches = new Map<string, Passage[]>()
+  for (const [id, primary] of Map.groupBy(quotes, quote => quote.record_id)) {
+    const note = notes.get(id)
+    if (!note) continue
+    const labels = speakerLabels(note.markdown)
+    if (!labels.length) continue
+    const candidates: Passage[] = []
+    for (const [index, label] of labels.entries()) {
+      if (!/^user:/iu.test(label[0])) continue
+      const start = label.index
+      const text = note.markdown.slice(start, labels[index + 1]?.index).trimEnd()
+      const end = start + text.length
+      if (text.length > passageSize || primary.some(q => start < q.end && end > q.start)) continue
+      const hits = new Set(searchWords(text.slice(label[0].length)).filter(word => vocabulary.has(word)))
+      if (hits.size) candidates.push({ note, start, end, score: hits.size, exact: false })
+    }
+    matches.set(id, candidates)
+  }
+  if (!matches.size) return null
+  return quotes.flatMap(quote => {
+    const candidates = matches.get(quote.record_id) ?? []
+    return candidates.sort((a, b) => b.score - a.score ||
+      Math.abs(a.start - quote.start) - Math.abs(b.start - quote.start) || a.start - b.start).slice(0, 1)
+  }).sort((a, b) => b.score - a.score)
+}
+
+function addContext(quotes: Quote[], notes: Map<string, Note>, remaining: number) {
+  for (const [index, quote] of quotes.entries()) {
+    const note = notes.get(quote.record_id)
+    if (!note || note.markdown.length === quote.excerpt.length) continue
+    const before = encoder.encode(JSON.stringify(quote)).length
+    const allowance = Math.floor(remaining / (quotes.length - index))
+    if (allowance < 1) break
+    let left = 0
+    let right = note.markdown.length
+    for (const other of quotes) {
+      if (other === quote || other.record_id !== quote.record_id) continue
+      if (other.start < quote.start) left = Math.max(left, other.end)
+      else right = Math.min(right, other.start)
+    }
+    const userTurn = /^user:[ \t]+/iu.test(quote.excerpt)
+    if (userTurn) {
+      const following = /^user:[ \t]+/gimu
+      following.lastIndex = quote.end
+      const next = following.exec(note.markdown)
+      if (next) right = Math.min(right, next.index)
+    }
+    const availableBefore = userTurn ? 0 : Math.max(0, quote.start - left)
+    const availableAfter = Math.max(0, right - quote.end)
+    let low = 1
+    let high = Math.min(allowance, 1080)
+    let used = 0
+    let best = quote
+    while (low <= high) {
+      const extra = Math.floor((low + high) / 2)
+      const prefix = Math.min(availableBefore, Math.max(Math.floor(extra / 3), extra - availableAfter))
+      let start = quote.start - prefix
+      let end = quote.end + Math.min(availableAfter, extra - prefix)
+      if (/[\uDC00-\uDFFF]/u.test(note.markdown[start] ?? '')) start++
+      if (/[\uDC00-\uDFFF]/u.test(note.markdown[end] ?? '')) end--
+      const candidate = { ...quote, start, end, excerpt: note.markdown.slice(start, end) }
+      const cost = encoder.encode(JSON.stringify(candidate)).length - before
+      if (cost <= allowance) {
+        best = candidate
+        used = cost
+        low = extra + 1
+      } else high = extra - 1
+    }
+    quotes[index] = best
+    remaining -= used
+  }
+}
+
 export function evidenceEnabled(vault: Vault, env: EvidenceEnvironment, trial = false) {
   return trial || vault.principal.spaces.some(({ id }) => evidenceSpaceEnabled(vault, env, id))
 }
@@ -211,15 +343,12 @@ export function evidenceSpaceEnabled(vault: Vault, env: EvidenceEnvironment, spa
   return pilotVaults(env).includes(spaceVault(vault.principal, space))
 }
 
-export async function searchEvidence(vault: Vault, env: EvidenceEnvironment, input: Input, trial = false) {
+export async function searchEvidence(vault: Vault, env: EvidenceEnvironment, input: Input) {
   const { db } = vault
   const { space_id, query, include_related, limit, token_budget, mode } = input
   await vault.assertSpaceAccess(space_id)
   const pilot = evidenceSpaceEnabled(vault, env, space_id)
-  if (!pilot && !trial) return { mode: 'lexical', estimated_tokens: 0, evidence: [] }
-  const allTerms = searchTerms(query)
-  const keywords = allTerms.filter((term) => !englishStopWords.has(searchWords(term)[0] ?? ''))
-  const terms = keywords.length ? keywords : allTerms
+  const terms = evidenceTerms(query)
   return meteredSearch(db, space_id, async () => {
     if (!terms.length) return { mode: 'lexical', estimated_tokens: 0, evidence: [] }
     const [lexicalPassages, semanticPassages] = await Promise.all([
@@ -230,27 +359,40 @@ export async function searchEvidence(vault: Vault, env: EvidenceEnvironment, inp
     const related = include_related ? await expand(db, space_id, terms, query, fused) : []
     const ranked = [...fused.slice(0, 2), ...related, ...fused.slice(2)]
     const latest = new Map((await readNotes(db, space_id, [...new Set(ranked.map(({ note }) => note.id))]))
-      .map(({ id, revision }) => [id, revision]))
+      .map((note) => [note.id, note]))
     const evidence: Quote[] = []
     const usedText = new Set<string>()
     let bytes = 2
-    for (const passage of ranked) {
-      if (latest.get(passage.note.id) !== passage.note.revision) continue
+    const take = (passage: Passage, complete: boolean) => {
+      if (latest.get(passage.note.id)?.revision !== passage.note.revision) return
       if (evidence.some(({ record_id, start, end }) =>
-        record_id === passage.note.id && Math.min(end, passage.end) - Math.max(start, passage.start) > 30)) continue
+        record_id === passage.note.id && Math.min(end, passage.end) - Math.max(start, passage.start) > 30)) return
       const quote = fit(passage, token_budget * 3 - bytes - Number(evidence.length > 0))
-      if (!quote) continue
+      if (!quote || (complete && quote.end !== passage.end)) return
       const text = quote.excerpt.replace(/\s+/gu, ' ').trim()
-      if (usedText.has(text)) continue
+      if (usedText.has(text)) return
       usedText.add(text)
       bytes += encoder.encode(JSON.stringify(quote)).length + Number(evidence.length > 0)
       evidence.push(quote)
-      if (evidence.length >= limit) break
     }
+    const primaryLimit = input.supporting_turns ? Math.ceil(limit / 2) : limit
+    const primary = ranked.values()
+    for (const passage of primary) {
+      take(passage, false)
+      if (evidence.length >= primaryLimit) break
+    }
+    if (input.supporting_turns && evidence.length < limit) {
+      const supporting = supportingTurns(evidence, latest, terms)
+      for (const passage of supporting ?? primary) {
+        take(passage, supporting !== null)
+        if (evidence.length >= limit) break
+      }
+    }
+    addContext(evidence, latest, token_budget * 3 - bytes)
     await vault.assertSpaceAccess(space_id)
     return {
       mode: semanticPassages?.length ? 'hybrid' : 'lexical',
-      estimated_tokens: evidence.length ? Math.ceil(bytes / 3) : 0,
+      estimated_tokens: evidence.length ? Math.ceil(encoder.encode(JSON.stringify(evidence)).length / 3) : 0,
       evidence,
     }
   })
