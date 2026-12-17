@@ -219,6 +219,7 @@ test('supporting turns preserve a separate user statement with exact offsets and
   assert.doesNotMatch(primary.evidence[0].excerpt, /£8/)
   const result = await call('search_evidence', { ...request, supporting_turns: true })
   assert.equal(result.evidence.length, 2)
+  assert.deepEqual(await call('search_evidence', { ...request, second_pass: true }), result)
   assert.ok(result.evidence[1].excerpt.startsWith(statement))
   for (const quote of result.evidence) {
     assert.equal(quote.record_id, record.id)
@@ -243,6 +244,211 @@ test('supporting turns preserve the normal result limit for plain notes', async 
   const regular = await call('search_evidence', request)
   assert.equal(regular.evidence.length, 2)
   assert.deepEqual(await call('search_evidence', { ...request, supporting_turns: true }), regular)
+  assert.deepEqual(await call('search_evidence', { ...request, second_pass: true }), regular)
+  assert.deepEqual(await call('search_evidence', { ...request, second_pass: 'protected' }), regular)
+})
+
+test('second pass recovers a distant assistant answer from the same turn without increasing the budget', async () => {
+  const detail = 'They land on runway 27. 🛬'
+  const markdown = [
+    'user: Tell me about flight training.',
+    'assistant: Indigo gliders landing checklist. ' + 'Read the manual. '.repeat(145) + detail,
+  ].join('\n')
+  const record = await call('create_memory', { space_id: fixture.space, path: 'gliders.md',
+    title: 'Flight training', type: 'note', markdown })
+  const request = { space_id: fixture.space, query: 'Indigo gliders landing checklist runway', limit: 2,
+    mode: 'lexical', token_budget: 1024, include_related: false }
+  const original = await call('search_evidence', { ...request, supporting_turns: true })
+  assert.equal(original.evidence.length, 1)
+  assert.doesNotMatch(original.evidence[0].excerpt, /runway 27/)
+  const result = await call('search_evidence', { ...request, second_pass: true })
+  assert.equal(result.evidence.length, 2)
+  assert.match(result.evidence[0].excerpt, /landing checklist/)
+  assert.ok(result.evidence[1].excerpt.includes(detail))
+  assert.deepEqual(await call('search_evidence', { ...request, second_pass: 'protected' }), result)
+  assert.deepEqual(await call('search_evidence', { ...request, supporting_turns: true, second_pass: true }), result)
+  for (const token_budget of [128, 256, 384, 512, 1024]) {
+    const { evidence, estimated_tokens } = await call('search_evidence', { ...request, second_pass: true, token_budget })
+    assert.ok(estimated_tokens <= token_budget)
+    assert.ok(Buffer.byteLength(JSON.stringify(evidence)) <= token_budget * 3)
+    if (evidence.length === 2) assert.ok(evidence[0].end <= evidence[1].start)
+    for (const quote of evidence) {
+      assert.equal(quote.record_id, record.id)
+      assert.equal(quote.revision, record.revision)
+      assert.equal(quote.excerpt, markdown.slice(quote.start, quote.end))
+    }
+  }
+})
+
+test('second pass prefers missing terms over repeated terms and stays within selected notes', async () => {
+  const markdown = [
+    'user: Cobalt lagoon excursion details',
+    'assistant: Cobalt lagoon is beautiful.',
+    'user: Any updates?',
+    'assistant: Kayak departure at noon.',
+  ].join('\n')
+  const record = await call('create_memory', { space_id: fixture.space, path: 'lagoon.md',
+    title: 'Itinerary', type: 'note', markdown })
+  await call('create_memory', { space_id: fixture.space, path: 'kayak.md',
+    title: 'Alternate plan', type: 'note', markdown: 'user: Kayak departure at three.' })
+  const request = { space_id: fixture.space, query: 'Cobalt lagoon excursion details kayak departure', limit: 2,
+    mode: 'lexical', token_budget: 512, include_related: false, second_pass: true }
+  const { evidence } = await call('search_evidence', request)
+  assert.equal(evidence.length, 2)
+  assert.ok(evidence.every(quote => quote.record_id === record.id))
+  assert.match(evidence[1].excerpt, /Kayak departure at noon/)
+  assert.ok(evidence[0].end <= evidence[1].start)
+})
+
+test('protected retrieval makes room for a complete user statement and an assistant answer together', async () => {
+  const statement = 'user: I booked the gondola at 7 am. 🚡'
+  const first = [
+    'user: Alpine gondola ticket pickup schedule',
+    'assistant: Alpine gondola ticket pickup starts at six.',
+    'assistant: ' + 'Check the forecast. '.repeat(90),
+    statement,
+  ].join('\n')
+  const second = [
+    'user: Alpine gondola ticket pickup details',
+    'assistant: Alpine ticket pickup is at the lodge.',
+  ].join('\n')
+  const notes = new Map([['alpine.md', first], ['lodge.md', second]])
+  for (const [path, markdown] of notes) {
+    await call('create_memory', { space_id: fixture.space, path, title: 'Mountain trip', type: 'note', markdown })
+  }
+  const request = { space_id: fixture.space, query: 'Alpine gondola ticket pickup schedule details', limit: 4,
+    mode: 'lexical', token_budget: 1024, include_related: false }
+  const original = await call('search_evidence', { ...request, second_pass: true })
+  assert.ok(original.evidence.every(q => !q.excerpt.includes(statement)))
+  const result = await call('search_evidence', { ...request, second_pass: 'protected' })
+  assert.equal(result.evidence.length, 4)
+  assert.ok(result.evidence[2].excerpt.startsWith(statement))
+  assert.match(result.evidence[3].excerpt, /assistant: Alpine gondola ticket pickup starts at six/)
+  assert.ok(result.estimated_tokens <= request.token_budget)
+  for (const q of result.evidence) {
+    assert.equal(q.excerpt, notes.get(q.path).slice(q.start, q.end))
+    assert.ok(result.evidence.every(other => q === other || q.path !== other.path || q.end <= other.start || q.start >= other.end))
+  }
+})
+
+test('protected retrieval finishes a clipped primary user statement within the shared byte limit', async () => {
+  const statement = 'user: Turquoise sails regatta dates. ' + 'Check tomorrow. '.repeat(44) + 'Booked for July 3. ⛵'
+  const markdown = statement + '\nassistant: Turquoise sails are ready. ' + 'Enjoy the trip. '.repeat(60)
+  await call('create_memory', { space_id: fixture.space, path: 'regatta.md', title: 'Cruise', type: 'note', markdown })
+  const request = { space_id: fixture.space, query: 'Turquoise sails regatta dates', limit: 2,
+    mode: 'lexical', token_budget: 512, include_related: false }
+  const original = await call('search_evidence', { ...request, second_pass: true })
+  assert.ok(!original.evidence[0].excerpt.includes(statement))
+  for (const token_budget of [128, 256, 512, 1024]) {
+    const { evidence } = await call('search_evidence', { ...request, token_budget, second_pass: 'protected' })
+    assert.ok(Buffer.byteLength(JSON.stringify(evidence)) <= token_budget * 3)
+    if (token_budget >= 512) assert.ok(evidence[0].excerpt.startsWith(statement))
+    for (const quote of evidence) assert.equal(quote.excerpt, markdown.slice(quote.start, quote.end))
+  }
+})
+
+test('broader lexical retrieval admits a single user term without admitting assistant or title-only matches', async () => {
+  const markdown = 'user: Our cat is called Cedar.'
+  const user = await call('create_memory', { space_id: fixture.space, path: 'pets.md', title: 'Pets', type: 'note', markdown })
+  await call('create_memory', { space_id: fixture.space, path: 'feedback.md', title: 'Feedback', type: 'note',
+    markdown: 'assistant: A cat sleeps for hours.' })
+  await call('create_memory', { space_id: fixture.space, path: 'index.md', title: 'Cat', type: 'note',
+    markdown: 'user: My walking route goes through the park.' })
+  const request = { space_id: fixture.space, query: 'cat nickname', limit: 5, mode: 'lexical', include_related: false }
+  const original = await call('search_evidence', request)
+  assert.deepEqual(original.evidence, [])
+  const result = await call('search_evidence', { ...request, broaden_sources: true })
+  assert.deepEqual(result.evidence.map(q => q.record_id), [user.id])
+  assert.equal(result.evidence[0].excerpt, markdown)
+  assert.deepEqual(await call('search_evidence', { ...request, broaden_sources: 'selective' }),
+    { ...result, expanded_sources: true })
+  const denied = await call('search_evidence', { ...request, broaden_sources: true, space_id: fixture.privateSpace })
+  assert.equal(denied.code, 'not_found')
+})
+
+test('broader lexical ranking distinguishes repetitions in a single note from matches spread across notes', async () => {
+  for (let i = 0; i < 4; i++) {
+    await call('create_memory', { space_id: fixture.space, path: 'fabric-' + i + '.md', title: 'Palette', type: 'note',
+      markdown: 'user: Saffron fabric swatch ' + i })
+  }
+  const concentrated = await call('create_memory', { space_id: fixture.space, path: 'textiles.md', title: 'Palette', type: 'note',
+    markdown: Array.from({ length: 4 }, (_, i) => 'user: Indigo fabric swatch ' + i).join('\n') })
+  const request = { space_id: fixture.space, query: 'saffron indigo fabric', limit: 1, mode: 'lexical', include_related: false }
+  assert.equal((await call('search_evidence', request)).evidence[0].path, 'fabric-0.md')
+  const broader = await call('search_evidence', { ...request, broaden_sources: true })
+  assert.equal(broader.evidence[0].record_id, concentrated.id)
+  const selective = await call('search_evidence', { ...request, broaden_sources: 'selective' })
+  assert.equal(selective.expanded_sources, false)
+  assert.equal(selective.evidence[0].path, 'fabric-0.md')
+})
+
+test('protected retrieval can add two further sources without increasing the byte or excerpt limits', async () => {
+  const notes = new Map()
+  for (let i = 0; i < 8; i++) {
+    const path = 'outing-' + i + '.md'
+    const markdown = 'user: I hiked Copper Ridge for ' + (i + 1) + ' hours.'
+    await call('create_memory', { space_id: fixture.space, path, title: 'Outing', type: 'note', markdown })
+    notes.set(path, markdown)
+  }
+  const request = { space_id: fixture.space, query: 'Copper Ridge hours', limit: 10, mode: 'lexical', token_budget: 2048,
+    include_related: false, second_pass: 'protected' }
+  assert.equal((await call('search_evidence', request)).evidence.length, 5)
+  const expanded = await call('search_evidence', { ...request, broaden_sources: true })
+  assert.equal(expanded.evidence.length, 7)
+  assert.deepEqual(await call('search_evidence', { ...request, broaden_sources: 'selective' }),
+    { ...expanded, expanded_sources: true })
+  assert.equal(new Set(expanded.evidence.map(q => q.record_id)).size, 7)
+  for (const quote of expanded.evidence) assert.equal(quote.excerpt, notes.get(quote.path))
+  for (const token_budget of [128, 512, 2048]) {
+    const { evidence } = await call('search_evidence', { ...request, broaden_sources: true, token_budget })
+    assert.ok(evidence.length <= request.limit)
+    assert.ok(Buffer.byteLength(JSON.stringify(evidence)) <= token_budget * 3)
+    for (const quote of evidence.slice(5)) assert.equal(quote.excerpt, notes.get(quote.path))
+  }
+})
+
+test('a full set of primary, protected and broader hits leaves no extra slot for a complementary turn', async () => {
+  for (const name of ['Amber', 'Blue', 'Coral']) {
+    const markdown = [
+      'user: My ' + name + ' kite raced on Windward Strand.',
+      'assistant: Try the ' + name + ' kite with a longer tail on Windward Strand.',
+      'user: I flew the ' + name + ' kite again on Sunday.',
+    ].join('\n\n')
+    await call('create_memory', { space_id: fixture.space, path: name + '-kite.md', title: name, type: 'note', markdown })
+  }
+  const result = await call('search_evidence', {
+    space_id: fixture.space, query: 'kite Windward Strand', mode: 'lexical', include_related: false,
+    limit: 4, token_budget: 2048, second_pass: 'protected', broaden_sources: true,
+  })
+  assert.equal(result.evidence.length, 4)
+  assert.equal(new Set(result.evidence.map(quote => quote.record_id)).size, 3)
+})
+
+test('selective expansion rejects repeated single terms but can add a new term or fill a vacant slot', async () => {
+  const request = { space_id: fixture.space, query: 'juniper orchard harvest', limit: 4,
+    mode: 'lexical', token_budget: 1024, include_related: false, second_pass: 'protected' }
+  const add = (name, text) => call('create_memory', { space_id: fixture.space, path: name + '.md',
+    title: 'Farm diary', type: 'note', markdown: 'user: ' + text })
+  await add('spring', 'Juniper orchard in spring.')
+  await add('seedlings', 'Juniper seedlings.')
+  const selective = () => call('search_evidence', { ...request, broaden_sources: 'selective' })
+  const open = await selective()
+  assert.equal(open.expanded_sources, true)
+  assert.equal(open.evidence.length, 2)
+  await add('summer', 'Juniper orchard in summer.')
+  const strict = await call('search_evidence', request)
+  assert.equal(strict.evidence.length, 2)
+  assert.deepEqual(await selective(), { ...strict, expanded_sources: false })
+  const autumn = await add('autumn', 'Harvest started.')
+  const expanded = await call('search_evidence', { ...request, broaden_sources: true })
+  assert.ok(expanded.evidence.some(q => q.record_id === autumn.id))
+  assert.deepEqual(await selective(), { ...expanded, expanded_sources: true })
+  await add('juniper orchard harvest', 'Final tally.')
+  const exact = await selective()
+  assert.equal(exact.expanded_sources, false)
+  assert.equal(exact.evidence[0].path, 'juniper orchard harvest.md')
+  const denied = await call('search_evidence', { ...request, space_id: fixture.privateSpace, broaden_sources: 'selective' })
+  assert.equal(denied.code, 'not_found')
 })
 
 test('long evidence queries keep distinctive final words even after many opening terms', async () => {

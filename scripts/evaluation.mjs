@@ -243,7 +243,7 @@ async function evaluatePublic() {
   assert.equal(Boolean(args['embedding-url']), Boolean(args['embedding-model']), 'Provide both the embedding URL and exact model ID')
   const reader = compatibleReader({ url: args['reader-url'], model: args['reader-model'] })
   const embed = args['embedding-url'] && compatibleEmbedder({ url: args['embedding-url'], model: args['embedding-model'] })
-  const candidates = v1 ? [...candidateSystems, 'uam-dialogue-graph'] : candidateSystems
+  const candidates = v1 ? [...candidateSystems, 'uam-dialogue-graph', 'uam-second-pass-graph', 'uam-protected-graph', 'uam-broader-graph', 'uam-selective-graph'] : candidateSystems
   const permitted = [...stableSystems, ...candidates, ...localSystems].filter((system) => v1 || system !== 'oracle-evidence')
   const systems = args.system ?? ['stable-graph', 'uam-graph', 'markdown-files', 'no-memory']
   const queryLimit = systems.some((system) => stableSystems.includes(system)) ? 200 : 400
