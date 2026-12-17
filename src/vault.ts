@@ -5,6 +5,9 @@ import type { createRecord, recordPatch, sourceReference } from './contracts'
 import { queryRelatedRecords } from './graph'
 import type { ImportOrigin, ImportPreview, ReviewedImport } from './imports'
 import { linkedPaths } from './markdown'
+import { assertCurrentChangeSpaceAccess, checkedMemoryChangeCursor, cursorResetRequired, formatMemoryRevisionBodyChecks,
+  formatMemoryRevisionChecks, prepareMemoryChangePosition, prepareMemoryRevisionBodyChecks, prepareMemoryRevisionChecks, saveMemoryRevisionBodyDigests,
+  type MemoryChangePosition, type MemoryRevisionBodyRow, type MemoryRevisionCheckRow } from './portable-changes'
 import { searchMatches, searchTerms } from './search'
 import type { SeedOrigin } from './seed'
 import { createTeamAgent, teamAccessEnabled, teamAgentSpace, teamSpaces, type TeamEnvironment,
@@ -66,7 +69,6 @@ type RecordRow = {
 }
 
 type SourceReference = z.infer<typeof sourceReference>
-
 export async function hashToken(token: string): Promise<string> {
   const encoded = new TextEncoder().encode(token)
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoded))
@@ -385,6 +387,55 @@ export class Vault {
     `).bind(spaceId, recordPath.parse(path)).first<Pick<RecordRow, 'id' | 'revision'>>()
     if (!file) throw new VaultError('not_found', 'Space or record unavailable.')
     return this.read(file.id, file.revision)
+  }
+
+  async checkRevisions(spaceId: string, recordIds: string[], knownRevisions?: { record_id: string; revision: number }[],
+    { includeCursor, includeBodyDigests, witness, witnesses }:
+    { includeCursor?: boolean; includeBodyDigests?: true; witness?: string; witnesses?: string[] } = {}) {
+    requireSpace(this.principal, spaceId)
+    const ids = [...new Set(recordIds)]
+    if (includeBodyDigests) {
+      if (!includeCursor || witnesses !== undefined) throw new VaultError('invalid_body_digest_check',
+        'Body digests require include_cursor and support only a single witness.')
+      return this.#checkRevisionBodyDigests(spaceId, ids, knownRevisions, witness)
+    }
+    if ((witness !== undefined || witnesses !== undefined) && !includeCursor) {
+      await assertCurrentChangeSpaceAccess(this, spaceId)
+      throw cursorResetRequired()
+    }
+    const readRevisions = prepareMemoryRevisionChecks(this.db, spaceId, ids, knownRevisions)
+    const [checked, position] = includeCursor
+      ? await this.db.batch<MemoryRevisionCheckRow | MemoryChangePosition>([readRevisions,
+        prepareMemoryChangePosition(this.db, spaceId, witness, witnesses)])
+      : [await readRevisions.all<MemoryRevisionCheckRow>()]
+    if (includeCursor) await assertCurrentChangeSpaceAccess(this, spaceId)
+    else await this.assertSpaceAccess(spaceId)
+    const current = position?.results.find((row): row is MemoryChangePosition => 'cursor' in row)
+    const cursor = includeCursor ? checkedMemoryChangeCursor(current) : undefined
+    const rows = checked?.results.filter((row): row is MemoryRevisionCheckRow => 'id' in row) ?? []
+    return {
+      records: formatMemoryRevisionChecks(ids, rows).records,
+      ...(cursor !== undefined ? { cursor } : {}),
+      ...(witnesses !== undefined ? { verified_witnesses: JSON.parse(current?.verified_witnesses_json ?? '[]') as string[] } : {}),
+    }
+  }
+
+  async #checkRevisionBodyDigests(spaceId: string, ids: string[], knownRevisions?: { record_id: string; revision: number }[], witness?: string) {
+    await assertCurrentChangeSpaceAccess(this, spaceId)
+    const [checked, position] = await this.db.batch<MemoryRevisionBodyRow | MemoryChangePosition>([
+      prepareMemoryRevisionBodyChecks(this.db, spaceId, ids, knownRevisions),
+      prepareMemoryChangePosition(this.db, spaceId, witness),
+    ])
+    const current = position?.results.find((row): row is MemoryChangePosition => 'cursor' in row)
+    const rows = checked?.results.filter((row): row is MemoryRevisionBodyRow => 'id' in row) ?? []
+    const { records, entries } = current?.witness_valid ? await formatMemoryRevisionBodyChecks(ids, rows) : { records: [], entries: [] }
+    await assertCurrentChangeSpaceAccess(this, spaceId)
+    const cursor = checkedMemoryChangeCursor(current)
+    if (entries.length) {
+      await saveMemoryRevisionBodyDigests(this.db, spaceId, entries).catch(() => undefined)
+      await assertCurrentChangeSpaceAccess(this, spaceId)
+    }
+    return { records, cursor, includes_body_digests: true }
   }
 
   async search(spaceId: string, query: string, limit: number, includeRelated = true) {

@@ -1,0 +1,21 @@
+{
+  "issuer": "MCowBQYDK2VwAyEA2VaL2WnUsl_CLFeRM7Qj600FfmYut7gJy-NStNnNPZ4",
+  "operator": "MCowBQYDK2VwAyEAVx8bW-R24P-xVC8eNGDxB_B7sHW_gwQGq3Djd3bb6ro",
+  "witnesses": [
+    "MCowBQYDK2VwAyEAnwjP8tZ2JRvhgD3AZptDhJFgl06KbCN0durtcl3WABY",
+    "MCowBQYDK2VwAyEA8gYlAuRVKtkMJgFDsNzjhKD_R1UGBfP5AorNSy4MOCk",
+    "MCowBQYDK2VwAyEAz46xUOUFMVWPHvpxvf2W_waO6D1AWr4SHTAkExBq42I",
+    "MCowBQYDK2VwAyEAtLIPaoJprlBz6H38RlGBOoN2p7ljUuOvtivv55oM79s"
+  ],
+  "min_approval": 3,
+  "challenges": [
+    "fc84c97b1dfe64e55f040d2a85bf5dc5",
+    "c46b3b393dff260fbb958ddbad8e2dbf",
+    "e5123170a4a24f137b9882875dd5fb48"
+  ],
+  "receiver_sha256": "440ac064da707ff23eab2c39b8bed92779317abb9ee92a7b6291f951bb9f7105",
+  "instance": "cedar-fixture-receiver",
+  "issuer_name": "cedar-fixture-issuer",
+  "record_id": "example:cedar-report-export",
+  "initial_commitment": "1e96b96bdb2f48139812312c2906a95d4c49fd87066f2160b2aeee700a4c038c"
+}

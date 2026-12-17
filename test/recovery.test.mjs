@@ -88,6 +88,11 @@ test('restores an older current-lineage archive with the latest authorized scope
     current.prepare('UPDATE connections SET revoked_at = ? WHERE id = ?').run(after, fixture.clients.claude.id)
     current.prepare('UPDATE spaces SET title = ? WHERE id = ?').run('Current project name', fixture.space)
     current.prepare('UPDATE vaults SET owner_email = ? WHERE id = ?').run('new-owner@example.invalid', fixture.otherVault)
+    const warmed = current.prepare('UPDATE portable_body_digest_cache SET body_digest = ? WHERE record_id = ?')
+      .run('A'.repeat(43), fixture.stateId)
+    assert.equal(warmed.changes, 1)
+    assert.ok(!snapshotTables().includes('portable_body_digest_cache'))
+    assert.doesNotMatch(serializeRecoveryDatabase(current).join('\n'), /portable_body_digest_cache/)
 
     const archive = snapshot(backup, key, source, before, { migrationName: baseline })
     const controls = snapshot(current, key, source, after)
@@ -115,6 +120,7 @@ test('restores an older current-lineage archive with the latest authorized scope
     assert.equal(target.prepare('SELECT count(*) AS count FROM signup_invites').get().count, 0)
     assert.equal(target.prepare('SELECT count(*) AS count FROM email_login_sessions').get().count, 0)
     assert.equal(target.prepare('SELECT markdown FROM records WHERE id = ?').get(fixture.stateId).markdown, 'archive-version-marker')
+    assert.equal(target.prepare('SELECT count(*) AS count FROM portable_body_digest_cache').get().count, 0)
     assert.equal(target.prepare('SELECT count(*) AS count FROM revisions WHERE record_id = ?').get(fixture.stateId).count, 2)
     assert.equal(target.prepare(`SELECT count(*) AS count FROM memory_fts WHERE memory_fts MATCH 'archive'`).get().count, 1)
     assert.equal(target.prepare('SELECT count(*) AS count FROM issues').get().count, 0)
@@ -154,6 +160,35 @@ test('authenticates the archive, rejects unrelated controls, and requires a dist
       key, source, before), /data-only export/)
   } finally {
     db.close()
+  }
+})
+
+test('rotates even retained feed cursors when restoring an earlier snapshot', () => {
+  const fixture = makeFixture()
+  const key = archiveKey()
+  const source = randomUUID()
+  const current = createRecoveryDatabase()
+  const target = createRecoveryDatabase()
+  try {
+    fixtureDatabase(current, fixture)
+    const archive = snapshot(current, key, source, before)
+    current.prepare('UPDATE records SET revision = 2, markdown = ? WHERE id = ?')
+      .run('post-backup guidance', fixture.stateId)
+    const currentCursors = new Set(current.prepare('SELECT portable_cursor FROM changes').all().map((row) => row.portable_cursor))
+    const currentHigh = current.prepare('SELECT MAX(sequence) AS high FROM changes').get().high
+    const controls = snapshot(current, key, source, after)
+    const { statements } = prepareRecovery(archive, controls, key, randomUUID(), restored)
+    applyRecovery(target, statements)
+
+    const restoredChange = target.prepare('SELECT portable_cursor, revision FROM changes WHERE record_id = ?').get(fixture.stateId)
+    assert.equal(restoredChange.revision, 1)
+    assert.match(restoredChange.portable_cursor, /^[a-f0-9]{32}$/)
+    assert.ok(!currentCursors.has(restoredChange.portable_cursor))
+    insertNote(target, fixture, randomUUID(), 'after-recovery.md', 'new independent change')
+    assert.ok(target.prepare('SELECT MAX(sequence) AS high FROM changes').get().high > currentHigh)
+  } finally {
+    current.close()
+    target.close()
   }
 })
 

@@ -10,6 +10,7 @@ import { evidenceEnabled, evidenceInput, evidenceSpaceEnabled, searchEvidence } 
 import type { EvidenceEnvironment } from './evidence-index'
 import { proposeRelationship, recordRelationships } from './graph'
 import { memoryGuidance, spaceWriteGuidance } from './memory-guidance'
+import { memoryChangeGroupsInput, memoryChangeInput, readMemoryChangeGroups, readMemoryChanges } from './portable-changes'
 import { readSeedReceipt, seedMemory, seedMemoryInput, seedReceiptInput } from './seed'
 import { oauthScopes, spaceActor, type Vault } from './vault'
 
@@ -109,6 +110,42 @@ export function memoryMcp(vault: Vault, oauth = false, env: EvidenceEnvironment 
       annotations: { readOnlyHint: true },
       _meta: security(readScope),
     }, async ({ record_id, revision }) => runTool(() => vault.read(record_id, revision)))
+
+    server.registerTool('check_memory_revisions', {
+      title: 'Check current memory revisions',
+      description: 'Check whether copies of memories can still be used in one authorized space. Returns current revisions for active or approved records. Provide known_revisions for new or newer copies, or include_cursor for the change cursor from the same snapshot. With include_cursor, pass witness to require one prior cursor, or witnesses to return the supplied cursors that still belong to this space. Set include_body_digests to true with include_cursor to return a SHA-256 digest for each available record. Use a single witness with body digests.',
+      inputSchema: z.object({
+        space_id: recordId,
+        record_ids: z.array(recordId).min(1).max(100),
+        known_revisions: z.array(z.object({ record_id: recordId, revision: revisionNumber })).max(100).optional(),
+        include_cursor: z.boolean().optional(),
+        include_body_digests: z.literal(true).optional(),
+        witness: z.string().optional(),
+        witnesses: z.array(z.string()).max(100).optional(),
+      }).refine(({ include_body_digests, include_cursor, witnesses }) =>
+        include_body_digests === undefined || (include_cursor === true && witnesses === undefined),
+      'Body digests require include_cursor and support only a single witness.'),
+      annotations: { readOnlyHint: true },
+      _meta: security(readScope),
+    }, async ({ space_id, record_ids, known_revisions, include_cursor, include_body_digests, witness, witnesses }) =>
+      runTool(() => vault.checkRevisions(space_id, record_ids, known_revisions,
+        { includeCursor: include_cursor, includeBodyDigests: include_body_digests, witness, witnesses })))
+
+    server.registerTool('read_memory_changes', {
+      title: 'Read memory change notices',
+      description: 'Read ordered record IDs and revision numbers in one authorized space. Omit after to obtain the current cursor without reading changes, or pass null to read from the start. Pass the returned through cursor when continuing a page series. Pass a prior witness cursor to verify it still belongs to this space. Set record_ids to receive notices for selected records only. The final filtered cursor reaches through even if there are no matching notices. Use pipeline without record_ids to verify copies from the preceding page alongside the next page.',
+      inputSchema: memoryChangeInput,
+      annotations: { readOnlyHint: true },
+      _meta: security(readScope),
+    }, async (input) => runTool(() => readMemoryChanges(vault, input)))
+
+    server.registerTool('read_memory_change_groups', {
+      title: 'Read grouped memory change notices',
+      description: 'Read change notices for up to eight selected record groups in one authorized space. Each group uses its own after and through cursors and returns up to 40 notices with the exact sorted selection. Set latest_per_record to true to return only the last notice for each selected record in the frozen range. Restart a group whose response requires a cursor reset.',
+      inputSchema: memoryChangeGroupsInput,
+      annotations: { readOnlyHint: true },
+      _meta: security(readScope),
+    }, async (input) => runTool(() => readMemoryChangeGroups(vault, input)))
 
     server.registerTool('get_related_memory', {
       title: 'Follow memory links',
