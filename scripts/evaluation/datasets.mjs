@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline'
 
 import { spaces } from './fixture.mjs'
 
-async function* readArray(file) {
+export async function* readArray(file) {
   let depth = 0
   let quoted = false
   let escaped = false
@@ -75,6 +75,18 @@ function sessionCoverage(required, evidence) {
   return { matched, required: required.size, fullUserTurns }
 }
 
+export function longMemConversations(input) {
+  const { haystack_sessions: sessions, haystack_dates: dates, haystack_session_ids: sourceIds } = input
+  const ordered = sessions.map((session, index) => ({ session, index, date: dates[index] }))
+    .sort((left, right) => left.date.localeCompare(right.date) || left.index - right.index)
+  return ordered.map(({ session, index, date }, position) => {
+    const sequence = position + 1
+    const title = `Conversation ${sequence} (${date})`
+    const notes = noteParts(title, session.map(({ role, content }) => `${role}: ${content}`).join('\n\n'), `conversation-${sequence}`, date)
+    return { session, sequence, notes, sourceId: sourceIds[index] }
+  })
+}
+
 export async function* longMemEval(file) {
   for await (const input of readArray(file)) {
     const { question_id: id, question_type: category, question: query, haystack_sessions: sessions,
@@ -85,14 +97,9 @@ export async function* longMemEval(file) {
     const required = new Map(answers.map(answer => [answer, { sources: new Set(), turns: [] }]))
     const records = []
     const relevant = []
-    const ordered = sessions.map((session, index) => ({ session, index, date: dates[index] }))
-      .sort((left, right) => left.date.localeCompare(right.date) || left.index - right.index)
-    for (const [order, { session, index, date }] of ordered.entries()) {
-      const sequence = order + 1
-      const title = `Conversation ${sequence} (${date})`
-      const notes = noteParts(title, session.map(({ role, content }) => `${role}: ${content}`).join('\n\n'), `conversation-${sequence}`, date)
+    for (const { session, notes, sourceId } of longMemConversations(input)) {
       records.push(...notes)
-      const target = required.get(sourceIds[index])
+      const target = required.get(sourceId)
       if (!target) continue
       for (const { source } of notes) {
         target.sources.add(source)

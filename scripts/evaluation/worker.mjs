@@ -117,13 +117,17 @@ export async function retrieve(worker, kind, item, limit, budget) {
   const result = await tool('search_evidence', {
     ...args, include_related: kind.endsWith('graph'), token_budget: budget, mode: kind.includes('hybrid') ? 'hybrid' : 'lexical',
     ...(kind === 'uam-dialogue-graph' && { limit: 2 * limit, supporting_turns: true }),
+    ...(kind === 'uam-second-pass-graph' && { limit: 2 * limit, second_pass: true }),
+    ...(kind === 'uam-protected-graph' && { limit: 2 * limit, second_pass: 'protected' }),
+    ...(kind === 'uam-broader-graph' && { limit: 2 * limit, second_pass: 'protected', broaden_sources: true }),
+    ...(kind === 'uam-selective-graph' && { limit: 2 * limit, second_pass: 'protected', broaden_sources: 'selective' }),
   })
   assert.ok(Array.isArray(result.evidence), 'Missing evidence array from search_evidence')
   assert.ok(Number.isFinite(result.estimated_tokens) && result.estimated_tokens <= budget, 'Worker exceeded evidence budget')
   const evidence = result.evidence.map(({ path, revision, title, excerpt, start, end }) => ({
     source: path, revision, title, text: excerpt, start, end,
   }))
-  return { evidence, tools, actualMode: result.mode }
+  return { evidence, tools, actualMode: result.mode, ...(kind === 'uam-selective-graph' && { expanded: result.expanded_sources }) }
 }
 
 export async function checkIsolation(worker, candidate) {
